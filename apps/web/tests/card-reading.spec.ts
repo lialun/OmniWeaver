@@ -37,12 +37,18 @@ const rows = [
     },
   },
 ];
+rows.push({
+  key: 'symbols',
+  value: { title: 'C++', summary: 'C#', note: '', publisher: '技术观察' },
+});
+const imageId = 'a'.repeat(64);
+const imageItem = '24681357-2468-4468-8468-246813572468';
 const fields = [
   { key: 'title', label: '标题' },
   { key: 'summary', label: '摘要', format: 'prose' },
   { key: 'note', label: '补充说明', format: 'prose' },
 ];
-async function fixture(page: Page, language = 'zh') {
+async function fixture(page: Page, language = 'zh', images = false) {
   await page.addInitScript(
     (lang) => localStorage.setItem('ui_language', lang),
     language,
@@ -73,6 +79,7 @@ async function fixture(page: Page, language = 'zh') {
         },
         {
           id: 'media',
+          itemField: 'itemId',
           title: '影像档案',
           tableId: 'records',
           layout: 'list',
@@ -106,11 +113,29 @@ async function fixture(page: Page, language = 'zh') {
     if (url.pathname === '/api/tables/records/rows') {
       const key = url.searchParams.get('key');
       data = {
-        items: key ? rows.filter((r) => r.key === key) : rows,
+        items: (key ? rows.filter((r) => r.key === key) : rows).map((row) => ({
+          ...row,
+          value: { ...row.value, itemId: images ? imageItem : undefined },
+        })),
         nextOffset: null,
         total: key ? 1 : rows.length,
       };
     }
+    if (url.pathname === '/api/items/' + imageItem)
+      data = {
+        attachments: [
+          { assetId: imageId, contentType: 'image/png' },
+          { assetId: 'b'.repeat(64), contentType: 'image/png' },
+        ],
+      };
+    if (url.pathname.startsWith('/api/assets/'))
+      return route.fulfill({
+        contentType: 'image/png',
+        body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHUkAAAAASUVORK5CYII=',
+          'base64',
+        ),
+      });
     return route.fulfill({ json: data });
   });
 }
@@ -132,7 +157,7 @@ for (const [language, theme, width] of [
     await page.setViewportSize({ width, height: 844 });
     await page.goto('/#topic/' + topicId + '?view=feed');
     const cards = page.locator('.reader-card');
-    await expect(cards).toHaveCount(3);
+    await expect(cards).toHaveCount(4);
     await expect(cards.first().locator('.reader-summary')).toHaveText(
       '摘'.repeat(299) + cluster + '…',
     );
@@ -166,7 +191,7 @@ for (const [language, theme, width] of [
     ).toBe(1);
     await page.goto('/#topic/' + topicId + '?view=media');
     const media = page.locator('.tc-media-card');
-    await expect(media).toHaveCount(3);
+    await expect(media).toHaveCount(4);
     const first = media.first(),
       copy = first.locator('.tc-media-copy');
     await expect(copy.locator('h2')).toHaveText(
@@ -184,6 +209,7 @@ for (const [language, theme, width] of [
       '证'.repeat(111) + cluster + '…',
     );
     await expect(media.nth(1).locator('.tc-insight')).toHaveCount(0);
+    await expect(media.nth(3).locator('.tc-insight')).toHaveText('C#');
     const headingBox = (await copy.locator('h2').boundingBox())!;
     await page.mouse.click(headingBox.x + 8, headingBox.y + 8);
     const dialog = page.locator('.tc-dialog');
@@ -232,3 +258,26 @@ test('media reading target leaves the media stage independent across supported w
   }
   await auditAcrossThemes(page, info, 'native-media-reading-card');
 });
+
+for (const width of [390, 1440])
+  test(`media image navigation stays independent of the single reading action at${width}`, async ({
+    page,
+  }) => {
+    await fixture(page, 'zh', true);
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto('/#topic/' + topicId + '?view=media');
+    const card = page.locator('.tc-media-card').first();
+    await expect(card.locator('img')).toHaveCount(2);
+    await card.getByRole('button', { name: '下一张图片' }).click();
+    await expect(card.locator('[data-image-position]')).toHaveText('2');
+    await expect(page.locator('.tc-dialog')).not.toBeVisible();
+    await card.getByRole('button', { name: '上一张图片' }).click();
+    await expect(card.locator('[data-image-position]')).toHaveText('1');
+    const copy = card.locator('.tc-media-copy');
+    await expect(copy.getByRole('button')).toHaveCount(1);
+    await copy.getByRole('button').click();
+    await expect(page.locator('.tc-dialog')).toBeVisible();
+    await expect(page.locator('.tc-dialog [data-media] img')).toHaveCount(2);
+    await page.keyboard.press('Escape');
+    await expect(copy.getByRole('button')).toBeFocused();
+  });

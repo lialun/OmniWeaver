@@ -840,7 +840,7 @@ export class Reader implements TopicReadingSurface {
         (entry) =>
           !['date', 'metadata', 'badge'].includes(entry.format ?? '') &&
           entry.key !== view.reader?.original &&
-          entry.key !== summaryField(view) &&
+          entry.key !== view.reader?.summary &&
           entry.key !== view.reader?.metric?.field,
       );
     const back = this.listHash || this.href(view.id);
@@ -851,7 +851,7 @@ export class Reader implements TopicReadingSurface {
       <header><p class="reader-meta">${this.metadata(view, selected)}${this.badges(view, selected)}</p><h2>${esc(title(view, selected))}</h2>
       <div class="reader-detail-actions">${this.metric(view, selected)}${this.actions(view, selected)}
       <button type="button" class="reader-share" data-copy-link>${tr('复制链接', 'Copy link')}</button></div></header>
-      ${summary(view, selected) ? `<div class="reader-lead">${esc(scalar(field(selected, summaryField(view))))}</div>` : ''}
+      ${view.reader?.summary && summary(view, selected) ? `<div class="reader-lead">${esc(scalar(field(selected, view.reader.summary)))}</div>` : ''}
       ${view.reader?.related ? `<nav class="reader-section-nav" aria-label="${tr('内容导航', 'Content navigation')}"><button type="button" data-jump="overview">${tr('概览', 'Overview')}</button><button type="button" data-jump="reports">${tr('报道时间线', 'Coverage timeline')}</button></nav>` : ''}
       ${fields
         .map((entry) => {

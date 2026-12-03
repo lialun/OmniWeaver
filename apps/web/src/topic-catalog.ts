@@ -524,7 +524,7 @@ export class TopicCatalog implements TopicReadingSurface {
 
   private sameText(a: string, b: string) {
     const normalize = (s: string) =>
-      s.replace(/[\s\p{P}\p{S}]/gu, '').toLocaleLowerCase();
+      s.replace(/\s+/g, ' ').trim().toLocaleLowerCase();
     return !!normalize(a) && normalize(a) === normalize(b);
   }
 

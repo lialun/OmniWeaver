@@ -32,6 +32,8 @@ Use the required architecture reference's "Model selection for extensible capabi
 
 Start with `platform_overview` for current capabilities and `platform_contract` before writing dynamic code. Query relevant source summaries, selected source code, adapter definitions, endpoint bindings or login connections. Fetch account details/settings only when needed. Do not load every source, credential connection or tool schema on every task.
 
+Before classifying an operation's outcome or designing retries, read `references/error-codes.md` — "Decide whether execution failed". Keep a valid negative business conclusion distinct from an execution fault and from produced content.
+
 Use `ai_usage_summary` and `ai_usage_calls` to investigate platform-managed model usage by module, phase, model profile, operation or task/run. Cache hit rates use only reported fields and must be read with coverage; null means unreported, not zero. Retries and corrections are physical requests, and response completion is not business success. These read-only tools do not call a model, infer account balance, or recover usage before instrumentation.
 
 Current database objects include sources, collection runs/items, shared adapters, auth drivers/connections, report endpoints/receipts, research tasks/candidates, executable tasks/runs and structured tables/rows with change subscriptions. Sources either poll through dynamic collector code or receive parsed reports. Login sessions and active repairs have their own lifecycle; query them through their tools rather than inferring completion from a write response.
