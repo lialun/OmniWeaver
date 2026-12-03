@@ -222,6 +222,17 @@ for (const [language, theme, width] of [
     await expect(read).toBeFocused();
     await read.press('Tab');
     await expect(media.nth(1).locator('.tc-media-copy button')).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('heading', { level: 1 })).toHaveText(
+      '同一条观察',
+    );
+    expect((await dialog.innerText()).split('同一条观察').length - 1).toBe(1);
+    await expect(
+      dialog.locator('.tc-reading-section, .tc-empty-text'),
+    ).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
     await page.screenshot({ path: info.outputPath('native-card-reading.png') });
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),

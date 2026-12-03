@@ -351,7 +351,9 @@ test('media catalogs keep images, video, expanded reading and continuous loading
   ).toContainText('1:11');
   const excerpt = grid.locator('.tc-media-card').nth(1).locator('.tc-insight');
   await expect(excerpt).toHaveText('有一条关键发现。');
-  await excerpt.hover();
+  await excerpt.scrollIntoViewIfNeeded();
+  const excerptBounds = (await excerpt.boundingBox())!;
+  await page.mouse.move(excerptBounds.x + 5, excerptBounds.y + 5);
   await expect(excerpt).toHaveText('有一条关键发现。');
   await first.getByRole('button', { name: '下一张图片' }).click();
   await expect(first.locator('[data-image-position]')).toHaveText('2');
@@ -363,10 +365,13 @@ test('media catalogs keep images, video, expanded reading and continuous loading
   const overlay = page.getByRole('dialog');
   await expect(overlay).toBeVisible();
   await expect(grid).toHaveCount(1);
-  await expect(
-    overlay.getByRole('heading', { name: '原文', exact: true }),
-  ).toBeVisible();
-  await expect(overlay.locator('.tc-prose')).toContainText('具体的原文内容');
+  await expect(overlay.getByRole('heading', { level: 1 })).toHaveText(
+    data[0].value.title,
+  );
+  expect((await overlay.innerText()).split('具体的原文内容').length - 1).toBe(
+    1,
+  );
+  await expect(overlay.locator('.tc-empty-text')).toHaveCount(0);
   await expect(overlay.locator('[data-media] img')).toHaveCount(2);
   await overlay
     .getByRole('button', { name: '放大图片 1', exact: true })

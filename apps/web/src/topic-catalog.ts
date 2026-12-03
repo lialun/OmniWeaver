@@ -1030,11 +1030,15 @@ export class TopicCatalog implements TopicReadingSurface {
         return;
       }
       const [heading, ...fields] = view.fields;
+      const title = raw(row.value[heading.key]) || tr('无标题', 'Untitled');
       const textFields = fields.filter(
         (field) => field.format === 'prose' || field.format === 'markdown',
       );
-      const parts = textFields.filter((field) =>
+      const availableText = textFields.filter((field) =>
         raw(row.value[field.key]).trim(),
+      );
+      const parts = availableText.filter(
+        (field) => !this.sameText(raw(row.value[field.key]), title),
       );
       const details = fields.filter(
         (field) =>
@@ -1076,7 +1080,6 @@ export class TopicCatalog implements TopicReadingSurface {
       };
       const date = view.reader?.date;
       const statusField = fields.find((field) => field.format === 'badge');
-      const title = raw(row.value[heading.key]) || tr('无标题', 'Untitled');
       const byline = raw(row.value[view.reader?.byline ?? '']);
       const originalLink = original
         ? `<a href="${esc(original.href)}" target="_blank" rel="noopener noreferrer">${tr('打开原页面', 'Open original')} ${arrow}</a>`
@@ -1106,7 +1109,7 @@ export class TopicCatalog implements TopicReadingSurface {
         statusField && row.value[statusField.key]
           ? formatCell(row.value[statusField.key], statusField.format)
           : '';
-      const noText = parts.length
+      const noText = availableText.length
         ? ''
         : `<p class="tc-empty-text">${tr('尚无正文内容', 'No readable text yet')}</p>`;
 

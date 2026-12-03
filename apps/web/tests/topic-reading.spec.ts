@@ -720,6 +720,7 @@ test('long view navigation stays in the content area without expanding the sideb
   await page.goto('/#topic/' + newsId + '?view=view-0');
   const links = page.locator('[data-result-view]');
   await expect(links).toHaveCount(8);
+  await expect(page.locator('.platform-topic-list')).toBeVisible();
   const topicList = await page.locator('.platform-topic-list').boundingBox();
   const actions = await page.locator('#nav-all').boundingBox();
   expect(topicList).not.toBeNull();
