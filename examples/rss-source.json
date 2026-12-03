@@ -1,0 +1,9 @@
+{
+  "name": "RSS example",
+  "type": "rss",
+  "code": "import type { CollectorContext, CollectedItem } from '@omniweaver/collector-sdk';\n\nexport default async function collect(ctx: CollectorContext): Promise<CollectedItem[]> {\n  return ctx.rss.read(ctx.sourceUrl);\n}\n",
+  "config": {},
+  "enabled": false,
+  "intervalSeconds": 600,
+  "url": "https://feed.example/feed.xml"
+}

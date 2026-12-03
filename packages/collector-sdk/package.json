@@ -1,0 +1,29 @@
+{
+  "name": "@omniweaver/collector-sdk",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/contracts/index.ts",
+    "./contracts": "./src/contracts/index.ts",
+    "./guest": "./src/guest/index.ts",
+    "./host": "./src/host/index.ts",
+    "./auth": "./src/auth/index.ts",
+    "./auth/host": "./src/auth/host.ts",
+    "./auth/guest": "./src/auth/guest.ts"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "cheerio": "^1.2.0",
+    "http-proxy-agent": "9.1.0",
+    "https-proxy-agent": "9.1.0",
+    "iconv-lite": "^0.6.3",
+    "ipaddr.js": "2.5.0",
+    "linkedom": "^0.18.14",
+    "playwright": "^1.64.1",
+    "rss-parser": "3.13.0",
+    "socks-proxy-agent": "10.1.0",
+    "tough-cookie": "^5.1.2",
+    "zod": "4.6.7"
+  }
+}

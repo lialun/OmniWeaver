@@ -1,0 +1,60 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Generated skill entry points (run `npm run skills:sync`); never commit
+.claude/skills/
+.agents/skills/
+.codex/skills/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.openidea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.env
+.env.*
+!.env.example
+.data/
+coverage/
+test-results/
+playwright-report/
+
+# Runtime data: keep directory placeholders only
+/data/*
+!/data/.gitkeep
+!/data/assets/
+/data/assets/*
+!/data/assets/.gitkeep
+!/data/browser/
+/data/browser/*
+!/data/browser/.gitkeep
+!/data/icons/
+/data/icons/*
+!/data/icons/.gitkeep
+
+# Workspace-relative server runs also write cookies and caches here.
+/apps/server/data/
+
+# Local audit exports and review state; keep HTML prototypes in work/.
+/work/**/*.json
+
+# Generated Python bytecode (including Skill helper imports)
+__pycache__/
+*.py[cod]

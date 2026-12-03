@@ -1,0 +1,9 @@
+**/node_modules
+**/.data
+.git
+.env
+.env.*
+**/dist
+
+# Never copy database files, media or browser state into build contexts
+data

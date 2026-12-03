@@ -1,0 +1,40 @@
+{
+  "name": "omniweaver",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspace @omniweaver/web",
+    "preview": "npm run preview --workspace @omniweaver/web",
+    "dev:server": "node scripts/dev-server.ts",
+    "dev:report": "node --env-file-if-exists=.env scripts/report-proxy.ts",
+    "start": "npm run start --workspace @omniweaver/server",
+    "db:auth-connections": "node --env-file-if-exists=.env scripts/migrate-auth-connections.ts",
+    "db:schema": "node --env-file-if-exists=.env scripts/db-schema.ts",
+    "check": "tsc --noEmit && tsc --noEmit -p apps/web/tsconfig.json && node scripts/check-boundaries.mjs && node scripts/check-skills.mjs",
+    "skills:sync": "node scripts/skills-sync.mjs",
+    "prepare": "node scripts/skills-sync.mjs",
+    "test:ai": "node --test apps/server/tests/ai-*.test.ts apps/server/tests/skill-check.test.ts apps/server/tests/mcp.test.ts apps/server/tests/repair.test.ts apps/server/tests/research*.test.ts apps/server/tests/tasks.test.ts apps/server/tests/task-mcp.test.ts",
+    "ai:contract:update": "node scripts/ai-contract.ts --write",
+    "test:web": "playwright test --config apps/web/playwright.config.ts",
+    "sources:import": "node --env-file-if-exists=.env scripts/import-source-pack.ts",
+    "test": "node --test --test-concurrency=1 packages/*/tests/*.test.ts apps/server/tests/*.test.ts",
+    "build": "npm run check && npm run build --workspace @omniweaver/web",
+    "demo": "node scripts/demo.ts",
+    "test:runtime:gvisor": "node scripts/test-runtime-gvisor.ts",
+    "test:local-server": "node scripts/test-local-server.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.23.1",
+    "typescript": "5.9.3",
+    "prettier": "^3.9.5"
+  }
+}

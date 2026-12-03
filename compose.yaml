@@ -1,0 +1,97 @@
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: omniweaver
+      POSTGRES_PASSWORD: omniweaver
+      POSTGRES_DB: omniweaver
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./apps/server/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U omniweaver -d omniweaver']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  server:
+    profiles: [app]
+    build:
+      context: .
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:24.19.0-bookworm-slim}
+        OBSCURA_VERSION: ${OBSCURA_VERSION:-v0.2.5}
+        INSTALL_OBSCURA: ${INSTALL_OBSCURA:-true}
+        INSTALL_CHROME: ${INSTALL_CHROME:-true}
+    restart: unless-stopped
+    init: true
+    # Only the trusted host gets these privileges; guest jobs use runsc with cap-drop=ALL.
+    privileged: true
+    cgroup: host
+    stop_grace_period: 30s
+    environment:
+      DATABASE_URL: postgresql://omniweaver:omniweaver@db:5432/omniweaver
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
+      SECRETS_KEY: ${SECRETS_KEY:-}
+      PROXY_URL: ${PROXY_URL:-}
+      HOST: 0.0.0.0
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      LLM_INPUT_PRICE_PER_MILLION: ${LLM_INPUT_PRICE_PER_MILLION:-}
+      LLM_OUTPUT_PRICE_PER_MILLION: ${LLM_OUTPUT_PRICE_PER_MILLION:-}
+      LLM_CACHE_READ_PRICE_PER_MILLION: ${LLM_CACHE_READ_PRICE_PER_MILLION:-}
+      LLM_CACHE_WRITE_PRICE_PER_MILLION: ${LLM_CACHE_WRITE_PRICE_PER_MILLION:-}
+      ASSETS_DIR: /app/data/assets
+      BROWSER_PROVIDER: ${BROWSER_PROVIDER:-obscura}
+      BROWSER_EXECUTABLE: ${BROWSER_EXECUTABLE:-/usr/local/bin/obscura}
+      BROWSER_CDP_URL: ${BROWSER_CDP_URL:-}
+      BROWSER_CDP_TOKEN: ${BROWSER_CDP_TOKEN:-}
+      BROWSER_STEALTH: ${BROWSER_STEALTH:-true}
+      BROWSER_ALLOW_PRIVATE_NETWORK: ${BROWSER_ALLOW_PRIVATE_NETWORK:-false}
+      BROWSER_IDLE_MS: ${BROWSER_IDLE_MS:-0}
+      NETWORK_DNS: ${NETWORK_DNS:-system}
+      NETWORK_DOH_URL: ${NETWORK_DOH_URL:-}
+      NETWORK_DOH_BOOTSTRAP: ${NETWORK_DOH_BOOTSTRAP:-}
+      RUNTIME_IMAGE: ${RUNTIME_IMAGE:-omniweaver-executor:node24}
+    ports:
+      - '127.0.0.1:3000:3000'
+    volumes:
+      - ./data/assets:/app/data/assets
+      - ./data/icons:/app/data/icons
+      - ./data/browser:/app/data/browser
+      - runtime:/app/data/runtime
+      - executor-docker:/var/lib/docker
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 180s
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
+      NGINX_ENVSUBST_FILTER: API_TOKEN
+    ports:
+      - '127.0.0.1:8080:80'
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  runtime:
+  executor-docker:

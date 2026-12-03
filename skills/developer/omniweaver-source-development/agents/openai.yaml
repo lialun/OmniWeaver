@@ -1,0 +1,4 @@
+interface:
+  display_name: "OmniWeaver 数据源框架开发"
+  short_description: "在 OmniWeaver 仓库开发数据源采集链路（runtime、SDK、engine、server、web)"
+  default_prompt: "Use $omniweaver-source-development to modify OmniWeaver source framework code: read the architecture and standards first, make the smallest change, then run the full checks."
