@@ -14,7 +14,6 @@ import {
   known,
   cacheRate,
   coverage,
-  cacheState,
   extraTokens,
   failureTokens,
   localDate,

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { Database } from './database.ts';
 
 export type RepairStatus = 'succeeded' | 'no_change' | 'maintenance' | 'needs_user' | 'unfixable' | 'failed';

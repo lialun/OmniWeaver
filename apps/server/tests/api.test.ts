@@ -330,7 +330,7 @@ test('conversation history searches literal titles and source names with status 
   const conversations = createConversationStore(app.db);
   const server = createApiServer(
     app.engine, token, undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined,
     { conversations } as ApiDependencies,
   );
   server.listen(0, '127.0.0.1');

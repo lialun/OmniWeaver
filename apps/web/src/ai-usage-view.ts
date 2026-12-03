@@ -249,17 +249,6 @@ export const dateLabel = (value: string) =>
     minute: '2-digit',
     second: '2-digit',
   });
-export const cacheState = (m: Metrics) =>
-  !n(m, 'requests')
-    ? tr('本期无调用', 'No calls')
-    : !n(m, 'cache_reported_requests')
-      ? tr('缓存未上报', 'Cache unreported')
-      : !n(m, 'cache_known_requests')
-        ? tr('输入量缺失，无法计算', 'Input missing; rate unavailable')
-        : tr(
-            `覆盖 ${n(m, 'cache_reported_requests')}/${n(m, 'requests')} 次请求`,
-            `${n(m, 'cache_reported_requests')}/${n(m, 'requests')} calls reported`,
-          );
 export function timeline(summary: Summary, bucket: 'hour' | 'day') {
   const byKey = new Map(
     summary.trend.map((g) => [g.key.slice(0, bucket === 'day' ? 10 : 13), g]),

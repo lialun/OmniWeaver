@@ -10,7 +10,6 @@ export interface SkillEntry extends SkillDocument {
 }
 export function parseSkill(text: string): SkillDocument;
 export function metadataList(skill: SkillDocument, name: string): string[];
-export function safeSkillPath(root: string, id: string, path?: string): string;
 export function readSkillFile(
   root: string,
   id: string,

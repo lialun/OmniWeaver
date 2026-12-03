@@ -10,7 +10,6 @@ export const pagination = {
   limit: z.number().int().min(1).max(200).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
 };
-export const read = z.object({}).passthrough();
 export function publicToolError(error: unknown) {
   if (error instanceof CompilationError) {
     const diagnostic = String(redact(error.message)).slice(0, 4000);
@@ -69,7 +68,6 @@ export function publicToolError(error: unknown) {
     ? { code: error.code, message: String(redact(error.message)), details: {} }
     : { code: 'TOOL_FAILED', message: 'Tool execution failed', details: {} };
 }
-export type JsonObject = Record<string, unknown>;
 export const summaryItem = (item: StoredItem, includeContent: boolean) => {
   const { content, contentHtml, translation, ...rest } = item;
   const { content: translatedBody, ...translatedFields } = translation ?? {};

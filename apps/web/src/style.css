@@ -106,7 +106,6 @@
   border: 1px solid var(--theme-border-strong, #dee5eb);
   border-radius: 6px;
 }
-.topic-list-row,
 .topic-row {
   display: flex;
   flex-wrap: wrap;
@@ -122,18 +121,11 @@
   color: inherit;
   overflow-wrap: anywhere;
 }
-.topic-list-row strong {
-  flex-basis: 100%;
-}
 .topic-row p {
   margin: 3px 0 0;
 }
-.topic-list-row:last-child,
 .topic-row:last-child {
   border-bottom: 0;
-}
-.topic-list-row:hover {
-  color: var(--teal);
 }
 .topic-result-message {
   margin: 0;
@@ -505,14 +497,6 @@ select.nav-item option {
   background: #101b29;
   color: #cfe0ef;
 }
-.note-icon {
-  color: var(--theme-muted, #556880);
-  margin-bottom: 15px;
-}
-.note-icon svg {
-  width: 24px;
-  height: 24px;
-}
 .service {
   display: flex;
   gap: 8px;
@@ -533,12 +517,6 @@ select.nav-item option {
 .service-dot.offline {
   background: #dd846c;
   box-shadow: 0 0 0 3px #40312f;
-}
-.local-tag {
-  margin-left: auto;
-  font-size: 8px;
-  letter-spacing: 1px;
-  color: var(--theme-muted, #61728c);
 }
 .workspace {
   margin-left: 230px;
@@ -567,10 +545,6 @@ select.nav-item option {
   font-weight: 650;
   margin: 10px 0 10px;
   color: var(--theme-text, #1b293d);
-}
-.title-dot {
-  color: var(--teal);
-  margin-left: 3px;
 }
 .page-heading p {
   color: var(--theme-muted, #8993a3);
@@ -783,12 +757,6 @@ select.nav-item option {
 .source-card.selected {
   border-color: var(--theme-accent-border, #c8e7df);
   background: var(--theme-surface-muted, #f2faf7);
-}
-.source-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 15px;
 }
 .source-avatar {
   width: 33px;
@@ -1386,18 +1354,6 @@ dialog.item-delete-dialog {
   width: 12px;
   height: 12px;
 }
-.page-footer {
-  margin-top: 25px;
-  display: flex;
-  justify-content: space-between;
-  color: var(--theme-faint, #aab3be);
-  font-size: 9px;
-  letter-spacing: 0.2px;
-}
-.footer-separator {
-  padding: 0 9px;
-  color: #c4ccd5;
-}
 .empty {
   min-height: 320px;
   display: flex;
@@ -1948,9 +1904,6 @@ dialog::backdrop {
     grid-template-columns: 1fr;
     gap: 16px;
   }
-  .source-top {
-    margin-bottom: 10px;
-  }
   .source-bottom {
     margin-top: 13px;
   }
@@ -1989,10 +1942,6 @@ dialog::backdrop {
   .data-footer {
     padding: 15px 18px;
     font-size: 9px;
-  }
-  .page-footer {
-    font-size: 8px;
-    gap: 12px;
   }
   .toast {
     left: 50%;
@@ -2419,13 +2368,9 @@ dialog::backdrop {
   color: var(--theme-muted, #68798c);
   flex-shrink: 0;
 }
-.repair-attempt-target,
-.repair-check-error {
+.repair-attempt-target {
   overflow-wrap: anywhere;
   margin: 6px 0 0;
-}
-.repair-check-error {
-  color: var(--theme-danger, #a34b40);
 }
 .repair-network {
   overflow-x: auto;
@@ -4069,11 +4014,6 @@ dialog::backdrop {
   font-weight: 650;
   overflow-wrap: anywhere;
 }
-.llm-profile-model {
-  font-size: 12px;
-  color: var(--theme-text, #43556a);
-  overflow-wrap: anywhere;
-}
 .llm-profile-meta {
   display: flex;
   flex-wrap: wrap;
@@ -4172,13 +4112,6 @@ dialog::backdrop {
 .llm-disclosure[open] summary {
   border-bottom: 1px solid var(--theme-border, #e1e8ee);
 }
-.llm-disclosure-description {
-  margin-inline-start: auto;
-  overflow-wrap: anywhere;
-  color: var(--theme-muted, #617287);
-  font-size: 12px;
-  font-weight: 400;
-}
 .llm-disclosure-body {
   display: grid;
   gap: 8px;
@@ -4252,15 +4185,9 @@ dialog::backdrop {
   .settings-page .llm-setup {
     padding-inline: 16px;
   }
-  .llm-disclosure-description {
-    margin-inline-start: 0;
-  }
   .llm-field-actions .button {
     padding-inline: 9px;
   }
-}
-.delete-confirm-marker {
-  display: none;
 }
 .source-avatar {
   position: relative;
@@ -6530,14 +6457,6 @@ dialog::backdrop {
 .task-browser-item small[data-status='succeeded'] {
   color: var(--theme-accent, #237962);
 }
-.task-browser-error {
-  margin: 8px 16px;
-  color: var(--theme-danger, #b84e4e);
-  font-size: 12px;
-}
-.task-browser-error:empty {
-  display: none;
-}
 .task-list-empty {
   padding: 30px 14px;
   font-size: 12px;
@@ -6626,9 +6545,6 @@ dialog::backdrop {
 }
 .task-assistant .chat-empty {
   padding: 14px 0;
-}
-.task-assistant .chat-suggestions {
-  display: none;
 }
 .task-assistant .settings-note {
   padding: 0 20px 12px;
@@ -7304,12 +7220,6 @@ dialog::backdrop {
     display: none;
   }
 }
-.chat-answer-label {
-  color: var(--theme-muted, #718493);
-  font-size: 11px;
-  font-weight: 600;
-  margin: 8px 0;
-}
 .chat-failure-reason {
   margin: 0 0 12px;
   font-size: 12px;
@@ -7577,9 +7487,6 @@ dialog::backdrop {
 @media (max-width: 720px) {
   .sidebar .platform-topics {
     display: none;
-  }
-  .tc-detail-actions video {
-    max-height: 260px;
   }
 }
 /* A day groups timeline rows without nesting another framed panel. */

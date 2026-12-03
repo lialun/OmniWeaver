@@ -292,3 +292,117 @@ for (const width of [390, 1440])
     await page.keyboard.press('Escape');
     await expect(copy.getByRole('button')).toBeFocused();
   });
+
+test.describe('touch media actions', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test('gallery arrows have independent44px targets in a touch-enabled browser', async ({
+    page,
+  }) => {
+    await fixture(page, 'zh', true);
+    await page.goto('/#topic/' + topicId + '?view=media');
+    expect(
+      await page.evaluate(() => matchMedia('(pointer: coarse)').matches),
+    ).toBe(true);
+    const card = page.locator('.tc-media-card').first();
+    await expect(card.locator('img')).toHaveCount(2);
+    const next = card.getByRole('button', { name: '下一张图片' });
+    let rect = (await next.boundingBox())!;
+    expect(rect.width).toBeGreaterThanOrEqual(44);
+    expect(rect.height).toBeGreaterThanOrEqual(44);
+    await next.tap();
+    await expect(card.locator('[data-image-position]')).toHaveText('2');
+    const previous = card.getByRole('button', { name: '上一张图片' });
+    rect = (await previous.boundingBox())!;
+    expect(rect.width).toBeGreaterThanOrEqual(44);
+    expect(rect.height).toBeGreaterThanOrEqual(44);
+    await previous.tap();
+    await expect(card.locator('[data-image-position]')).toHaveText('1');
+    await expect(page.locator('.tc-dialog')).not.toBeVisible();
+    await card.locator('.tc-media-copy button').tap();
+    await expect(page.locator('.tc-dialog')).toBeVisible();
+  });
+});
+
+test('a delayed close cannot clear or abort a newer media record', async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto('/#topic/' + topicId + '?view=media');
+  const copies = page.locator('.tc-media-card .tc-media-copy');
+  await copies.first().getByRole('button').click();
+  const dialog = page.locator('.tc-dialog');
+  await expect(dialog.locator('h1')).toHaveText(longTitle);
+  await page.evaluate(() => {
+    const target = document.querySelector('.tc-dialog')!;
+    target.addEventListener(
+      'close',
+      (event) => event.stopImmediatePropagation(),
+      { capture: true, once: true },
+    );
+    (
+      window as Window & { deliverCatalogClose?: () => void }
+    ).deliverCatalogClose = () => target.dispatchEvent(new Event('close'));
+  });
+  await page.keyboard.press('Escape');
+  await expect(dialog).not.toBeVisible();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/tables/records/rows?*', async (route) => {
+    if (new URL(route.request().url()).searchParams.get('key') !== 'duplicate')
+      return route.fallback();
+    await gate;
+    return route.fulfill({
+      json: { items: [rows[1]], nextOffset: null, total: 1 },
+    });
+  });
+  try {
+    await copies.nth(1).getByRole('button').click();
+    await expect(dialog.locator('[role="status"]')).toContainText('正在读取');
+    await page.evaluate(() =>
+      (window as Window & { deliverCatalogClose?: () => void })
+        .deliverCatalogClose!(),
+    );
+    await expect(dialog.locator('[role="status"]')).toContainText('正在读取');
+    release();
+    await expect(dialog.locator('h1')).toHaveText('同一条观察');
+    await expect(dialog).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test.describe('compact dialog touch targets', () => {
+  test.use({ hasTouch: true });
+  for (const language of ['zh', 'en'])
+    test(`${language} media header controls stay44px and inside short viewports`, async ({
+      page,
+    }) => {
+      await fixture(page, language, true);
+      await page.setViewportSize({ width: 390, height: 640 });
+      await page.goto('/#topic/' + topicId + '?view=media');
+      await page.locator('.tc-media-copy button').first().tap();
+      const dialog = page.locator('.tc-dialog');
+      await expect(dialog.locator('h1')).toHaveText(longTitle);
+      for (const width of [320, 390, 650, 651, 768, 900, 901, 1440]) {
+        await page.setViewportSize({ width, height: 320 });
+        for (const button of await dialog
+          .locator('.tc-dialog-header button')
+          .all()) {
+          const r = (await button.boundingBox())!;
+          expect(r.width).toBeGreaterThanOrEqual(44);
+          expect(r.height).toBeGreaterThanOrEqual(44);
+          expect(r.x).toBeGreaterThanOrEqual(0);
+          expect(r.x + r.width).toBeLessThanOrEqual(width + 1);
+          expect(r.y).toBeGreaterThanOrEqual(0);
+          expect(r.y + r.height).toBeLessThanOrEqual(320);
+        }
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+        ).toBe(width);
+      }
+      await dialog.locator('[data-close]').tap();
+      await expect(dialog).not.toBeVisible();
+    });
+});

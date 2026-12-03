@@ -543,7 +543,6 @@ test('a channel that answers with text instead of a tool call is rejected', asyn
     app.secretStore,
     app.settingsStore,
     undefined,
-    undefined,
     llmSettings,
   );
   server.listen(0, '127.0.0.1');
@@ -607,7 +606,6 @@ test('LLM settings encrypt the key, never return it, and test the endpoint', asy
     undefined,
     app.secretStore,
     app.settingsStore,
-    undefined,
     undefined,
     llmSettings,
     repairService,

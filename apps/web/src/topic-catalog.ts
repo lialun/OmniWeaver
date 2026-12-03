@@ -257,6 +257,7 @@ export class TopicCatalog implements TopicReadingSurface {
         this.dialog.close();
     });
     this.dialog.addEventListener('close', () => {
+      if (this.dialog.open) return;
       this.dialogRequest?.abort();
       if (this.dialog.classList.contains('tc-media-dialog')) {
         this.recordRequest?.abort();
@@ -744,8 +745,8 @@ export class TopicCatalog implements TopicReadingSurface {
   private async openMediaRecord(view: View, key: string) {
     if (!this.dialog.open) this.listPosition = window.scrollY;
     this.root.querySelectorAll('video').forEach((video) => video.pause());
-    this.dialog.classList.add('tc-media-dialog');
     const { body } = this.openDialog(view.title);
+    this.dialog.classList.add('tc-media-dialog');
     const items = this.page?.data.items ?? [];
     const index = items.findIndex((row) => row.key === key);
     const neighbors = `<div class="tc-overlay-neighbors">${index >= 0 ? `<span>${index + 1} / ${this.page?.data.total ?? items.length}</span>` : ''}${[
@@ -898,7 +899,10 @@ export class TopicCatalog implements TopicReadingSurface {
   }
 
   private openDialog(title: string) {
+    this.recordRequest?.abort();
     this.dialogRequest?.abort();
+    this.dialog.querySelectorAll('video').forEach((video) => video.pause());
+    this.dialog.classList.remove('tc-media-dialog');
     this.dialogRequest = new AbortController();
     this.dialog.innerHTML = `<header class="tc-dialog-header"><p>${esc(title)}</p><button type="button" data-close autofocus aria-label="${tr('关闭', 'Close')}">×</button></header>
       <div class="tc-dialog-content"><p class="tc-message">${tr('正在读取…', 'Loading…')}</p></div>`;
@@ -1047,6 +1051,9 @@ export class TopicCatalog implements TopicReadingSurface {
       );
       const original = safeUrl(row.value[view.reader!.original ?? '']);
       const identifier = view.itemField && row.value[view.itemField];
+      const hasMediaReference =
+        typeof identifier === 'string' &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(identifier);
       const action = view.reader!.catalog!.action;
       const canRun =
         action &&
@@ -1164,7 +1171,7 @@ export class TopicCatalog implements TopicReadingSurface {
           ${parts.length ? `<nav class="tc-text-tabs" role="tablist" aria-label="${tr('正文内容', 'Content sections')}">${parts.map((field, index) => `<button type="button" role="tab" id="tc-text-tab-${index}" aria-controls="tc-text-panel-${index}" aria-selected="${field.key === section}" tabindex="${field.key === section ? '0' : '-1'}" data-text-field="${esc(field.key)}">${esc(field.label)}</button>`).join('')}</nav>` : ''}
           ${parts.map((field, index) => `<section class="tc-section" role="tabpanel" aria-labelledby="tc-text-tab-${index}" id="tc-text-panel-${index}" ${field.key === section ? '' : 'hidden'}>${text(field)}</section>`).join('')}
           ${recordFacts}
-          </div>${typeof identifier === 'string' ? `<aside class="tc-media-column"><div data-media aria-live="polite"></div></aside>` : ''}</div>`;
+          </div>${hasMediaReference ? `<aside class="tc-media-column"><div data-media aria-live="polite"></div></aside>` : ''}</div>`;
       }
       body.removeAttribute('aria-busy');
       const tabs = [
@@ -1226,19 +1233,12 @@ export class TopicCatalog implements TopicReadingSurface {
       if (overlay && media) {
         media.classList.add('tc-visual');
         media.innerHTML = `<p class="tc-visual-empty">${tr('正在读取媒体…', 'Loading media…')}</p>`;
-        if (
-          typeof identifier !== 'string' ||
-          !/^[a-f0-9-]{36}$/.test(identifier)
-        ) {
+        if (!hasMediaReference) {
           mountMedia(media, [], { title });
           return;
         }
       }
-      if (
-        media &&
-        typeof identifier === 'string' &&
-        /^[a-f0-9-]{36}$/.test(identifier)
-      )
+      if (media && hasMediaReference)
         await this.loadRecordMedia(media, {
           id: identifier,
           title: overlay ? this.cardTitle(title) : title,
@@ -1329,6 +1329,7 @@ export class TopicCatalog implements TopicReadingSurface {
   ) {
     const { id, title, signal, overlay } = options;
     if (signal.aborted || !media.isConnected) return;
+    media.classList.remove('is-empty');
     media.setAttribute('aria-busy', 'true');
     media.innerHTML = `<p class="tc-visual-empty" role="status" tabindex="-1">${tr('正在读取媒体…', 'Loading media…')}</p>`;
     const loading = media.querySelector<HTMLElement>('[role="status"]')!;
@@ -1367,8 +1368,76 @@ export class TopicCatalog implements TopicReadingSurface {
               item.contentType?.startsWith('image/') &&
               /^[a-f0-9]{64}$/.test(item.assetId),
           ) ?? [];
-        if (!asset && !images.length && !signal.aborted)
+        if (!asset && !images.length && !signal.aborted) {
+          const article = media
+            .closest('.tc-record-page')
+            ?.querySelector('.tc-article-body');
+          const active = document.activeElement;
+          const top =
+            document
+              .querySelector('.platform-mobile-navigation')
+              ?.getBoundingClientRect().bottom ?? 0;
+          const visible = (node: HTMLElement) => {
+            const rect = node.getBoundingClientRect();
+            return (
+              node.checkVisibility() &&
+              rect.height > 0 &&
+              rect.bottom > top &&
+              rect.top < innerHeight
+            );
+          };
+          const focused =
+            active instanceof HTMLElement &&
+            !!article?.contains(active) &&
+            visible(active);
+          const reading =
+            !hadFocus &&
+            article &&
+            (focused
+              ? active
+              : window.scrollY > 0
+                ? ([
+                    ...article.querySelectorAll<HTMLElement>(
+                      'p, h2, h3, li, pre, summary',
+                    ),
+                  ].find(visible) ??
+                  [...article.querySelectorAll<HTMLElement>('.tc-prose')].find(
+                    visible,
+                  ))
+                : undefined);
+          const saved = reading
+            ? {
+                node: reading,
+                rect: reading.getBoundingClientRect(),
+                hash: location.hash,
+                viewport: `${innerWidth}:${innerHeight}`,
+              }
+            : undefined;
+          media.classList.add('is-empty');
           media.textContent = tr('暂无本地媒体', 'No local media');
+          if (saved)
+            requestAnimationFrame(() => {
+              if (
+                signal.aborted ||
+                !saved.node.isConnected ||
+                !saved.node.checkVisibility() ||
+                saved.hash !== location.hash ||
+                saved.viewport !== `${innerWidth}:${innerHeight}` ||
+                document.activeElement !== active
+              )
+                return;
+              if (focused) saved.node.scrollIntoView({ block: 'nearest' });
+              else {
+                const rect = saved.node.getBoundingClientRect();
+                const offset =
+                  saved.rect.top < top
+                    ? top +
+                      ((saved.rect.top - top) * rect.height) / saved.rect.height
+                    : Math.min(saved.rect.top, innerHeight - 44);
+                window.scrollBy(0, rect.top - offset);
+              }
+            });
+        }
         if (images.length && !signal.aborted) {
           media.insertAdjacentHTML(
             'beforeend',
@@ -1393,6 +1462,8 @@ export class TopicCatalog implements TopicReadingSurface {
         else {
           media.tabIndex = -1;
           media.focus({ preventScroll: true });
+          if (!overlay && media.classList.contains('is-empty'))
+            media.scrollIntoView({ block: 'nearest' });
         }
       }
     } catch {

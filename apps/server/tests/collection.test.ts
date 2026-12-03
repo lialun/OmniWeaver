@@ -103,8 +103,8 @@ test('owner deletion removes an item permanently, preserves shared media, and sk
   });
   const token = 'test-only-token-not-for-real-deployment';
   const server = createApiServer(app.engine, token, undefined, assets,
-    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-    { sources } as Parameters<typeof createApiServer>[11]);
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    { sources } as Parameters<typeof createApiServer>[10]);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

@@ -250,10 +250,6 @@ kbd {
   background: #c78340;
   box-shadow: none;
 }
-.local-tag {
-  color: var(--theme-muted, #8da09f);
-  font-size: 12px;
-}
 .workspace {
   margin-left: var(--sidebar-width);
   padding: 0;
@@ -343,9 +339,6 @@ kbd {
   line-height: 1.7;
 }
 .eyebrow {
-  display: none;
-}
-.title-dot {
   display: none;
 }
 .page-heading .button {
@@ -514,7 +507,6 @@ kbd {
 .settings-card h2 {
   font-size: 18px;
 }
-.settings-label,
 .settings-hint,
 .settings-note {
   font-size: 13px;
@@ -628,9 +620,6 @@ kbd {
 }
 .topic-result-button strong {
   font-size: 15px;
-}
-.topic-result-detail {
-  padding: 28px;
 }
 .topic-reader-embedded {
   --reader-ink: var(--theme-text, #243a35);
@@ -951,10 +940,6 @@ kbd {
   }
 }
 @media (max-width: 650px) {
-  .workspace-breadcrumb {
-    gap: 10px;
-    font-size: 12px;
-  }
   .content {
     padding: 12px;
   }
@@ -1062,9 +1047,6 @@ kbd {
   .topic-panel {
     padding: 16px;
   }
-  .topic-result-detail {
-    padding: 20px;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1095,25 +1077,6 @@ kbd {
 }
 .source-list {
   max-height: min(620px, 65vh);
-}
-.topic-workspace-heading .topic-objective {
-  max-width: 760px;
-  margin-top: 10px;
-}
-.topic-objective summary {
-  font-size: 13px;
-  color: var(--theme-muted, #667d70);
-}
-.topic-objective summary span {
-  color: var(--theme-accent, #297b5a);
-  margin-inline-start: 8px;
-  white-space: nowrap;
-}
-.topic-objective p {
-  padding: 12px 16px;
-  border-inline-start: 2px solid var(--theme-border-strong, #c6ddcf);
-  background: var(--theme-surface-muted, #f1f7f3);
-  border-radius: 0 6px 6px 0;
 }
 .platform-mobile-navigation,
 .platform-navigation-toggle {
@@ -1627,7 +1590,6 @@ textarea:focus-visible {
 .topic-reader-embedded .reader-day {
   margin-top: 14px;
 }
-.tc-layout,
 .tc-record-page,
 .tc-card-list,
 .tc-media-grid {
@@ -1651,9 +1613,6 @@ textarea:focus-visible {
 .topic-results-layout {
   grid-template-columns: minmax(240px, 0.65fr) minmax(0, 1.5fr);
   --topic-pane-height: calc(100dvh - 210px);
-}
-.topic-result-detail {
-  padding: 22px;
 }
 .topic-result-button {
   padding: 12px 16px;
@@ -2600,8 +2559,6 @@ textarea:focus-visible {
   margin: 0;
   font-size: 12px;
 }
-.settings-page .auth-directory,
-.settings-page .auth-workspace,
 #settings-auth {
   max-width: none;
 }

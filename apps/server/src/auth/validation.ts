@@ -3,7 +3,6 @@ import {
   authPolicySchema,
   credentialTargetSchema,
   oauthProfileSchema,
-  authSetupSchema,
 } from '@omniweaver/collector-sdk/auth';
 export {
   authPolicySchema,

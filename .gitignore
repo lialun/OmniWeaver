@@ -52,7 +52,7 @@ playwright-report/
 # Workspace-relative server runs also write cookies and caches here.
 /apps/server/data/
 
-# Local audit exports and review state; keep HTML prototypes in work/.
+# Local audit exports and review state
 /work/**/*.json
 
 # Generated Python bytecode (including Skill helper imports)

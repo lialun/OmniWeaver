@@ -98,7 +98,7 @@ export function createOmniMcpServer(
     'item-body',
     new ResourceTemplate('omniweaver://items/{id}/body', { list: undefined }),
     { title: 'Collected item body', mimeType: 'text/plain; charset=utf-8' },
-    async (uri, variables) => {
+    async (uri) => {
       const resource = await readTextResource(options, uri.href);
       return {
         contents: [

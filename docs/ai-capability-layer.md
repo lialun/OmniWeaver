@@ -16,8 +16,6 @@ Implementation lives in `apps/server/src/ai/`. There is no Role configuration la
 
 Adding a business capability includes its tool/resource exposure or explicit host-only reason, relevant Skill guidance or reason that tool documentation suffices, schemas, validation and meaningful tests. Tool and reference drift fails CI. Semantic correctness and real model behavior still require task review.
 
-Previous discussions, historical tool scope and Role designs are archived under `docs/archive/` and are not implementation requirements.
-
 Processing task tools and native chat cards share the same executable graph. Optional external graphical rendering is not required for operations and MCP Apps embedding is not implemented. Selected task context uses typed UIMessage data; the model sees the reference during both live requests and stored replay. See [processing task behavior](tasks.md).
 
 The task workspace adds categorized browsing and a contextual conversation below the graph while reusing the same mounted cards, chat renderer and backend agent. Per-task drafts and conversation bindings prevent task switches from redirecting an in-flight response or mixing the selected context.

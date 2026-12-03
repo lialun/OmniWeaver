@@ -15,7 +15,6 @@ import { authorSources, discoverSources } from '../src/ai/research.ts';
 import { createResearchService } from '../src/research/service.ts';
 import { candidateInput, researchUrl } from '../src/research/contracts.ts';
 import { CollectionError } from '@omniweaver/collector-engine';
-import type { HttpRequester } from '@omniweaver/collector-sdk/host';
 import { createSourceService } from '../src/source/service.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createLlmSettings } from '../src/ai/llm/settings.ts';
@@ -608,7 +607,6 @@ test('the research workbench reads authenticated history and candidate evidence 
   const server = createApiServer(
     app.engine,
     token,
-    undefined,
     undefined,
     undefined,
     undefined,

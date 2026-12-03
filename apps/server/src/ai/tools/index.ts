@@ -359,7 +359,6 @@ export function createPlatformTools(
     }));
   }
 
-  const read = z.object({}).passthrough();
   const noInput = z.object({}).strict();
   const pagination = {
     limit: z.number().int().min(1).max(200).optional(),

@@ -89,10 +89,6 @@ export function authFailureCode(message: string): string | undefined {
   return code && (EXPIRED.has(code) || INVALID.has(code)) ? code : undefined;
 }
 
-export function isCredentialFailure(code: string): boolean {
-  return EXPIRED.has(code) || INVALID.has(code);
-}
-
 /** `expired` is shown as 已过期; every other credential failure as 异常. */
 export function credentialStatus(code: string): 'expired' | 'invalid' {
   return EXPIRED.has(code) ? 'expired' : 'invalid';

@@ -61,8 +61,7 @@ test('HTTP deletion clears thousands of historical runs and item events while pr
     undefined,
     undefined,
     undefined,
-    undefined,
-    { sources } as Parameters<typeof createApiServer>[11],
+    { sources } as Parameters<typeof createApiServer>[10],
   );
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

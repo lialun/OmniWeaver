@@ -205,7 +205,7 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       defaultMethod: 'oauth',
       useProxy: false,
     });
-    const source = await engine.saveSource({
+    await engine.saveSource({
       name: 'OAuth source',
       url: `${origin}/feed`,
       type: 'custom',

@@ -15,7 +15,7 @@ Explicit user requirements take priority. Resolve implementation choices from th
 
 ## Understand the affected path
 
-Read `DESIGN.md`, the relevant parts of `docs/development.md`, and the affected module's source/tests/public exports. Use the [module reference](references/architecture.md) to locate the owner. At the start of a defect investigation or after a user correction, read [verified experience in the same change](references/quality.md#verified-experience-in-the-same-change); apply it during the work, not only while writing the final reply. Read `platform_contract` when changing dynamic-code contracts. Historical `docs/archive/` discussions are not active requirements.
+Read `DESIGN.md`, the relevant parts of `docs/development.md`, and the affected module's source/tests/public exports. Use the [module reference](references/architecture.md) to locate the owner. At the start of a defect investigation or after a user correction, read [verified experience in the same change](references/quality.md#verified-experience-in-the-same-change); apply it during the work, not only while writing the final reply. Read `platform_contract` when changing dynamic-code contracts.
 
 Dependency direction is `runtime ← collector-sdk ← collector-engine ← server`; Web uses public contracts/HTTP. Runtime handles generic compilation, Node/gVisor execution, dependency installation, capability bridging and limits. Collector SDK provides generic contracts/host capabilities. Collector engine owns source validation, adapter inlining, execution and scheduling/storage interfaces. Business services own authorization, locks and commit semantics; HTTP/MCP adapters stay thin.
 

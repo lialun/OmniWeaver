@@ -1,9 +1,6 @@
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { AuthInfo } from '@modelcontextprotocol/server';
-import {
-  createMcpHandler,
-  type McpRequestContext,
-} from '@modelcontextprotocol/server';
+import { createMcpHandler } from '@modelcontextprotocol/server';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { McpStore } from '../../persistence/mcp-store.ts';
 import type { OmniToolRegistry } from '../tools/index.ts';
@@ -17,7 +14,7 @@ export function createMcpHttpHandler(options: {
   onError?: (error: unknown) => void;
 }) {
   const handler = createMcpHandler(
-    (context: McpRequestContext) =>
+    () =>
       createOmniMcpServer(
         {
           ...options.services,

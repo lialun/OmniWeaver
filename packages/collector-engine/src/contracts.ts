@@ -5,10 +5,7 @@ import {
   contentKindSchema,
   publicUrlSchema,
 } from '@omniweaver/collector-sdk/contracts';
-import type {
-  CollectedItem,
-  JsonValue,
-} from '@omniweaver/collector-sdk/contracts';
+import type { CollectedItem } from '@omniweaver/collector-sdk/contracts';
 
 export const sourceInputSchema = z
   .object({

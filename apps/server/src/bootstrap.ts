@@ -691,7 +691,6 @@ export async function bootstrap(config: {
       secretStore,
       settingsStore,
       config.proxyUrl,
-      browserRuntime,
       llmSettings,
       repairService,
       modelInfo,

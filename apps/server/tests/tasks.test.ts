@@ -555,7 +555,6 @@ test('HTTP and an external MCP client create, edit, run and inspect the same dur
     undefined,
     undefined,
     undefined,
-    undefined,
     { tasks: h.service } as ApiDependencies,
   );
   server.listen(0, '127.0.0.1');

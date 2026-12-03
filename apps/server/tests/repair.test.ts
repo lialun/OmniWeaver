@@ -1134,7 +1134,6 @@ test('auto repair recovers from a model disconnect and malformed candidate, then
     app.secretStore,
     app.settingsStore,
     undefined,
-    undefined,
     settings,
     repairService,
   );

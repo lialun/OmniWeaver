@@ -9,7 +9,6 @@ export {
   failureCodeOf,
   formatFailure,
   toCollectionError,
-  isCredentialFailure,
   credentialStatus,
 } from './failures.ts';
 export type {

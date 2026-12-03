@@ -946,7 +946,7 @@ export class ResearchWorkspace {
             ? tr('已连接外部搜索', 'External search connected')
             : tr('公开网页', 'Public pages');
       })
-      .catch((e) => {
+      .catch(() => {
         if (
           this.visible &&
           searchVersion === this.searchSettingsRequest &&

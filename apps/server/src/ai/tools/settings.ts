@@ -402,8 +402,7 @@ export function registerSettingsTools(
     { skills: ['omniweaver-source-sdk'] },
     async ({ code }) => {
       const { compile } = await import('@omniweaver/runtime');
-      const { collectorDeclarations, collectorEntryCheck } =
-        await import('@omniweaver/collector-sdk/host');
+      const { collectorDeclarations } = await import('@omniweaver/collector-sdk/host');
       try {
         await compile(code, {
           moduleName: '@omniweaver/collector-sdk',
@@ -452,8 +451,7 @@ export function registerSettingsTools(
     { skills: ['omniweaver-source-sdk'] },
     async (input) => {
       const { compile } = await import('@omniweaver/runtime');
-      const { collectorDeclarations, collectorEntryCheck } =
-        await import('@omniweaver/collector-sdk/host');
+      const { collectorDeclarations } = await import('@omniweaver/collector-sdk/host');
       try {
         await compile(input.code, {
           moduleName: '@omniweaver/collector-sdk',

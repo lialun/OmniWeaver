@@ -10,9 +10,9 @@
 | --- | --- | --- |
 | 发现与采集 | 专题发现保存目标、候选和运行证据，能复用已有来源并验证新来源。两种采集入口都能产生提交后的内容变化事件。 | 保留发现和重点跟踪的依据，接通可用来源的首批样本与后续增量。 |
 | 判断与存储 | 加工任务支持 `onCollection`、`onTable`、模型调用和逻辑数据表。已有真实文章试验验证了正文分段、完全重复归并和缓存。 | 建立「内容 × 专题」契约，保存相关性、证据、分项评分、判定版本和处理状态。 |
-| 页面与流程 | 工作台能查看任务、结果和表数据。仓库的简报交互示例已有试跑、调整规则和查看部分失败的交互。 | 提供面向读者的配置化页面、稳定的刊期输出，以及有回执的投递。 |
+| 页面与流程 | 工作台能查看任务、结果和表数据，任务运行记录提供试跑与部分失败的检查入口。 | 提供面向读者的配置化页面、稳定的刊期输出，以及有回执的投递。 |
 
-现有能力依据见 [专题发现](research-discovery.md)、[通用流程与组件](workflow-capabilities.md)、[真实验证记录](verification.md#completed-workflow-acceptance--2026-11-24) 和 [简报交互示例](../work/interaction-demo/ai-briefing.html)。
+现有能力依据见 [专题发现](research-discovery.md)、[通用流程与组件](workflow-capabilities.md)、[真实验证记录](verification.md#completed-workflow-acceptance--2026-11-24)。
 
 AIHOT 的站点提供精选、全部动态、事件热点和日报。开源框架已经支持通过信源、提示词、分类和门槛调整行业规则，公开流程包含宽进预筛、独立复评、事件归组和刊期编排。OmniWeaver 首版对齐这些阅读功能，采用现有工作台的交互与视觉风格。AIHOT 面向整站配置行业，OmniWeaver 需要在同一实例上同时运行多个专题，使来源、原文和可复用加工结果在专题之间共享。 [AIHOT 站点](https://aihot.news/) · [AIHOT 仓库](https://github.com/KKKKhazix/AIHOT) · [精选与校准](https://github.com/KKKKhazix/AIHOT/blob/main/docs/selection.md)
 

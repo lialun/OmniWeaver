@@ -1,7 +1,6 @@
 import { fixtureExecute } from '@omniweaver/runtime/testing';
 import { PGlite } from '@electric-sql/pglite';
 import { readFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { createCollectorEngine, type EngineOptions } from '@omniweaver/collector-engine';
 import { createCollectorCapabilities } from '@omniweaver/collector-sdk/host';
 import type {

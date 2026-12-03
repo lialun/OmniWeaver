@@ -11,7 +11,6 @@ import { createLlmClient } from '../src/ai/llm/client.ts';
 import { sessionModel } from '../src/ai/llm/provider.ts';
 import { toolProtocolRecovery } from '../src/ai/llm/tool-protocol.ts';
 import { wrapLanguageModel } from 'ai';
-import { createServer } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createApiServer, type ApiDependencies } from '../src/http/server.ts';
@@ -540,7 +539,6 @@ test('usage queries share authenticated HTTP and MCP validation', async () => {
     app.engine,
     'test-only-token-not-for-real-deployment',
     () => {},
-    undefined,
     undefined,
     undefined,
     undefined,

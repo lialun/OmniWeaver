@@ -469,7 +469,6 @@ test('HTTP and external MCP provision and use the same structured table', async 
     undefined,
     undefined,
     undefined,
-    undefined,
     { tables } as ApiDependencies,
   );
   server.listen(0, '127.0.0.1');

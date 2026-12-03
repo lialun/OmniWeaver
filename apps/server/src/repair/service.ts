@@ -29,7 +29,6 @@ import type {
   RepairReport,
   RepairStore,
   RepairStatus,
-  RepairViewStatus,
 } from '../persistence/repair-store.ts';
 import type { ConversationStore } from '../persistence/conversation-store.ts';
 import type { LockManager } from '../persistence/locks.ts';

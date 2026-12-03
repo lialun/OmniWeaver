@@ -38,7 +38,7 @@ If either directory is missing or empty, do the following **before any other wor
 
 Dependency direction is runtime ← collector-sdk ← collector-engine ← server. Web only uses public contracts/HTTP. Cross-package imports use public exports, never private relative paths.
 
-The host stays stable while sources, login drivers and shared adapters change as database artifacts. Ordinary collection is deterministic; AI is used for authoring/maintenance or explicitly enabled repair. Host validation controls writes. Read [DESIGN.md](DESIGN.md) for the current architecture; `docs/archive/` is historical discussion, not active requirements.
+The host stays stable while sources, login drivers and shared adapters change as database artifacts. Ordinary collection is deterministic; AI is used for authoring/maintenance or explicitly enabled repair. Host validation controls writes. Read [DESIGN.md](DESIGN.md) for the current architecture.
 
 ## KISS, SOLID, Occam's razor and boundaries
 

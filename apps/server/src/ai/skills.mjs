@@ -50,7 +50,7 @@ export function metadataList(skill, name) {
   return (skill.metadata[name] ?? '').split(/\s+/).filter(Boolean);
 }
 
-export function safeSkillPath(root, id, path = 'SKILL.md') {
+function safeSkillPath(root, id, path = 'SKILL.md') {
   if (
     !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) ||
     isAbsolute(path) ||

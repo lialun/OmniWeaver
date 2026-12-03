@@ -155,7 +155,7 @@ async function submitCookie(
 }
 
 test('a Cookie request header is stored as Playwright cookies JSON', async () => {
-  const { db, auth, secrets, source, store } = await setup();
+  const { db, auth, store } = await setup();
   try {
     const done = await submitCookie(auth, 'guest_id=v1%3A123; ct0=token-value');
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
@@ -175,7 +175,7 @@ test('a Cookie request header is stored as Playwright cookies JSON', async () =>
 });
 
 test('a JSON cookie array is filtered by the binding cookie domains', async () => {
-  const { db, auth, secrets, source, store } = await setup();
+  const { db, auth, store } = await setup();
   try {
     const value = JSON.stringify([
       { name: 'auth_token', value: 'a', domain: '.x.com', path: '/' },
@@ -223,7 +223,7 @@ test('direct credential import also accepts a Cookie header', async () => {
 });
 
 test('a malformed Cookie value fails the login with human text and no stored value', async () => {
-  const { db, auth, secrets, source, store } = await setup();
+  const { db, auth, store } = await setup();
   try {
     const done = await submitCookie(auth, 'not a cookie header');
     assert.equal(done.status, 'failed', JSON.stringify(done));
@@ -242,7 +242,7 @@ test('a malformed Cookie value fails the login with human text and no stored val
 });
 
 test('a saved login stays "saved" until verification reports it expired', async () => {
-  const { db, auth, secrets, source, store } = await setup();
+  const { db, auth, store } = await setup();
   try {
     const saved = await submitCookie(auth, 'auth_token=abc; ct0=def');
     assert.equal(saved.status, 'succeeded', JSON.stringify(saved));

@@ -116,8 +116,6 @@ A business change includes its shared validation, AI exposure, relevant guidance
 
 Run `npm run check`, `npm test`, `npm run build`. AI regression tests are included in `npm test`, with `npm run test:ai` as a focused entry. Reviewed tool contract fixtures catch unintended changes. Web and Docker changes add their respective checks. Real model/site/client smoke results must be distinguished from deterministic fixtures.
 
-Historical discussions are archived in `docs/archive/`; they are not active contracts.
-
 Authentication code lives in `auth_drivers`; `auth_connections` combines account configuration, status and one encrypted credential bundle. A source selects `{ driverKey, connectionId }`, while a platform adapter may declare only an `authRequirement` hint. Sources resolve the same connection without credential copies. New logins deduplicate by verified account identity and authorization context; source deletion leaves connections intact.
 
 Custom non-OAuth renewal uses the driver's persisted `refresh` recipe. Resolving a due credential coalesces the account's renewal, waits for the bounded background event and re-reads its committed bundle before injection. A failed renewal retains the previous bundle and shares a one-minute retry cooldown for that version; a new authorization is not blocked by an older failure. Credentials without a recipe retain their existing behavior. Site renewal requests and timing remain dynamic driver code. Explicitly selected account Cookie headers take precedence over a source's older response-cookie jar.

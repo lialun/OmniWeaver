@@ -12,12 +12,17 @@ function deferred() {
   return { promise, release };
 }
 
-async function fixture(page: Page, layout: 'list' | 'media' = 'media') {
+async function fixture(
+  page: Page,
+  layout: 'list' | 'media' = 'media',
+  reference = itemId,
+) {
   const state = {
     failMedia: false,
     failRows: false,
     mediaGate: undefined as ReturnType<typeof deferred> | undefined,
     video: false,
+    emptyMedia: false,
     mediaReads: 0,
     recordReads: 0,
     videoReads: 0,
@@ -28,7 +33,7 @@ async function fixture(page: Page, layout: 'list' | 'media' = 'media') {
       title: '观察影像',
       summary: '第一节研究说明。\n\n' + '完整保存的研究内容。\n\n'.repeat(100),
       transcript: '原始转录文字。\n\n' + '逐句保存的转录。\n\n'.repeat(100),
-      itemId,
+      itemId: reference,
       source: '测试档案',
     },
   };
@@ -86,12 +91,14 @@ async function fixture(page: Page, layout: 'list' | 'media' = 'media') {
           json: { error: 'MEDIA_READ_FAILED' },
         });
       return json({
-        attachments: [
-          {
-            assetId: state.video ? videoId : imageId,
-            contentType: state.video ? 'video/mp4' : 'image/png',
-          },
-        ],
+        attachments: state.emptyMedia
+          ? []
+          : [
+              {
+                assetId: state.video ? videoId : imageId,
+                contentType: state.video ? 'video/mp4' : 'image/png',
+              },
+            ],
       });
     }
     if (url.pathname === '/api/assets/' + videoId) {
@@ -361,3 +368,163 @@ for (const theme of ['light', 'dark'] as const) {
     });
   }
 }
+
+test('ordinary detail media states keep their actual themed surface and readable recovery', async ({
+  page,
+}, info) => {
+  const state = await fixture(page, 'list');
+  state.emptyMedia = true;
+  state.mediaGate = deferred();
+  await page.locator('.tc-card').click();
+  const record = page.locator('.tc-record-page'),
+    media = record.locator('[data-media]');
+  await expect(media).toHaveAttribute('aria-busy', 'true');
+  await expect(media.getByRole('status')).toHaveText('正在读取媒体…');
+  await auditAcrossThemes(page, info, 'ordinary-media-loading');
+  state.mediaGate.release();
+  await expect(media).toHaveText('暂无本地媒体');
+  await expect(media).not.toHaveAttribute('aria-busy');
+  await expect(media.getByRole('button')).toHaveCount(0);
+  await expect(
+    record.locator('.tc-section:not([hidden]) .tc-prose'),
+  ).toContainText('完整保存的研究内容');
+  await auditAcrossThemes(page, info, 'ordinary-media-empty');
+  const layout = (await record.locator('.tc-record-layout').boundingBox())!;
+  const reading = (await record.locator('.tc-article-body').boundingBox())!;
+  expect(reading.width).toBeGreaterThanOrEqual(layout.width - 2);
+});
+
+for (const reference of ['', 'unavailable-item', '-'.repeat(36)])
+  test(`ordinary detail does not leave an empty media column for reference ${JSON.stringify(reference)}`, async ({
+    page,
+  }) => {
+    const state = await fixture(page, 'list', reference);
+    await page.locator('.tc-card').click();
+    await expect(page.locator('.tc-record-page h1')).toHaveText('观察影像');
+    await expect(page.locator('.tc-media-column')).toHaveCount(0);
+    expect(state.mediaReads).toBe(0);
+  });
+
+test.describe('ordinary media touch interaction', () => {
+  test.use({ hasTouch: true });
+  test('catalog controls and record text sections have usable independent touch targets', async ({
+    page,
+  }) => {
+    await fixture(page, 'list');
+    await page.setViewportSize({ width: 390, height: 640 });
+    expect(
+      await page.evaluate(() => matchMedia('(pointer:coarse)').matches),
+    ).toBe(true);
+    for (const control of await page.locator('.tc-density button').all()) {
+      const r = (await control.boundingBox())!;
+      expect(r.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.locator('.tc-card').tap();
+    for (const tab of await page.locator('.tc-text-tabs button').all()) {
+      const r = (await tab.boundingBox())!;
+      expect(r.height).toBeGreaterThanOrEqual(44);
+    }
+    await page
+      .locator('.tc-text-tabs')
+      .getByRole('tab', { name: '逐字转写' })
+      .tap();
+    await expect(page.locator('.tc-section:not([hidden])')).toContainText(
+      '原始转录文字',
+    );
+  });
+});
+
+for (const keepFocus of [true, false])
+  test(`empty-media recovery preserves the active text and ${keepFocus ? 'owned' : 'newer'} focus`, async ({
+    page,
+  }) => {
+    const state = await fixture(page, 'list');
+    state.failMedia = true;
+    await page.locator('.tc-card').click();
+    const record = page.locator('.tc-record-page'),
+      media = record.locator('[data-media]');
+    await expect(media.getByRole('button', { name: '重试读取' })).toBeVisible();
+    const text = record.getByRole('tab', { name: '逐字转写' });
+    await text.click();
+    const content = record.locator('.tc-section:not([hidden]) .tc-prose');
+    const node = await content.elementHandle();
+    await page.evaluate(() => window.scrollBy(0, 900));
+    state.failMedia = false;
+    state.emptyMedia = true;
+    state.mediaGate = deferred();
+    await media.getByRole('button', { name: '重试读取' }).click();
+    await expect(media.getByRole('status')).toBeFocused();
+    if (!keepFocus) await text.click();
+    state.mediaGate.release();
+    await expect(media).toHaveClass('is-empty');
+    await expect(media).toHaveText('暂无本地媒体');
+    await expect(keepFocus ? media : text).toBeFocused();
+    if (keepFocus) await expect(media).toBeInViewport({ ratio: 1 });
+    expect(await node!.evaluate((el) => el.isConnected)).toBe(true);
+    await expect(content).toContainText('原始转录文字');
+    const layout = (await record.locator('.tc-record-layout').boundingBox())!,
+      reading = (await record.locator('.tc-article-body').boundingBox())!;
+    expect(reading.width).toBeGreaterThanOrEqual(layout.width - 2);
+  });
+
+test('confirmed empty media does not lose a paragraph already being read', async ({
+  page,
+}) => {
+  const state = await fixture(page, 'list');
+  state.emptyMedia = true;
+  state.mediaGate = deferred();
+  await page.route('**/api/tables/media-records/rows?*', async (route) => {
+    const text = Array.from(
+      { length: 60 },
+      (_, i) =>
+        `阅读段落 ${i}。` +
+        '这是保存的长段落，媒体读取不应重建它或改变当前阅读的记录。'.repeat(20),
+    ).join('\n\n');
+    return route.fulfill({
+      json: {
+        items: [
+          {
+            key: 'record-a',
+            value: {
+              title: '观察影像',
+              summary: text,
+              transcript: '原始转录文字',
+              itemId,
+              source: '测试档案',
+            },
+          },
+        ],
+        nextOffset: null,
+        total: 1,
+      },
+    });
+  });
+  await page.locator('.tc-card').click();
+  const record = page.locator('.tc-record-page'),
+    media = record.locator('[data-media]');
+  await expect(media).toHaveAttribute('aria-busy', 'true');
+  const paragraph = record
+    .locator('.tc-section:not([hidden]) .tc-prose p')
+    .nth(30);
+  await paragraph.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  const before = (await paragraph.boundingBox())!;
+  state.mediaGate.release();
+  await expect(media).toHaveClass('is-empty');
+  await expect
+    .poll(async () => (await paragraph.boundingBox())!.y)
+    .toBeLessThan(150);
+  await expect
+    .poll(
+      async () =>
+        (await paragraph.boundingBox())!.y +
+        (await paragraph.boundingBox())!.height,
+    )
+    .toBeGreaterThan(0);
+  expect(before.y).toBeLessThan(150);
+});

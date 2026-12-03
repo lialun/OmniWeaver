@@ -720,27 +720,6 @@
   letter-spacing: 0;
   white-space: nowrap;
 }
-.workflow-port {
-  display: flex;
-  align-items: start;
-  gap: 6px;
-  min-width: 0;
-  font-size: 10px;
-  line-height: 1.5;
-  color: var(--muted);
-  text-align: left;
-  overflow: hidden;
-  max-height: 30px;
-}
-.workflow-port em {
-  font-size: 9px;
-  font-style: normal;
-  white-space: nowrap;
-  opacity: 0.7;
-}
-.workflow-port.output {
-  color: var(--teal);
-}
 .workflow-map .flow-canvas-controls {
   top: 10px;
   bottom: auto;
@@ -841,15 +820,6 @@
 }
 .flow-node-state[data-status='running'] {
   color: var(--theme-info, #3183a2);
-}
-.flow-owner {
-  font-size: 10px;
-  color: var(--muted);
-  margin-top: -3px;
-}
-.flow-canvas-react .workflow-port {
-  font-size: 11px;
-  line-height: 1.5;
 }
 .flow-canvas-react .flow-object.kind-start,
 .task-graph .flow-object.task-trigger.kind-start {
@@ -997,11 +967,6 @@
   border: 2px solid var(--muted);
   border-radius: 50%;
 }
-.workflow-map-legend .legend-external {
-  width: 18px;
-  border-top: 2px dashed var(--muted);
-  opacity: 0.45;
-}
 .workflow-inspector-io {
   margin-top: 18px;
   padding-top: 14px;
@@ -1041,12 +1006,6 @@
 .workflow-description {
   font-size: 11px;
   line-height: 1.7;
-}
-.workflow-external-note {
-  padding: 7px 9px;
-  background: var(--canvas);
-  border: 1px dashed var(--border);
-  border-radius: 5px;
 }
 @container flow-canvas (max-width: 600px) {
   .flow-canvas-react .react-flow__minimap {
@@ -1088,29 +1047,11 @@
 .flow-canvas-react .flow-object.is-inactive.selected {
   opacity: 1;
 }
-.flow-automation-off {
-  color: var(--muted);
-  font-weight: 500;
-}
 .flow-canvas-react .flow-edge.tentative path {
   stroke-dasharray: 5 5;
 }
 .workflow-map-legend .legend-read {
   border-top-style: dashed;
-}
-
-.flow-canvas-react .workflow-port {
-  flex-shrink: 0;
-  max-height: 18px;
-}
-.flow-canvas-react .workflow-port em {
-  flex-shrink: 0;
-}
-.flow-canvas-react .workflow-port > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Keep graph content readable and separate node identity from execution state. */
@@ -1145,9 +1086,6 @@
 .flow-canvas-react .flow-object.kind-workflow strong {
   min-height: 34px;
   line-height: 1.3;
-}
-.flow-canvas-react .flow-object.is-inactive .flow-automation-off {
-  font-weight: 600;
 }
 .flow-edge-caption {
   pointer-events: auto;

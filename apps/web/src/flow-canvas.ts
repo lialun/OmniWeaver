@@ -654,10 +654,10 @@ export class FlowCanvas {
       ? this.viewportFor(this.initialNodes)
       : { x: 18, y: 12, zoom: 1 };
     function Diagram() {
-      const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>(
+      const [nodes, , onNodesChange] = useNodesState<CanvasNode>(
         controller.initialNodes,
       );
-      const [edges, setEdges, onEdgesChange] = useEdgesState<CanvasEdge>(
+      const [edges, , onEdgesChange] = useEdgesState<CanvasEdge>(
         controller.initialEdges,
       );
       const [zoom, setZoom] = useState(initialViewport.zoom);

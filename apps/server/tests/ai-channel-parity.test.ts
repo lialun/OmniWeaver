@@ -631,7 +631,7 @@ test('capped create results retain the committed source ID and a complete read p
         create: async () => ({ code: 'x'.repeat(60_000), id }),
       } as unknown as PlatformServices['sources'],
     },
-    (body, index) => {
+    (_body, index) => {
       if (index === 1)
         return invoke('sources_create', {
           name: 'Fixture',

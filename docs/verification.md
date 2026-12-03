@@ -1,5 +1,13 @@
 # Verification record
 
+## Repository cleanup — 2026-12-03 (Asia/Shanghai)
+
+- Reviewed the 475 tracked files against production imports, package exports, dynamic loading, documented script entry points, static assets and CSS references. Remaining production modules and dependencies have consumers; SDK declarations used by dynamic code remain part of the contract.
+- Removed 21 obsolete files: seven standalone provider-prototype Python files, seven frontend starter assets, two HTML prototypes and five superseded architecture/design documents. Updated their documentation consumers. Removed the empty legacy collector directory and 543 disposable test-result files (154,280,843 bytes), preserving runtime data, credentials and local audit evidence.
+- Removed unused imports, helpers, exports and parameters, including the unused HTTP browser argument and its callers. Removed 82 obsolete CSS selectors, eliminating 65 rules entirely; dynamically generated classes and library styles remain intact.
+- Enabled `noUnusedLocals` and `noUnusedParameters` in both TypeScript configurations so `npm run check` catches unused local code. Corrected stale provider/installer guidance in the development documentation.
+- Validation: `npm run check` passed; `npm test` passed 726 tests with three real-gVisor tests skipped by their existing environment gates; `npm run build` passed; `OMNIWEAVER_WEB_TEST_PORT=4187 npm run test:web` passed all 769 tests. Deleted-document links and removed starter assets in the fresh build were checked. No live platform data or deployment was changed; fixture results do not establish real-site login or gVisor isolation.
+
 ## Continued AI-topic acceptance — 2026-11-28 (Asia/Shanghai)
 
 The topic has **not** met AIHOT parity or sustained autonomous-discovery acceptance. The following evidence supersedes earlier provisional throughput claims without erasing the earlier failed runs.

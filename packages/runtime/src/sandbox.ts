@@ -698,5 +698,3 @@ const defaultRuntime = createNodeRuntime({
   image: process.env.RUNTIME_IMAGE,
 });
 export const execute = defaultRuntime.execute;
-export const clearWorkspace = defaultRuntime.clearWorkspace;
-export const runtimeStatus = defaultRuntime.status;

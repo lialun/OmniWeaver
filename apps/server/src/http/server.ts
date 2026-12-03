@@ -14,7 +14,6 @@ import { maxReportBodyBytes, type ReportService } from '../report/service.ts';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import {
   CollectionError,
@@ -23,10 +22,7 @@ import {
   toCollectionError,
 } from '@omniweaver/collector-engine';
 import type { CollectorEngine } from '@omniweaver/collector-engine';
-import type {
-  AssetStore,
-  BrowserRuntime,
-} from '@omniweaver/collector-sdk/host';
+import type { AssetStore } from '@omniweaver/collector-sdk/host';
 import { parseProxyUrl } from '@omniweaver/collector-sdk/host';
 import { rssTemplate } from '@omniweaver/collector-sdk/guest';
 import type { LlmSettings } from '../ai/llm/settings.ts';
@@ -197,7 +193,6 @@ export function createApiServer(
   secretStore?: SecretStore,
   settingsStore?: SettingsStore,
   envProxyUrl?: string,
-  browserRuntime?: BrowserRuntime,
   llmSettings?: LlmSettings,
   repairService?: RepairService,
   modelInfo?: ModelInfoService,

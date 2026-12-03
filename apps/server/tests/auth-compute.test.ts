@@ -170,7 +170,7 @@ for (const dedicated of [false, true])
           defaultMethod: 'password',
           useProxy: false,
         });
-        const source = await engine.saveSource({
+        await engine.saveSource({
           name: 'Compute source',
           url: 'https://example.com/feed',
           type: 'custom',

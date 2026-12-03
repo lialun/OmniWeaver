@@ -3,7 +3,6 @@ import { taskSelectionSchema, type TaskSelection } from '../tasks/contracts.ts';
 import { researchSelection, type ResearchSelection } from '../research/contracts.ts';
 import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   APICallError,
   JSONParseError,
@@ -262,13 +261,6 @@ function safeAgentError(error: unknown): string {
   )
     return '模型请求超时';
   return 'AI 请求失败，请稍后重试';
-}
-
-function endpointBase(endpoint: string): string {
-  const base = endpoint.trim().replace(/\/+$/, '');
-  return base.endsWith('/chat/completions')
-    ? base.slice(0, -'/chat/completions'.length)
-    : base;
 }
 
 function textOf(value: unknown): string {
@@ -650,11 +642,6 @@ export function createUiAgentService(options: {
         tokens: estimateMessageTokens(item.message),
       });
 
-    // The whole replay exceeds the token budget: the caller auto-compacts so
-    // stored messages are summarized instead of being dropped silently.
-    const totalTokens = replay.reduce((sum, item) => sum + item.tokens, 0);
-    const uncoveredOldest = totalTokens > budget;
-
     let start = replay.length;
     let used = 0;
     while (start > 0 && replay.length - start < MAX_HISTORY_MESSAGES) {
@@ -755,13 +742,11 @@ export function createUiAgentService(options: {
     {
       reason,
       settings,
-      budget,
       keepTokens,
       announce = true,
     }: {
       reason: 'manual' | 'auto' | 'recovery';
       settings: LlmSettingsPrivate;
-      budget: number;
       /** Verbatim recent tail preserved beside the summary. */
       keepTokens: number;
       announce?: boolean;
@@ -923,11 +908,6 @@ export function createUiAgentService(options: {
         const compacted = await runCompaction(conversationId, {
           reason: 'manual',
           settings,
-          budget: historyBudgetTokens(
-            settings.contextTokens,
-            modelInfo,
-            context.content,
-          ),
           keepTokens: 0,
           announce: false,
         });
@@ -956,7 +936,6 @@ export function createUiAgentService(options: {
             await runCompaction(conversationId, {
               reason: 'auto',
               settings,
-              budget,
               keepTokens: COMPACT_KEEP_TOKENS,
             });
           } catch {
@@ -1159,7 +1138,6 @@ export function createUiAgentService(options: {
             await runCompaction(prepared.conversationId, {
               reason: 'recovery',
               settings: prepared.settings,
-              budget: 0,
               keepTokens: 0,
             });
             throw new CollectionError(
@@ -1237,7 +1215,6 @@ export function createUiAgentService(options: {
               void runCompaction(prepared.conversationId, {
                 reason: 'recovery',
                 settings: prepared.settings,
-                budget: 0,
                 keepTokens: 0,
               }).catch(() => {});
             return safeAgentError(prepared.protocolFailure() ?? error);
