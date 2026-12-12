@@ -32,6 +32,7 @@ import { SdkError } from './errors.ts';
 export {
   createHttpBroker,
   createDohResolver,
+  createProxyResolver,
   decodeText,
   isPublicAddress,
 } from './http.ts';
@@ -298,16 +299,38 @@ export function createCollectorCapabilities(
   ): Promise<HttpResponse> {
     if (url.length > 4096) throw new SdkError('URL_LIMIT');
     const headers = await headersWithCookies(url, requestOptions.headers);
+    const explicitCookie = Object.keys(requestOptions.headers ?? {}).some(
+      (name) => name.toLowerCase() === 'cookie',
+    );
+    let observedCookies = false;
     const response = await request(
       url,
       {
         ...requestOptions,
         timeoutMs: requestOptions.timeoutMs ?? 15_000,
         headers,
+        ...(jar && {
+          headersForUrl: async (target: URL, base: Record<string, string>) => {
+            const scoped = { ...base };
+            // A jar-derived header is not an explicit credential: recalculate
+            // it for every host/path rather than replaying the initial path.
+            if (!explicitCookie) delete scoped.cookie;
+            const supplied = requestOptions.headersForUrl
+              ? await requestOptions.headersForUrl(target, scoped)
+              : scoped;
+            return (await headersWithCookies(target.href, supplied)) ?? {};
+          },
+          onSetCookies: async (target: URL, values: string[]) => {
+            observedCookies = true;
+            await collectCookies(target.href, values);
+            await requestOptions.onSetCookies?.(target, values);
+          },
+        }),
       },
       signal,
     );
-    await collectCookies(response.url, response.setCookies);
+    // Custom requesters can provide a single final response without broker hooks.
+    if (!observedCookies) await collectCookies(response.url, response.setCookies);
     return response;
   }
 
@@ -455,6 +478,7 @@ export function createCollectorCapabilities(
         {
           method,
           headers,
+          sensitiveHeaders: input.credential ? [input.credential.header ?? 'authorization'] : undefined,
           body,
           maxBytes: input.maxBytes,
           timeoutMs: input.timeoutMs,
@@ -582,6 +606,7 @@ export function createCollectorCapabilities(
         {
           method: 'GET',
           headers,
+          sensitiveHeaders: input.credential ? [input.credential.header ?? 'authorization'] : undefined,
           binary: true,
           maxBytes,
           timeoutMs: input.timeoutMs ?? 120_000,

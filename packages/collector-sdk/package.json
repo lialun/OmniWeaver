@@ -13,6 +13,7 @@
     "./auth/guest": "./src/auth/guest.ts"
   },
   "dependencies": {
+    "@omniweaver/runtime": "0.0.0",
     "@mozilla/readability": "^0.6.0",
     "cheerio": "^1.2.0",
     "http-proxy-agent": "9.1.0",

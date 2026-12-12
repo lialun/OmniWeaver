@@ -222,3 +222,80 @@ test(
     }
   },
 );
+
+test('HTTP and browser CONNECT pin the same public address even when IPv6 is first', async () => {
+  const proxy = createServer();
+  const seen: string[] = [];
+  proxy.on('request', (req, res) => {
+    seen.push(new URL(req.url!).hostname);
+    res.end('fixture');
+  });
+  proxy.on('connect', (req, socket) => {
+    seen.push(new URL('https://' + req.url).hostname);
+    socket.end('HTTP/1.1 403 Denied\r\n\r\n');
+  });
+  await new Promise<void>((ok) => proxy.listen(0, '127.0.0.1', ok));
+  const endpoint =
+    'http://127.0.0.1:' +
+    (proxy.address() as import('node:net').AddressInfo).port;
+  const resolve = async () => [
+    { address: '2606:4700:4700::1111', family: 6 },
+    { address: '93.184.216.34', family: 4 },
+  ];
+  const signal = AbortSignal.timeout(5000);
+  try {
+    const request = createHttpBroker({}, { resolve, proxy: endpoint });
+    await request('http://example.invalid/', {}, signal);
+    const connect = createTcpConnector({
+      resolve,
+      proxy: async () => endpoint,
+    });
+    await assert.rejects(
+      connect('example.invalid', 443, signal),
+      /NETWORK_DENIED/,
+    );
+    assert.deepEqual(seen, ['93.184.216.34', '93.184.216.34']);
+  } finally {
+    proxy.close();
+  }
+});
+
+test('proxy destinations fail closed on invalid or mixed resolver replies before sending', async () => {
+  const publicIp = { address: '93.184.216.34', family: 4 };
+  for (const answers of [
+    [],
+    [{ ...publicIp, family: 6 }],
+    [publicIp, { address: '198.18.0.2', family: 4 }],
+    [publicIp, { address: '::ffff:127.0.0.1', family: 6 }],
+    [publicIp, { address: '169.254.169.254', family: 4 }],
+    [publicIp, { address: 'not-an-ip.invalid', family: 4 }],
+  ]) {
+    let sent = false;
+    const resolve = async () => answers;
+    const req = createHttpBroker(
+      {},
+      {
+        resolve,
+        proxy: 'http://127.0.0.1:8080',
+        transport: async () => {
+          sent = true;
+          return { status: 200, body: 'unexpected' };
+        },
+      },
+    );
+    const signal = AbortSignal.timeout(3000);
+    await assert.rejects(
+      req('https://test.invalid', {}, signal),
+      /NETWORK_DENIED/,
+    );
+    const connect = createTcpConnector({
+      resolve,
+      proxy: async () => 'http://127.0.0.1:1',
+    });
+    await assert.rejects(
+      connect('test.invalid', 443, signal),
+      /NETWORK_DENIED/,
+    );
+    assert.equal(sent, false);
+  }
+});

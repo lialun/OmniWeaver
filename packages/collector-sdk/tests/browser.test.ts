@@ -17,7 +17,12 @@ test('new sessions reconnect after the browser disconnects without reviving old 
   const launch = () =>
     chromium.launch({
       headless: true,
-      args: [`--remote-debugging-port=${address.port}`],
+      args: [
+        `--remote-debugging-port=${address.port}`,
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--disable-quic',
+        '--enable-automation',
+      ],
     });
   let browser = await launch();
   const runtime = createBrowserRuntime({
@@ -38,6 +43,11 @@ test('new sessions reconnect after the browser disconnects without reviving old 
         { expression: '1' },
         signal(),
       ),
+      /BROWSER_SESSION_LOST/,
+    );
+    assert.equal(
+      await oldScope.command('close', first.sessionId, {}, signal()),
+      null,
     );
     const opened = await Promise.all(
       nextScopes.map((scope) => scope.command('open', null, {}, signal())),

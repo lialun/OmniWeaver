@@ -4,11 +4,8 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { parseProxyUrl } from './proxy.ts';
-import { lookup } from 'node:dns/promises';
 import { connect as tcpConnect, isIP } from 'node:net';
-import { isPublicAddress } from './http.ts';
-import { matchesNetworkAllowlist } from './network.ts';
-import type { Address } from './http.ts';
+import { resolveDestination, type DestinationResolver } from './network.ts';
 
 function httpTunnel(
   proxy: string,
@@ -70,7 +67,7 @@ function httpTunnel(
 export function createTcpConnector(
   options: {
     proxy?: () => Promise<string | undefined>;
-    resolve?: (hostname: string) => Promise<Address[]>;
+    resolve?: DestinationResolver;
     privateNetworkAllowlist?: () => Promise<readonly string[]>;
   } = {},
 ) {
@@ -85,36 +82,26 @@ export function createTcpConnector(
     )
       throw new Error('NETWORK_DENIED');
     const rules = (await options.privateNetworkAllowlist?.()) ?? [];
-    if (isIP(hostname) && !matchesNetworkAllowlist(hostname, rules))
-      throw new Error('NETWORK_DENIED');
-    const addresses = isIP(hostname)
-      ? [{ address: hostname, family: isIP(hostname) }]
-      : await (
-          options.resolve ??
-          ((name) => lookup(name, { all: true, verbatim: true }))
-        )(hostname);
-    if (
-      !addresses.length ||
-      addresses.some(
-        (item) =>
-          !isPublicAddress(item.address) &&
-          !matchesNetworkAllowlist(item.address, rules),
-      )
-    )
-      throw new Error('NETWORK_DENIED');
-    signal.throwIfAborted();
     const proxy = await options.proxy?.();
+    if (proxy) parseProxyUrl(proxy);
+    signal.throwIfAborted();
+    const target = await resolveDestination(
+      hostname,
+      rules,
+      options.resolve,
+      proxy,
+    );
+    signal.throwIfAborted();
     if (proxy) {
-      parseProxyUrl(proxy);
       if (!proxy.startsWith('socks5:'))
-        return await httpTunnel(proxy, addresses[0].address, port, signal);
+        return await httpTunnel(proxy, target.address, port, signal);
       const agent = new SocksProxyAgent(proxy, { timeout: 10000 });
       // Public connect API; destination is the validated literal IP, never proxy-side DNS.
       const req = new EventEmitter() as ClientRequest;
       req.getHeader = () => hostname;
       req.path = '/';
       const socket = await agent.connect(req, {
-        host: addresses[0].address,
+        host: target.address,
         port,
         secureEndpoint: false,
       });
@@ -133,8 +120,8 @@ export function createTcpConnector(
     }
     return await new Promise<import('node:net').Socket>((resolve, reject) => {
       const socket = tcpConnect({
-        host: addresses[0].address,
-        family: addresses[0].family,
+        host: target.address,
+        family: target.family,
         port,
         signal,
       });

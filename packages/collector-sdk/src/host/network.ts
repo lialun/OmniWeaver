@@ -1,3 +1,5 @@
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
 
 /** Host-owned IPv4 wildcards and IPv4/IPv6 CIDRs. Never supplied by guest code. */
@@ -64,4 +66,55 @@ export function matchesNetworkAllowlist(
   } catch {
     return false;
   }
+}
+
+export function isPublicAddress(address: string): boolean {
+  try {
+    return ipaddr.process(address).range() === 'unicast';
+  } catch {
+    return false;
+  }
+}
+
+export interface Address {
+  address: string;
+  family: number;
+}
+
+/** The host supplies the route once, for both lookup and the resulting socket. */
+export type DestinationResolver = (
+  hostname: string,
+  proxy?: string,
+) => Promise<Address[]>;
+
+export function systemLookup(hostname: string): Promise<Address[]> {
+  return lookup(hostname, { all: true, verbatim: true });
+}
+
+/** Validate every answer before selecting one address for the actual connection. */
+export async function resolveDestination(
+  hostname: string,
+  rules: readonly string[],
+  resolve: DestinationResolver = systemLookup,
+  proxy?: string,
+): Promise<Address> {
+  const family = isIP(hostname);
+  if (family) {
+    if (!matchesNetworkAllowlist(hostname, rules))
+      throw new Error('NETWORK_DENIED');
+    return { address: hostname, family };
+  }
+  const addresses = await resolve(hostname, proxy);
+  if (
+    !addresses?.length ||
+    addresses.some(
+      (item) =>
+        !isIP(item.address) ||
+        isIP(item.address) !== item.family ||
+        (!isPublicAddress(item.address) &&
+          !matchesNetworkAllowlist(item.address, rules)),
+    )
+  )
+    throw new Error('NETWORK_DENIED');
+  return addresses.find((item) => item.family === 4) ?? addresses[0];
 }

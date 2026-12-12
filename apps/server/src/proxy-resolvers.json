@@ -1,0 +1,4 @@
+[
+  { "url": "https://dns.google/resolve", "bootstrapAddress": "8.8.8.8" },
+  { "url": "https://cloudflare-dns.com/dns-query", "bootstrapAddress": "1.1.1.1" }
+]

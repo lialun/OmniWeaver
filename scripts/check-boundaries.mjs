@@ -6,7 +6,7 @@ import ts from 'typescript';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const rules = {
   runtime: [],
-  'collector-sdk': ['@omniweaver/collector-sdk'],
+  'collector-sdk': ['@omniweaver/runtime', '@omniweaver/collector-sdk'],
   'collector-engine': [
     '@omniweaver/runtime',
     '@omniweaver/collector-sdk',
@@ -96,8 +96,11 @@ async function scan(directory, owner) {
           fail('host API in web');
         if (
           owner === 'collector-sdk' &&
-          /\/(guest|contracts)\//.test(path) &&
-          (value.startsWith('node:') || value.includes('/host'))
+          /\/(guest|contracts)(?:\/|\.[cm]?[jt]sx?$)/.test(path) &&
+          (value.startsWith('node:') ||
+            value.includes('/host') ||
+            (value.startsWith('@omniweaver/runtime') &&
+              value !== '@omniweaver/runtime/contracts'))
         )
           fail('guest/contracts import host implementation');
       }

@@ -1,3 +1,4 @@
+import proxyResolvers from './proxy-resolvers.json' with { type: 'json' };
 import { createAiUsageService } from './ai/usage.ts';
 import { createFeedbackService } from './ai/feedback.ts';
 import { createTaskStore } from './persistence/task-store.ts';
@@ -30,6 +31,8 @@ import {
   itemAssetIds,
   createHttpBroker,
   createDohResolver,
+  createProxyResolver,
+  type DohOptions,
   createBrowserRuntime,
   parseProxyUrl,
   SdkError,
@@ -71,14 +74,14 @@ export async function bootstrap(config: {
   host: string;
   port: number;
   publicBaseUrl?: string;
-  doh?: { url: string; bootstrapAddress: string };
+  doh?: DohOptions;
   assetsDir?: string;
   browserCdpUrl?: string;
   browserCdpToken?: string;
   browserProvider?: BrowserProvider;
   browserExecutable?: string;
   browserStealth?: boolean;
-  browserAllowPrivateNetwork?: boolean;
+  browserEgressUrl?: string;
   browserIdleMs?: number;
   browserDebug?: boolean;
   browserHeadless?: boolean;
@@ -182,6 +185,9 @@ export async function bootstrap(config: {
       void reportPreviewAssets.cleanup();
     }, 60_000);
     temporaryCleanup.unref?.();
+    const resolve = config.doh
+      ? createDohResolver(config.doh)
+      : createProxyResolver(proxyResolvers);
     const browserRuntime = createBrowserRuntime({
       privateNetworkAllowlist,
       cdpUrl: config.browserCdpUrl,
@@ -192,11 +198,11 @@ export async function bootstrap(config: {
       executable: config.browserExecutable,
       storageDir: join(process.cwd(), 'data', 'browser'),
       stealth: config.browserStealth,
-      allowPrivateNetwork: config.browserAllowPrivateNetwork,
+      egressUrl: config.browserEgressUrl,
       idleMs: config.browserIdleMs,
       debug: config.browserDebug,
       headless: config.browserHeadless ?? true,
-      resolve: config.doh ? createDohResolver(config.doh) : undefined,
+      resolve,
     });
     const jars = new Map<string, ReturnType<typeof createCookieJar>>();
     const jarFor = (id: string) => {
@@ -213,7 +219,7 @@ export async function bootstrap(config: {
       privateNetworkAllowlist,
       proxy: async () =>
         (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
-      ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+      resolve,
     });
     const collectionRuntime = createNodeRuntime({
       root: process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'),
@@ -261,7 +267,7 @@ export async function bootstrap(config: {
       temporaryAssets,
       locks,
       publicBaseUrl,
-      ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+      resolve,
       ...(config.proxyUrl ? { proxy: config.proxyUrl } : {}),
     });
     const engine = createCollectorEngine({
@@ -286,7 +292,7 @@ export async function bootstrap(config: {
       network: (source) =>
         createTcpConnector({
           privateNetworkAllowlist,
-          ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+          resolve,
           proxy: async () =>
             source.useProxy
               ? ((await settingsStore.get('proxy_url')) ?? config.proxyUrl)
@@ -319,7 +325,7 @@ export async function bootstrap(config: {
           },
           {
             privateNetworkAllowlist,
-            ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+            resolve,
             ...(proxyUrl ? { proxy: proxyUrl } : {}),
           },
         );
@@ -403,7 +409,7 @@ export async function bootstrap(config: {
         {
           privateNetworkAllowlist,
           ...(proxy ? { proxy } : {}),
-          ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+          resolve,
         },
       );
     });
@@ -435,7 +441,7 @@ export async function bootstrap(config: {
         { maxTextBytes: 512 * 1024, maxBinaryBytes: 256 * 1024 },
         {
           proxy,
-          resolve: config.doh ? createDohResolver(config.doh) : undefined,
+          resolve,
         },
       );
     });
@@ -464,7 +470,7 @@ export async function bootstrap(config: {
             { maxBinaryBytes: MAX_MEDIA_ASSET_BYTES, timeoutMs: 300_000 },
             {
               privateNetworkAllowlist,
-              ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+              resolve,
               ...(proxy ? { proxy } : {}),
             },
           ),
@@ -559,7 +565,7 @@ export async function bootstrap(config: {
           { maxRedirects: 3, maxTextBytes: 2 * 1024 * 1024, timeoutMs: 30_000 },
           {
             privateNetworkAllowlist,
-            ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+            resolve,
             ...(proxy ? { proxy } : {}),
           },
         )(url, options, signal);
@@ -580,7 +586,7 @@ export async function bootstrap(config: {
         { maxRedirects: 0, maxTextBytes: 512 * 1024, timeoutMs: 60_000 },
         {
           privateNetworkAllowlist,
-          ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+          resolve,
         },
       ),
     });
@@ -613,7 +619,7 @@ export async function bootstrap(config: {
         },
         {
           privateNetworkAllowlist,
-          ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+          resolve,
         },
       ),
       taskRequestForConnection: async (useProxy: boolean) =>
@@ -626,7 +632,7 @@ export async function bootstrap(config: {
           },
           {
             privateNetworkAllowlist,
-            ...(config.doh ? { resolve: createDohResolver(config.doh) } : {}),
+            resolve,
             ...(useProxy
               ? {
                   proxy:

@@ -1,8 +1,18 @@
+import { SdkError } from './errors.ts';
 export interface ProxyConfig {
   /** Proxy origin without userinfo, e.g. http://127.0.0.1:7890. */
   server: string;
   username?: string;
   password?: string;
+}
+
+/** Rebuild the host-only proxy URL for shared browser and asset routing. */
+export function proxyUrlFor(config?: ProxyConfig): string | undefined {
+  if (!config) return undefined;
+  const url = new URL(config.server);
+  url.username = config.username ?? '';
+  url.password = config.password ?? '';
+  return url.href;
 }
 
 const PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
@@ -16,7 +26,7 @@ export function parseProxyUrl(value: string): ProxyConfig {
   try {
     url = new URL(value);
   } catch {
-    throw new Error('PROXY_INVALID');
+    throw new SdkError('PROXY_INVALID');
   }
   if (
     !PROTOCOLS.has(url.protocol) ||
@@ -25,18 +35,14 @@ export function parseProxyUrl(value: string): ProxyConfig {
     url.search ||
     url.hash
   )
-    throw new Error('PROXY_INVALID');
+    throw new SdkError('PROXY_INVALID');
   let username: string | undefined;
   let password: string | undefined;
   try {
-    username = url.username
-      ? decodeURIComponent(url.username)
-      : undefined;
-    password = url.password
-      ? decodeURIComponent(url.password)
-      : undefined;
+    username = url.username ? decodeURIComponent(url.username) : undefined;
+    password = url.password ? decodeURIComponent(url.password) : undefined;
   } catch {
-    throw new Error('PROXY_INVALID');
+    throw new SdkError('PROXY_INVALID');
   }
   const host = url.hostname.includes(':')
     ? `[${url.hostname.replace(/^\[|\]$/g, '')}]`

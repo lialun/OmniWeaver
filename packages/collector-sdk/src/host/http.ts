@@ -1,5 +1,11 @@
-import { matchesNetworkAllowlist } from './network.ts';
-import { lookup } from 'node:dns/promises';
+import { createHash } from 'node:crypto';
+import {
+  isPublicAddress,
+  resolveDestination,
+  systemLookup,
+  type Address,
+  type DestinationResolver,
+} from './network.ts';
 import { request as httpsRequest } from 'node:https';
 import { request as httpRequest } from 'node:http';
 import type { Agent } from 'node:http';
@@ -18,9 +24,9 @@ import {
   inflate,
   zstdDecompress,
 } from 'node:zlib';
-import ipaddr from 'ipaddr.js';
 import iconv from 'iconv-lite';
 import { parseProxyUrl } from './proxy.ts';
+import { SdkError } from './errors.ts';
 import { MAX_MEDIA_ASSET_BYTES, MEDIA_STORAGE_LOW } from './assets.ts';
 
 export type TextRequester = (
@@ -28,10 +34,7 @@ export type TextRequester = (
   signal: AbortSignal,
 ) => Promise<string>;
 
-export interface Address {
-  address: string;
-  family: number;
-}
+export { isPublicAddress, type Address } from './network.ts';
 export interface TransportResponse {
   status: number;
   headers?: Record<string, string | string[] | undefined>;
@@ -41,6 +44,8 @@ export interface TransportResponse {
 export interface HttpRequestOptions {
   method?: string;
   headers?: Record<string, string>;
+  /** Internal: additional host-injected credential headers to remove across origins. */
+  sensitiveHeaders?: readonly string[];
   body?: string | Buffer;
   /** Internal: binary responses use the larger host limit. Not exposed to guest code. */
   binary?: boolean;
@@ -55,6 +60,8 @@ export interface HttpRequestOptions {
     url: URL,
     headers: Record<string, string>,
   ) => Promise<Record<string, string>>;
+  /** Internal: observe cookies at their actual response URL, before following a redirect. */
+  onSetCookies?: (url: URL, cookies: string[]) => Promise<void>;
   /** Internal: consume a successful response as a stream in the trusted host. */
   consume?: (input: {
     url: URL;
@@ -80,12 +87,13 @@ export interface HttpPolicy {
   maxTextBytes?: number;
   maxBinaryBytes?: number;
   maxRequestBodyBytes?: number;
+  /** Whole logical request, including redirects, retry and retry backoff. */
   timeoutMs?: number;
   maxRedirects?: number;
 }
 export interface HttpDependencies {
   privateNetworkAllowlist?: () => Promise<readonly string[]>;
-  resolve?: (hostname: string) => Promise<Address[]>;
+  resolve?: DestinationResolver;
   /** Source-level proxy URL, including optional credentials. */
   proxy?: string;
   transport?: (
@@ -112,26 +120,42 @@ export interface DohOptions {
 export function createDohResolver(
   options: DohOptions,
   send: NonNullable<HttpDependencies['transport']> = transport,
-): (hostname: string) => Promise<Address[]> {
+): DestinationResolver {
+  const query = createDohQuery(options, send);
+  return async (name, proxy) => (await query(name, proxy)).addresses;
+}
+
+function createDohQuery(
+  options: DohOptions,
+  send: NonNullable<HttpDependencies['transport']>,
+) {
   const endpoint = new URL(options.url);
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password)
     throw new Error('INVALID_DOH_CONFIG');
   const family = isIP(options.bootstrapAddress);
   if (!family || !isPublicAddress(options.bootstrapAddress))
     throw new Error('INVALID_DOH_CONFIG');
-  return async (hostname) => {
+  return async (hostname: string, proxy?: string) => {
     if (!/^[a-z0-9.-]{1,253}$/i.test(hostname) || isIP(hostname))
       throw new Error('DNS_FAILED');
     const url = new URL(endpoint);
     url.searchParams.set('name', hostname);
     url.searchParams.set('type', 'A');
+    const timeout = options.timeoutMs ?? 4000;
+    if (proxy) parseProxyUrl(proxy);
+    const agent = !proxy
+      ? undefined
+      : proxy.startsWith('socks5:')
+        ? new SocksProxyAgent(proxy, { timeout })
+        : new HttpsProxyAgent(proxy, { timeout });
+    // Never reuse target cookies, authorization, body or headers for discovery.
     const response = await send(
       url,
       { address: options.bootstrapAddress, family },
-      AbortSignal.timeout(options.timeoutMs ?? 4000),
+      AbortSignal.timeout(timeout),
       16 * 1024,
-      {},
-    );
+      { agent, method: 'GET', headers: { accept: 'application/dns-json' } },
+    ).finally(() => agent?.destroy());
     const text = Buffer.isBuffer(response.body)
       ? response.body.toString('utf8')
       : response.body;
@@ -153,7 +177,66 @@ export function createDohResolver(
       )
     )
       throw new Error('NETWORK_DENIED');
-    return addresses;
+    // Never extend a DNS record's lifetime, including a zero TTL or a CNAME.
+    let ttl = 30;
+    for (const record of data.Answer) {
+      ttl = Math.min(
+        ttl,
+        Number.isSafeInteger(record.TTL) ? Math.max(0, record.TTL) : 0,
+      );
+    }
+    return { addresses, ttl };
+  };
+}
+
+/** Per-platform lookup. Direct traffic never uses a proxy's resolver or its cache. */
+export function createProxyResolver(
+  providers: readonly DohOptions[],
+  send: NonNullable<HttpDependencies['transport']> = transport,
+): DestinationResolver {
+  if (!providers.length) throw new Error('INVALID_DOH_CONFIG');
+  const resolvers = providers.map((provider) => createDohQuery(provider, send));
+  // Bound the number of outstanding entries. Coalesce parallel browser
+  // subrequests, but never mix the answers of two different proxies.
+  type Answer = Awaited<ReturnType<(typeof resolvers)[number]>>;
+  const cache = new Map<string, { until: number; lookup: Promise<Answer> }>();
+  async function query(name: string, proxy: string) {
+    for (const resolve of resolvers) {
+      try {
+        return await resolve(name, proxy);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'NETWORK_DENIED')
+          throw error;
+      }
+    }
+    throw new Error('DNS_FAILED');
+  }
+  return async (hostname, proxy) => {
+    if (!proxy) return systemLookup(hostname);
+    const name = hostname.toLowerCase().replace(/\.$/, '');
+    if (
+      !name.includes('.') ||
+      name.endsWith('.') ||
+      /(?:^|\.)(localhost|local|internal|lan|home\.arpa|onion|localdomain)$/.test(
+        name,
+      )
+    )
+      throw new Error('NETWORK_DENIED');
+    const key = createHash('sha256').update(proxy).digest('hex') + ':' + name;
+    const current = cache.get(key);
+    if (current && current.until > Date.now())
+      return (await current.lookup).addresses;
+    if (cache.size >= 512) cache.delete(cache.keys().next().value!);
+    const entry = { until: Infinity, lookup: query(name, proxy) };
+    cache.set(key, entry);
+    try {
+      const { addresses, ttl } = await entry.lookup;
+      entry.until = Date.now() + ttl * 1000;
+      return addresses;
+    } catch (error) {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    }
   };
 }
 
@@ -169,14 +252,6 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
       .then(resolve, reject)
       .finally(() => signal.removeEventListener('abort', abort));
   });
-}
-
-export function isPublicAddress(address: string): boolean {
-  try {
-    return ipaddr.process(address).range() === 'unicast';
-  } catch {
-    return false;
-  }
 }
 
 const blockedHeaders = new Set([
@@ -477,9 +552,6 @@ export function createHttpBroker(
   policy: HttpPolicy,
   dependencies: HttpDependencies = {},
 ): HttpRequester {
-  const resolve =
-    dependencies.resolve ??
-    ((hostname) => lookup(hostname, { all: true, verbatim: true }));
   const send = dependencies.transport ?? transport;
   if (dependencies.proxy) parseProxyUrl(dependencies.proxy);
   const proxyAgents = dependencies.proxy
@@ -502,23 +574,18 @@ export function createHttpBroker(
       options.maxRedirects !== undefined &&
       (!Number.isSafeInteger(options.maxRedirects) || options.maxRedirects < 0)
     )
-      throw new Error('INVALID_HTTP_ARGUMENT');
+      throw new SdkError('INVALID_HTTP_ARGUMENT');
     const requestRedirects = Math.min(
       redirects,
       options.maxRedirects ?? redirects,
     );
-    const timeoutMs = options.timeoutMs ?? policy.timeoutMs ?? 20_000;
-    const signal = AbortSignal.any([
-      taskSignal,
-      AbortSignal.timeout(timeoutMs),
-    ]);
+    const signal = taskSignal;
     try {
       if (input.length > 4096) throw new Error('URL_LIMIT');
       let url = new URL(input);
       let method = (options.method ?? 'GET').toUpperCase();
       let body = options.body;
       const headers = normalizeRequestHeaders(options.headers);
-      const collectedCookies: string[] = [];
       if (body !== undefined) {
         if (['GET', 'HEAD'].includes(method))
           throw new Error('INVALID_HTTP_METHOD');
@@ -537,21 +604,15 @@ export function createHttpBroker(
         const hostname = url.hostname.replace(/^\[|\]$/g, '');
         const allowlist =
           (await dependencies.privateNetworkAllowlist?.()) ?? [];
-        if (isIP(hostname) && !matchesNetworkAllowlist(hostname, allowlist))
-          throw new Error('NETWORK_DENIED');
-        const addresses = isIP(hostname)
-          ? [{ address: hostname, family: isIP(hostname) }]
-          : await withAbort(resolve(hostname), signal);
-        if (
-          addresses &&
-          (!addresses.length ||
-            addresses.some(
-              (item) =>
-                !isPublicAddress(item.address) &&
-                !matchesNetworkAllowlist(item.address, allowlist),
-            ))
-        )
-          throw new Error('NETWORK_DENIED');
+        const address = await withAbort(
+          resolveDestination(
+            hostname,
+            allowlist,
+            dependencies.resolve,
+            dependencies.proxy,
+          ),
+          signal,
+        );
         const limit = options.maxBytes
           ? Math.min(
               options.maxBytes,
@@ -560,9 +621,6 @@ export function createHttpBroker(
           : options.binary
             ? maxBinaryBytes
             : maxTextBytes;
-        const address = addresses
-          ? (addresses.find((item) => item.family === 4) ?? addresses[0])
-          : { address: '93.184.216.34', family: 4 };
         const requestHeaders = options.headersForUrl
           ? await withAbort(options.headersForUrl(url, headers), signal)
           : headers;
@@ -583,8 +641,12 @@ export function createHttpBroker(
           }),
           signal,
         );
+        if (options.onSetCookies && response.setCookies?.length)
+          await withAbort(
+            options.onSetCookies(new URL(url), response.setCookies),
+            signal,
+          );
         if (response.status >= 300 && response.status < 400) {
-          collectedCookies.push(...(response.setCookies ?? []));
           const location = response.headers?.location;
           const next = Array.isArray(location) ? location[0] : location;
           if (!next || hop === requestRedirects)
@@ -608,6 +670,8 @@ export function createHttpBroker(
             delete headers.authorization;
             delete headers.cookie;
             delete headers['proxy-authorization'];
+            for (const name of options.sensitiveHeaders ?? [])
+              delete headers[name.toLowerCase()];
             body = undefined;
             delete headers['content-type'];
             delete headers['content-length'];
@@ -630,7 +694,7 @@ export function createHttpBroker(
         return {
           status: response.status,
           headers: responseHeaders,
-          setCookies: [...collectedCookies, ...(response.setCookies ?? [])],
+          setCookies: response.setCookies ?? [],
           body: decoded,
           url: url.href,
         };
@@ -640,9 +704,12 @@ export function createHttpBroker(
       // Do not return DNS errors, socket addresses, host paths or response bodies to guest code.
       const code = error instanceof Error ? error.message : '';
       const allowed =
-        /^(NETWORK_DENIED|URL_LIMIT|HTTP_BODY_LIMIT|REDIRECT_LIMIT|HTTP_HEADER_LIMIT|INVALID_HTTP_HEADER|INVALID_HTTP_METHOD|PROXY_[A-Z_]+|HTTP_STATUS_\d{3})$/;
-      const knownFailure = allowed.test(code) || code === MEDIA_STORAGE_LOW;
-      throw new Error(
+        /^(NETWORK_DENIED|URL_LIMIT|HTTP_BODY_LIMIT|REDIRECT_LIMIT|HTTP_HEADER_LIMIT|INVALID_HTTP_HEADER|INVALID_HTTP_METHOD|PROXY_INVALID|HTTP_STATUS_\d{3})$/;
+      const knownFailure =
+        allowed.test(code) ||
+        code === MEDIA_STORAGE_LOW ||
+        code === 'ASSET_UNEXPECTED_CONTENT_TYPE';
+      throw new SdkError(
         taskSignal.aborted
           ? 'HTTP_ABORTED'
           : signal.aborted && !knownFailure
@@ -658,26 +725,36 @@ export function createHttpBroker(
   // the route fallback, and POST/PUT/PATCH/DELETE must never be replayed
   // implicitly. The caller's task signal still cancels the pause.
   return async (input, options, taskSignal) => {
+    const deadline = AbortSignal.timeout(
+      options.timeoutMs ?? policy.timeoutMs ?? 20_000,
+    );
+    const signal = AbortSignal.any([taskSignal, deadline]);
     const method = (options.method ?? 'GET').toUpperCase();
     const attempts = ['GET', 'HEAD'].includes(method) ? 2 : 1;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await once(input, options, taskSignal);
-      } catch (error) {
-        const code = error instanceof Error ? error.message : '';
-        if (
-          attempt + 1 >= attempts ||
-          taskSignal.aborted ||
-          code !== 'HTTP_FAILED'
-        )
-          throw error;
-        await withAbort(
-          new Promise<void>((resolve) =>
-            setTimeout(resolve, 300 + Math.floor(Math.random() * 300)),
-          ),
-          taskSignal,
-        );
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await once(input, options, signal);
+        } catch (error) {
+          const code = error instanceof Error ? error.message : '';
+          if (
+            attempt + 1 >= attempts ||
+            signal.aborted ||
+            code !== 'HTTP_FAILED'
+          )
+            throw error;
+          await withAbort(
+            new Promise<void>((resolve) =>
+              setTimeout(resolve, 300 + Math.floor(Math.random() * 300)),
+            ),
+            signal,
+          );
+        }
       }
+    } catch (error) {
+      if (taskSignal.aborted) throw new SdkError('HTTP_ABORTED');
+      if (deadline.aborted) throw new SdkError('HTTP_TIMEOUT');
+      throw error;
     }
   };
 }

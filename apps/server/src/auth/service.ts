@@ -10,6 +10,7 @@ import {
   type BrowserRuntime,
   type BrowserScope,
   type HttpRequester,
+  type HttpDependencies,
 } from '@omniweaver/collector-sdk/host';
 import {
   authContextFactory,
@@ -525,9 +526,7 @@ export function createAuthService(options: {
   locks: LockManager;
   publicBaseUrl: string;
   /** Same DNS/proxy wiring as collector HTTP so login verification works behind DoH/fake-IP. */
-  resolve?: (
-    host: string,
-  ) => Promise<Array<{ address: string; family: number }>>;
+  resolve?: HttpDependencies['resolve'];
   proxy?: string;
   /** Trusted host transport; production defaults to the public-network broker. */
   request?: HttpRequester;

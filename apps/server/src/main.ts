@@ -56,8 +56,7 @@ if (!databaseUrl || !apiToken || apiToken.length < 24) {
       browserProvider: provider.data,
       browserExecutable: process.env.BROWSER_EXECUTABLE,
       browserStealth: process.env.BROWSER_STEALTH === 'true',
-      browserAllowPrivateNetwork:
-        process.env.BROWSER_ALLOW_PRIVATE_NETWORK === 'true',
+      browserEgressUrl: process.env.BROWSER_EGRESS_URL,
       browserIdleMs,
       browserDebug: process.env.BROWSER_DEBUG === 'true',
       browserHeadless: process.env.BROWSER_HEADLESS !== 'false',

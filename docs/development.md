@@ -125,7 +125,7 @@ Obscura 生命周期：
 
 - `server` 镜像同时安装 Obscura 和 Google Chrome。打开数据源的「采集配置 → 采集浏览器」可独立为每个来源选择浏览器，保存后在下次采集时生效。
 - 不需要浏览器能力时，可以在构建时关闭：`INSTALL_OBSCURA=false`，并把 `BROWSER_PROVIDER` 从环境里去掉。
-- 也可以改回外部 CDP：设置 `BROWSER_CDP_URL` 和 `BROWSER_CDP_TOKEN`，此时不 spawn 本地 Obscura。
+- 也可以连接符合下文网络隔离要求的外部 Chromium CDP：设置 `BROWSER_CDP_URL`、可选 `BROWSER_CDP_TOKEN` 和远程所需的 `BROWSER_EGRESS_URL`，此时不启动本地 Obscura。
 - `web` 使用 `NGINX_ENVSUBST_FILTER=API_TOKEN`，只替换 API Token；Nginx 的 `$host/$uri` 等变量保持原样。
 - 当前 Web 端口只绑定 `127.0.0.1`，API Token 由 Nginx 注入，适合单用户本机/内网。**公开部署前必须加真正的用户认证/反向代理鉴权**，不要把 8080 直接暴露到公网。
 - 首次启动空数据库目录会自动执行 `schema.sql`；已有数据目录不会重复执行，表结构变化仍按开发约定直接改库。
@@ -401,7 +401,11 @@ PROXY_URL=http://127.0.0.1:7890
 - 代理值使用与来源凭据相同的密钥加密存入 `app_settings`；环境变量本身按部署配置保护。
 - 每个来源有独立 `useProxy` 布尔值（数据库列 `use_proxy`，Web 详情页复选框，API/DTO 字段 `useProxy`），默认关闭。只有开启的来源才走代理；同一来源的 HTTP、RSS、文章正文、媒体下载、平台 SDK 和浏览器 context 共用这一代理。
 - 修改全局代理后对新运行生效。来源 `useProxy` 的修改在该来源下次运行时生效。
-- 采集流量通过代理访问目标时仍受来源网络策略约束。本地 DNS 失败或返回 Fake-IP 网段（198.18.0.0/15）时交由代理解析。
+- HTTP、浏览器预检和底层 TCP 连接通过 `resolveDestination` 检查完整的地址集合。空结果、地址族不匹配或任一地址未获授权时，整次请求都会被拒绝。校验通过后优先使用 IPv4，只有 IPv6 时使用 IPv6。浏览器预检缓存不能替代实际连接时的校验。
+- 验收单代理部署时，在与生产同版本的隔离容器内仅设置代理地址，不挂载专用解析服务或生产凭据。检查直连对照、代理 HTTP、浏览器导航及其子资源，并通过模拟代理确认私网、Fake-IP、重定向和混合解析结果不会被放行。只看到 CONNECT 成功不能证明目标地址符合策略，也不能证明业务页面可用。验证失败时保持原部署。
+- 默认模式下，直连来源使用系统 DNS。开启代理后，HTTP、浏览器预检和实际连接、登录、媒体及原生 TCP 使用同一代理发起加密 DNS 查询。发行包在 `apps/server/src/proxy-resolvers.json` 中提供可替换的 HTTPS JSON 解析上游及公网引导地址。只查询目标域名的 A 记录，校验整组结果后固定地址，保留原请求的 Host 和 TLS 域名校验。解析代理主机自身仍需要宿主网络。
+- 解析请求不携带采集 URL 的路径、查询参数、站点 Cookie 或凭据。按代理和域名合并查询，最多缓存 512 项，正结果不超过最短 TTL 或 30 秒。禁止解析私有名称、非公网响应和 Fake-IP。失败可经同一代理换备用上游，拒绝的地址不重试，不回退直连。
+- 高级选项 `NETWORK_DNS=doh` 继续支持使用自定义 HTTPS JSON 上游和公网引导 IP 覆盖默认值。直连使用直接 HTTPS，代理线路通过所选代理连接该上游。不要放宽地址限制来适配 Fake-IP。
 - `useProxy` 打开但没有任何全局代理配置时，运行会明确失败 `PROXY_NOT_CONFIGURED`。
 - 代理服务器及其可访问范围由操作者负责。
 
@@ -496,15 +500,18 @@ const asset = await ctx.assets.download(videoUrl, {
 
 ### 浏览器
 
-第一版使用宿主侧 Playwright；默认启动本地 Chromium，也可以通过 `BROWSER_CDP_URL` 连接已有的 CDP 浏览器（例如 Obscura）：
+宿主侧 Playwright 使用本地 Chromium/Chrome 或托管 Obscura；`BROWSER_CDP_URL` 可连接满足网络隔离要求的外部 Chromium：
 
 ```sh
 # 本地 Chromium
 npx playwright install chromium
 
-# 或连接已有 Obscura（外部进程，不由应用管理）
-obscura serve --stealth --port 9222
-BROWSER_CDP_URL=ws://127.0.0.1:9222
+# 或连接已带以下参数启动的外部 Chromium
+# --enable-automation --disable-quic
+# --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+BROWSER_CDP_URL=http://127.0.0.1:9222
+# 浏览器在另一台机器/容器时，填写它能访问的 server 地址和非默认端口：
+# BROWSER_EGRESS_URL=http://server.internal:9321
 
 # 或让应用按需启动本地 Obscura（推荐，未使用时自动退出）
 BROWSER_PROVIDER=obscura
@@ -512,11 +519,11 @@ BROWSER_PROVIDER=obscura
 BROWSER_EXECUTABLE=obscura
 BROWSER_STEALTH=true
 BROWSER_IDLE_MS=0
-# 本机是 Fake-IP 网络（公共域名解析到 198.18.x）时需要：
-# BROWSER_ALLOW_PRIVATE_NETWORK=true
 ```
 
-> `BROWSER_ALLOW_PRIVATE_NETWORK=true` 会关闭 Obscura 自身的私网拦截。仅在本机可信环境使用；宿主侧路由仍拒绝非公网地址，但 Obscura 的 `page.route` 覆盖不完整。
+浏览器通过按来源作用域认证的出口连接，HTTP、HTTPS、WS/WSS 复用 runtime 转发和 SDK 地址连接器：宿主校验后连接固定 IP，上游来源代理也接收固定地址，TLS 仍由浏览器完成。Chromium 禁止非代理 WebRTC UDP 和 QUIC；外部 CDP 必须提供上述参数，并允许 `Browser.getBrowserCommandLine` 验证，否则返回 `BROWSER_EGRESS_UNSUPPORTED`。
+
+默认出口只监听 loopback。设置 `BROWSER_EGRESS_URL` 后在所给端口监听所有 IPv4 接口，公布的地址必须指向 **server** 并可从浏览器访问；入口有随机短期凭据，但使用明文 HTTP，因此仅用于可信内部网络。来源代理选择保持独立。远程 Obscura 0.2.5 忽略上下文代理，不能作为这个外部 CDP 后端；托管 Obscura 为每个来源作用域启动独立进程，在启动时固定代理，避免跨来源复用。
 
 ```ts
 const page = await ctx.browser.open({ url: ctx.sourceUrl });
@@ -566,8 +573,6 @@ try {
 - 数据源字段 `browserProvider` 接受 `"obscura"`、`"chrome"` 或 `null`。已指定的浏览器用于该来源的预览、手动和定时采集，并覆盖采集代码中的浏览器选项。设为 `null` 后，沿用采集代码和实例原有的回退规则。
 - 调研可通过 `browser_session_open` 的 `provider` 显式选择对照浏览器。登录驱动可通过 `ctx.sdk.browser.open` 单独选择登录用的浏览器。应用按需启动本地浏览器，每种浏览器在最后一个 scope 关闭后按 `BROWSER_IDLE_MS` 自动停止（0 为立即）；外部 CDP 由其提供方管理。
 - 本机 Obscura 0.2.5 已验证：managed spawn/stop、导航、`evaluate`、`extract`、`click`、`screenshot`、`network`、沙箱桥接。`fill/press/networkidle/元素截图/下载上下文` 仍需逐项冒烟，不能仅凭“CDP 兼容”假设全部可用。
-- Obscura 的 Playwright `page.route` 覆盖不完整：实测脚本请求可被拦截，但部分图片（如 `cdnjs.cls.cn`）在只授权 `www.cls.cn` 时仍加载。严格按 origin 限制子资源时优先用 Chromium；Obscura 模式至少保持 `BROWSER_ALLOW_PRIVATE_NETWORK` 关闭，并依赖其自身私网拦截。
-- Fake-IP 网络需要 `BROWSER_ALLOW_PRIVATE_NETWORK=true`，否则 Obscura 会以 SSRF 拦截 198.18.x。该开关会关闭 Obscura 自身的私网拦截，只在可信本机使用；Playwright 路由只覆盖部分资源类型。
 - Docker server 镜像默认内置 Obscura（`INSTALL_OBSCURA=true`）；不需要浏览器能力时可在构建时关闭。若不用内置 Obscura，也可通过 `BROWSER_CDP_URL` 连接外部浏览器。
 - Compose 默认安装 Google Chrome 及其系统依赖。只使用其他浏览器的部署可在构建时设置 `INSTALL_CHROME=false`。
 
@@ -634,7 +639,6 @@ SDK 提供 HTTP、RSS、HTML、媒体资产、浏览器等公共能力。具体�
 
 ## 本轮边界与待办
 
-- 默认网络使用系统 DNS，Fake-IP 解析仍会返回 `NETWORK_DENIED`。可选 `NETWORK_DNS=doh`：必须配置 `NETWORK_DOH_URL` 和 `NETWORK_DOH_BOOTSTRAP`（公网 IP），连接固定到 bootstrap 地址并校验 DoH 域名 TLS，解析结果和每次重定向仍须通过公网地址检查。没有硬编码 DNS 服务商；不修改系统 DNS，不开放内网访问。
 - 生产动态执行使用 Node/gVisor，安装脚本也受隔离和限额约束；QuickJS 只用于明确注入的单元测试 fixture。需要 Linux/runsc 执行端，环境不支持时明确失败。真实隔离验证单独运行 runtime smoke；普通 fixture 不能证明隔离安全性。
 - 当前提供 HTTP GET/POST/PUT/PATCH/DELETE/HEAD、同源托管凭据头注入、来源级代理开关、宿主 CookieJar、自动字符集、RSS/Atom、HTML CSS 选择器、文章正文提取、媒体资产下载、Playwright/Obscura CDP 浏览器会话与临时 profile、GitHub/Reddit/Google News/GDELT/OSS Insight 平台 SDK、加密来源凭据、Web/API 全局代理设置、`ctx.sleep`、`ctx.log`，以及 SHA-256/SHA-1/MD5 摘要；另已实现 MCP、动态认证驱动/组合登录、隔离计算、OAuth/设备码和异步修复。原生 Node/npm 能力已开放，受执行端网络与资源限制。站点专用采集器、应用包和分析工作流仍按实际集成状态判断。SHA-1/MD5 用于兼容来源公开请求协议，不用于密码或安全认证。浏览器在 Docker 中需额外安装 Chromium。
 - 数据库保存当前代码和当前条目，不保存代码历史；条目更新覆盖内容，运行记录保留。后续分析可从统一条目存储读取，数据源不引用后续流程。
