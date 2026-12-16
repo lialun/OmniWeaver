@@ -11,6 +11,8 @@ Use this path for externally pushed events. Read the report tool schemas and liv
 
 Do not poll a report source. For requested historical recovery, inspect affected bindings and the retained input's current access requirements first. `report_receipts_reprocess` creates a new receipt using the current endpoint parser and currently enabled source filters, retaining the original evidence; existing source/externalId records update without duplicates. `report_receipts_retry` only retries failed work with its saved parser/filter snapshots, skipping completed targets and targets now bound to a different endpoint. Neither parser nor filter edits repair historical items automatically. Verify recovered records and required resources through the same acceptance workflow. Delete an endpoint only when the user requests it and its source bindings/pending receipts permit deletion; removing one source does not authorize deleting a shared endpoint.
 
+`REPORT_BACKLOG_FULL` means the platform's shared active receipt budget is full, including work from other endpoints. Let existing delivery progress before retrying new intake or reactivating an exhausted failure; do not delete evidence or create another endpoint to bypass it. A retry already occupying an active slot, a retained idempotent replay, and a dynamic response with no delivery items do not consume another slot. Recovery does not reset successful deliveries or manufacture new capacity.
+
 ## Write the handler
 
 Use a default export with type-only imports from `@omniweaver/report-sdk`. A handler can be synchronous or async. Select `mode: "dynamic"` for a synchronous HTTP response, a verification handshake or a method other than POST. Use `mode: "async"` for POST intake that returns 202 after saving the receipt and runs the parser in the background.
@@ -76,3 +78,7 @@ Expect status 200, body `a+b` and zero items. Then sample an event.
 ```
 
 Expect 204 and one item with `externalId: "event-1"`. Repeat with an absent challenge and an invalid event to inspect the 400 branches. For a binary sample, use `bodyBase64` in place of `rawText`. Include expected selected request headers in `request.headers`. Samples validate the saved code and response shape. Real requests are needed to verify endpoint authentication, wire behavior, retry semantics and persisted deliveries.
+
+For every edit and deletion pass the reviewed endpoint revision as expectedRevision. Never refresh only the revision to retry an old operation. An endpoint may serve multiple sources. Inspect each binding and the current authentication mode again after a conflict.
+
+For owner requests about retry timing, inspect the report application's installed policies. Follow the automation decision guidance in omniweaver-overview/references/business-services.md for report-retry. Preserve the original receipt and successful deliveries. Do not submit new reports to test a timing change.

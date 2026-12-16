@@ -6,6 +6,7 @@ export interface GuidanceDraft {
   guidance: string;
 }
 interface Scope {
+  revision?:number;
   taskId?: string;
   runId?: string;
   runTime?: string;
@@ -136,7 +137,7 @@ export class ResearchConversation {
   open(scope: Scope, trigger: HTMLElement, feedback = '') {
     const key = this.key(scope);
     let state = this.conversations.get(key);
-    if (!state || state.scope.approved?.guidance !== scope.approved?.guidance) {
+    if (!state || state.scope.revision !== scope.revision || state.scope.approved?.guidance !== scope.approved?.guidance) {
       state = {
         scope,
         messages: [],
@@ -184,6 +185,11 @@ export class ResearchConversation {
     this.root.classList.remove('research-editing', 'research-new');
     this.changed();
     if (this.trigger?.isConnected) this.trigger.focus();
+  }
+  hasUnsavedChanges() {
+    return [...this.conversations.values()].some(state =>
+      Boolean(state.composer.trim() || state.messages.length || state.draft || state.sending || state.committing),
+    );
   }
   private error(message = '') {
     const node = this.q('[data-guide-error]');

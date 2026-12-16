@@ -25,53 +25,61 @@
 .workflow-map {
   container: workflow-map / inline-size;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
+}
+.workflow-map-diagram,
+.workflow-map-canvas-area,
+.workflow-map [data-map-canvas] {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
 }
 .workflow-map-canvas-area {
   container: map-canvas-area / inline-size;
   position: relative;
+  isolation: isolate;
 }
 .workflow-map-tools {
   position: absolute;
-  z-index: 8;
-  inset-block-start: 8px;
-  inset-inline-end: 8px;
-  display: flex;
+  top: 10px;
+  right: 12px;
+  z-index: 1003;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 6px;
+  width: max-content;
   max-width: calc(100% - 16px);
+  margin: 0;
+  min-height: 46px;
+  box-sizing: border-box;
   padding: 3px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: 8px;
-  background: var(--surface);
-}
-.workflow-map-canvas-area .flow-chain-nav {
-  top: 50px;
-}
-@container map-canvas-area (min-width: 800px) {
-  .workflow-map-canvas-area .flow-chain-nav {
-    top: 10px;
-    right: 254px;
-  }
-  .workflow-map-canvas-area:has([data-map-scope]) .flow-chain-nav {
-    right: 414px;
-  }
+  background: transparent;
+  pointer-events: none;
 }
 .workflow-map-canvas-area > [data-map-canvas] > .workflow-map-empty {
-  padding-top: 56px;
+  padding-top: 120px;
 }
 .workflow-map-tools select {
-  max-width: 150px;
+  pointer-events: auto;
+  max-width: 240px;
   min-width: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 4px 6px;
-  background: var(--theme-surface, white);
+  padding: 4px 30px 4px 6px;
+  background-color: var(--theme-surface, white);
   color: var(--ink);
   font-size: 12px;
 }
 .workflow-map-tools > .button {
-  flex: none;
+  pointer-events: auto;
+  background: var(--surface);
   padding: 4px 8px;
   min-height: 30px;
   font-size: 12px;
@@ -83,6 +91,11 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
+  flex: 1;
+  min-height: 0;
+}
+.workflow-map-legend {
+  flex-shrink: 0;
 }
 .workflow-map-diagram {
   min-width: 0;
@@ -292,6 +305,7 @@
   border-top: 2px dashed var(--theme-border-strong, #b1a48d);
 }
 .workflow-map-inspector {
+  isolation: isolate;
   border-left: 1px solid var(--border);
   padding: 20px 18px;
   background: var(--theme-surface, #fff);
@@ -418,6 +432,8 @@
   min-width: 0;
 }
 .task-flow-caption {
+  position: relative;
+  z-index: 1;
   align-items: center;
   padding: 12px 16px;
   flex-wrap: wrap;
@@ -727,6 +743,8 @@
 /* React Flow owns panning, node dragging, zoom, focus and the overview map. */
 .flow-canvas-react {
   container: flow-canvas / inline-size;
+  background: var(--canvas);
+  --xy-background-color: var(--theme-canvas);
   --graph-edge: var(--theme-border-strong, #8aa79f);
   --graph-dot: var(--theme-border, #d7e1dd);
   --graph-map-mask: color-mix(in srgb, var(--surface) 72%, transparent);
@@ -1143,39 +1161,6 @@
   font-size: 11px;
   padding-inline: 6px;
 }
-.flow-chain-nav {
-  position: absolute;
-  z-index: 5;
-  left: 12px;
-  right: 12px;
-  top: 10px;
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  overflow: auto;
-  scrollbar-width: thin;
-  padding-bottom: 5px;
-  pointer-events: auto;
-}
-.flow-chain-nav > span {
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--muted);
-  padding: 4px;
-}
-.flow-chain-nav button {
-  flex-shrink: 0;
-  max-width: 190px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--ink);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 9px;
-}
 .flow-chain-frame {
   position: absolute;
   border: 1px dashed var(--border);
@@ -1183,7 +1168,7 @@
   pointer-events: none;
   z-index: -1;
 }
-.flow-chain-frame button {
+.flow-chain-caption {
   position: absolute;
   top: 8px;
   left: 14px;
@@ -1191,12 +1176,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  border: none;
   color: var(--muted);
   background: var(--canvas);
   font-size: 12px;
   font-weight: 600;
-  pointer-events: auto;
 }
 .flow-step-rules {
   display: flex;
@@ -1247,6 +1230,36 @@
     border-top: 0;
     border-left: 1px solid var(--border);
   }
+}
+
+/* The standalone overview fills the workspace after its headings and tools. */
+.content:has(> .tasks-page:not([hidden]) > [data-workspace-map]:not([hidden])) {
+  box-sizing: border-box;
+  height: calc(100dvh - var(--platform-navigation-height, 0px));
+  min-height: min-content;
+  display: flex;
+  flex-direction: column;
+}
+.tasks-page:not([hidden]):has(> [data-workspace-map]:not([hidden])) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.tasks-page > .task-page-heading,
+.tasks-page > .workflow-workspace-tabs {
+  flex-shrink: 0;
+}
+.tasks-page > .task-page-heading {
+  position: relative;
+  z-index: 2;
+}
+.tasks-page > [data-workspace-map] {
+  flex: 1;
+}
+.tasks-page > [data-workspace-map] .flow-viewport {
+  flex: 1;
+  height: auto;
+  min-height: 260px;
 }
 
 .flow-canvas-controls button:disabled {
@@ -1702,6 +1715,10 @@ details.task-browser:not([open]) {
   padding-inline-start: 20px;
 }
 @media (pointer: coarse) {
+  .workflow-map-tools :is(select, .button) {
+    min-height: 44px;
+    min-width: 44px;
+  }
   .flow-canvas-controls {
     flex-wrap: wrap;
     max-width: calc(100% - 24px);
@@ -1710,6 +1727,17 @@ details.task-browser:not([open]) {
   .flow-canvas-controls button {
     min-width: 44px;
     min-height: 44px;
+  }
+}
+
+@container map-canvas-area (max-width: 520px) {
+  .workflow-map-tools {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .workflow-map-tools select {
+    grid-column: 1 / -1;
+    width: 100%;
+    max-width: none;
   }
 }
 
@@ -1747,6 +1775,11 @@ details.task-browser:not([open]) {
 .task-resource-dialog .button,
 .task-resource-dialog .text-button {
   min-height: 44px;
+}
+.task-connection-token {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
 }
 .task-connection-dialog {
   width: min(600px, calc(100vw - 32px));

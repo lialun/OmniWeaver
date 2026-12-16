@@ -138,6 +138,7 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
   const finishedAt = '2026-11-18T01:00:12.000Z';
   const task = {
     id: taskId,
+    revision:1,
     name: '创业机会持续发现',
     enabled: true,
     nextRunAt: at,
@@ -241,6 +242,7 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
           managedResourceRefs: 4,
         },
         verification: {
+          schedule:'held',
           persistedCoverage: {
             items: 3,
             textBodies: 3,
@@ -285,6 +287,14 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
     const reply = (json: unknown, status = 200) =>
       route.fulfill({ json, status });
     const path = url.pathname;
+    if(path==='/api/applications'){
+      const sections=['contentReview','codeReview','coverage','samples','links','evidence','quality','reason','feedback'];
+      return reply({revision:1,items:[
+        {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+        {id:'research',title:'调研',state:'enabled',views:['research.list'],requires:['collection'],layouts:{'research.list':{available:sections,sections,defaults:sections,customized:true}}},
+        {id:'topics',title:'专题',state:'enabled',views:['topic.directory'],requires:[]},
+      ]});
+    }
     if (path === '/api/settings') return reply({ language: 'zh' });
     if (path === '/api/settings/llm')
       return reply({
@@ -302,7 +312,7 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
       return reply({
         items: [{ id: 'source_feedback', title: '来源质量与覆盖反馈' }],
       });
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return reply({
         serverTime: at,
         sources: [
@@ -362,7 +372,8 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
       if (request.method() === 'PATCH') {
         const patch = request.postDataJSON();
         patches.push(patch);
-        Object.assign(task, patch);
+        expect(patch.revision).toBe(task.revision);
+        Object.assign(task,patch,{revision:task.revision+1});
         return reply(task);
       }
       if (Number(url.searchParams.get('runOffset')) > 0)
@@ -438,6 +449,8 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
     '原文标题、日期和正文一致。<img src=x>',
   );
   await expect(page.locator('.research-results img')).toHaveCount(0);
+  await expect(page.locator('.research-results')).toContainText('按调研规则保持暂停');
+  await expect(page.locator('.research-results .research-candidate').first()).toContainText(/原文核对[\s\S]*代码审查/);
   await expect(page.locator('.research-results')).toContainText(
     '入库内容：文字 3/3 · 富文本 1/3 · 本地资源引用 2',
   );
@@ -503,10 +516,11 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
   await expect(
     candidates.getByText('原生发布样本一', { exact: false }),
   ).toBeVisible();
+  await page.locator('[data-research-settings] > summary').click();
   await page.getByLabel('定时挖掘').uncheck();
   await expect
     .poll(() => patches)
-    .toEqual([{ guidance: approved }, { enabled: false }]);
+    .toEqual([{revision:1,guidance:approved},{revision:2,enabled:false}]);
   await page.getByRole('button', { name: '发现依据', exact: true }).click();
   await page.getByLabel('来源质量与覆盖反馈').check();
   await page.getByRole('button', { name: '保存发现依据', exact: true }).click();
@@ -517,7 +531,7 @@ test('topic discovery shows evidence and older runs, and guides the next run', a
     .selectOption('88888888-8888-4888-8888-888888888888');
   await expect
     .poll(() => patches.at(-1))
-    .toEqual({ modelProfileId: '88888888-8888-4888-8888-888888888888' });
+    .toEqual({revision:4,modelProfileId:'88888888-8888-4888-8888-888888888888'});
   await page.getByRole('button', { name: '立即挖掘' }).click();
   await expect(page.getByRole('button', { name: '停止本轮' })).toBeVisible();
   await expect(page.getByLabel('来源质量与覆盖反馈')).toBeDisabled();
@@ -576,7 +590,7 @@ test('mobile topic creation clarifies and approves a first run', async ({
     const path = new URL(request.url()).pathname;
     const reply = (json: unknown) => route.fulfill({ json });
     if (path === '/api/settings') return reply({ language: 'zh' });
-    if (path === '/api/overview') return reply({ sources: [], serverTime: at });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return reply({ sources: [], serverTime: at });
     if (path === '/api/research/guidance') {
       const { messages } = request.postDataJSON();
       return reply(
@@ -687,7 +701,7 @@ test('source leads are distinct from integrated channels and reused aliases do n
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     const reply = (json: unknown) => route.fulfill({ json });
-    if (path === '/api/overview') return reply({ sources: [], serverTime: at });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return reply({ sources: [], serverTime: at });
     if (path === '/api/settings') return reply({ language: 'zh' });
     if (path === '/api/research/tasks') return reply({ items: [task] });
     if (path === '/api/research/tasks/' + taskId)
@@ -769,7 +783,7 @@ test('source leads are distinct from integrated channels and reused aliases do n
     '已接入 1 · 复用关联 1 · 待验证 1 · 验证失败 1',
   );
   await expect(
-    page.getByRole('heading', { name: '发现任务', exact: true }),
+    page.locator('[data-research-browser] > summary'),
   ).toBeVisible();
   await expect(
     page
@@ -814,7 +828,7 @@ test('one-off source discovery runs without a topic or AI drafting', async ({
     const path = new URL(request.url()).pathname;
     const reply = (json: unknown) => route.fulfill({ json });
     if (path === '/api/settings') return reply({ language: 'zh' });
-    if (path === '/api/overview') return reply({ sources: [], serverTime: at });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return reply({ sources: [], serverTime: at });
     if (request.method() === 'POST') {
       if (path === '/api/research/tasks') {
         expect(request.postDataJSON()).toEqual({

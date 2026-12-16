@@ -6,6 +6,7 @@ export type {
 } from '../auth/definitions.ts';
 import { z } from 'zod';
 import type { CollectedItem, JsonValue } from './definitions.ts';
+export const MAX_EXTERNAL_ID_LENGTH = 1024;
 export const browserOriginSchema = z
   .string()
   .url()
@@ -124,7 +125,7 @@ export const itemSchema: z.ZodType<CollectedItem> = z
     contentKind: contentKindSchema.optional(),
     message: messageMetadataSchema.optional(),
     attachments: z.array(attachmentSchema).max(100).optional(),
-    externalId: z.string().min(1).max(1024),
+    externalId: z.string().min(1).max(MAX_EXTERNAL_ID_LENGTH),
     title: z.string().max(4096).optional(),
     author: z.string().max(2048).optional(),
     url: publicUrlSchema.optional(),

@@ -7,6 +7,7 @@ import type {
 } from '@omniweaver/collector-sdk/contracts';
 import type { StoredItem } from '@omniweaver/collector-engine/contracts';
 import { activeLanguage, t } from './i18n';
+import './reading.css';
 
 const escape = (value: unknown) =>
   String(value ?? '').replace(
@@ -99,8 +100,8 @@ export function contentBody(
       'embed',
       'track',
     ],
-    FORBID_ATTR: ['style', 'id', 'name', 'class'],
-  });
+    FORBID_ATTR: ['style', 'id', 'name', 'class', 'tabindex'],
+  }) ?? document.createDocumentFragment();
   for (const el of fragment.querySelectorAll('*')) {
     // Collected HTML cannot impersonate application controls or invoke delegated actions.
     for (const attr of [...el.attributes])
@@ -150,7 +151,11 @@ export function contentBody(
       topicLink?.[1] === readingContext.topicId &&
       params?.get('view') &&
       params.get('item') &&
-      [...params.keys()].every((key) => ['view', 'item'].includes(key))
+      [...params.keys()].every((key) => ['view', 'item', 'original'].includes(key)) &&
+      (!params.has('original') ||
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(
+          params.get('original') ?? '',
+        ))
     ) {
       link.removeAttribute('target');
       continue;
@@ -168,8 +173,29 @@ export function contentBody(
         link.removeAttribute('href');
       }
     }
+    if (!link.hasAttribute('href')) {
+      link.replaceWith(...link.childNodes);
+      continue;
+    }
     link.setAttribute('target', '_blank');
     link.setAttribute('rel', 'noopener noreferrer');
+  }
+  for (const table of fragment.querySelectorAll('table')) {
+    const scroll = document.createElement('div');
+    scroll.className = 'reading-table';
+    scroll.tabIndex = 0;
+    scroll.setAttribute('role', 'region');
+    scroll.setAttribute(
+      'aria-label',
+      table.caption?.textContent?.trim() || t('content.readingTable'),
+    );
+    table.replaceWith(scroll);
+    scroll.append(table);
+  }
+  for (const pre of fragment.querySelectorAll('pre')) {
+    pre.tabIndex = 0;
+    pre.setAttribute('role', 'region');
+    pre.setAttribute('aria-label', t('content.preformatted'));
   }
   const container = document.createElement('div');
   container.append(fragment);
@@ -355,7 +381,11 @@ export function mountContent(
   );
 }
 
-export function previewAsset(id: string, gallery: string[] = [id]) {
+export function previewAsset(
+  id: string,
+  gallery: string[] = [id],
+  opener?: HTMLElement,
+) {
   if (!validAsset(id)) return;
   const images = [...new Set(gallery.filter(validAsset))].slice(0, 100);
   if (!images.includes(id)) {
@@ -363,7 +393,7 @@ export function previewAsset(id: string, gallery: string[] = [id]) {
     if (images.length > 100) images.pop();
   }
   let index = images.indexOf(id);
-  const trigger = document.activeElement as HTMLElement | null;
+  const trigger = opener ?? (document.activeElement as HTMLElement | null);
   const dialog = document.createElement('dialog');
   dialog.className = 'asset-lightbox';
   dialog.setAttribute('aria-label', t('content.previewImage'));

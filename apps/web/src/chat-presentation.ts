@@ -22,6 +22,7 @@ export const repairOutcomeLabels = {
   failed: 'repair.failed',
   verification_failed: 'repair.verificationFailed',
   model_interrupted: 'repair.modelInterrupted',
+  model_unavailable: 'repair.modelUnavailable',
   interrupted: 'repair.restartInterrupted',
   not_started: 'repair.notStarted',
 } as const;
@@ -30,12 +31,13 @@ export type RepairOutcome = keyof typeof repairOutcomeLabels;
 export function repairOutcome(result: RepairResult): RepairOutcome {
   if (result.status === 'failed') {
     const reason = result.report?.reason;
-    if (reason === 'interrupted' || reason === 'model_interrupted' || reason === 'verification_failed')
+    if (reason === 'interrupted' || reason === 'model_interrupted' || reason === 'model_unavailable' || reason === 'verification_failed')
       return reason;
     const diagnosis = result.diagnosis ?? '';
     if (/^(?:修复因服务重启中断|## 调查因服务重启中断|## 结论\s+本轮调查因平台后端重启|## Conclusion\s+A platform backend restart)/.test(diagnosis))
       return 'interrupted';
     if (result.committed) return 'verification_failed';
+    if (/^修复失败：LLM_NOT_CONFIGURED(?:[\s:]|$)/.test(diagnosis)) return 'model_unavailable';
     if (/^(?:AI 模型调用失败|AI model call failed|修复失败：(?:LLM_|REPAIR_OUTPUT_INVALID|REPAIR_PATCH_INVALID)|## (?:结论|Conclusion)\s+(?:本轮 AI 诊断未完成|模型在提交完整修复方案前|AI diagnosis did not finish|AI verification did not finish|The model exhausted))/.test(diagnosis))
       return 'model_interrupted';
   }
@@ -82,9 +84,12 @@ export function repairNarrative(result: RepairResult) {
   const stage = result.status === 'maintenance' && !result.report?.summary
     ? /^(?:原代码正式运行仍失败：|Formal run: )SANDBOX_PREPARATION_FAILED: stage=(image|control|artifact|workspace)\b/m.exec(diagnosis)?.[1]
     : undefined;
-  const summary = result.report?.summary ?? (stage ? t('repair.preparation.' + stage) : excerpt(plain(firstLine ?? ''), 240));
+  const outcome = repairOutcome(result);
+  const legacyModelError = (outcome === 'model_unavailable' || outcome === 'model_interrupted') &&
+    /^(?:修复失败|AI 模型调用失败|AI model call failed)[：:]\s*[A-Z][A-Z0-9_]{2,}\b/.test(plain(firstLine ?? ''));
+  const summary = result.report?.summary ?? (stage ? t('repair.preparation.' + stage) : legacyModelError ? '' : excerpt(plain(firstLine ?? ''), 240));
   const nextStep = result.report?.nextStep ?? (stage ? t('repair.preparationNext')
-    : nextLine && !nextLine.startsWith('#') ? excerpt(plain(nextLine), 320) : '');
+    : nextLine && !nextLine.startsWith('#') ? excerpt(plain(nextLine), 320) : legacyModelError ? t('repair.modelNext') : '');
   return { summary, nextStep, diagnosis: diagnosis === summary ? '' : diagnosis };
 }
 export type ChatData = {
@@ -98,15 +103,23 @@ export type ChatData = {
 /** Presentation only: preserve historic evidence, without rewriting stored logs. */
 export function repairTurns<METADATA>(
   records: Array<{ id?: string; role: string; content: unknown }>,
-  context: { id: string; sourceId?: string | null; status: string },
+  context: { id: string; sourceId?: string | null; status: string; executionStarted?: boolean; historyComplete?: boolean },
   legacyText: (content: unknown, role: string) => string,
+  identities?: Map<string, string>,
 ): UIMessage<METADATA, ChatData>[] {
-  const neverStarted = records.length > 0 && records.every(record =>
+  const neverStarted = context.executionStarted === false || (context.executionStarted === undefined && context.historyComplete !== false && records.length > 0 && records.every(record =>
     record.role === 'assistant' && record.content && typeof record.content === 'object' &&
-    'text' in record.content && typeof record.content.text === 'string' && record.content.text.includes('SERVICE_RESTARTED'));
+    'text' in record.content && typeof record.content.text === 'string' && record.content.text.includes('SERVICE_RESTARTED')));
   const messages: UIMessage<METADATA, ChatData>[] = [];
   let assistant: UIMessage<METADATA, ChatData> | undefined;
   let result: RepairResult | undefined;
+  let group: string[] = [];
+  const retainIdentity = () => {
+    if (!assistant || !identities) return;
+    const known = group.map(id => identities.get(id)).find(Boolean);
+    if (known) assistant.id = known;
+    for (const id of group) identities.set(id, assistant.id);
+  };
   for (const [index, record] of records.entries()) {
     if (record.role === 'system') continue;
     const raw =
@@ -115,6 +128,8 @@ export function repairTurns<METADATA>(
         : {};
     const ui = raw.uiMessage as UIMessage<METADATA, ChatData> | undefined;
     if (record.role === 'user') {
+      retainIdentity();
+      group = [];
       messages.push(
         ui ?? {
           id: record.id ?? `${context.id}:user:${index}`,
@@ -126,6 +141,7 @@ export function repairTurns<METADATA>(
       result = undefined;
       continue;
     }
+    if (record.id) group.push(record.id);
     if (!assistant) {
       assistant = {
         id: ui?.id ?? record.id ?? `${context.id}:assistant:${index}`,
@@ -188,6 +204,7 @@ export function repairTurns<METADATA>(
         assistant.parts.push({ type: 'data-activity', data: { text } });
     }
   }
+  retainIdentity();
   if (assistant && result) {
     assistant.parts.push({ type: 'data-repair-result', data: result });
     if (result.diagnosis)

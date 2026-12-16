@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { auditAcrossThemes } from './accessibility-check';
+import { expectZoomControl } from './browser-zoom';
 
 const topicId = '13572468-1357-4357-8357-135724681357';
 const cluster = '👩🏽‍💻';
@@ -105,7 +106,7 @@ async function fixture(page: Page, language = 'zh', images = false) {
       ],
     };
     if (url.pathname === '/api/settings') data = { language };
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       data = { sources: [], serverTime: '2026-12-03T00:00:00Z' };
     if (url.pathname === '/api/topics')
       data = { items: [{ ...topic, viewCount: 3 }] };
@@ -151,6 +152,7 @@ for (const [language, theme, width] of [
 ] as const) {
   test(`${language} ${theme} topic previews retain composed text and full reading at${width}`, async ({
     page,
+    browserName,
   }, info) => {
     await fixture(page, language);
     await page.emulateMedia({ colorScheme: theme });
@@ -220,7 +222,7 @@ for (const [language, theme, width] of [
     await expect(dialog).toContainText('完整摘要结尾');
     await page.keyboard.press('Escape');
     await expect(read).toBeFocused();
-    await read.press('Tab');
+    await read.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
     await expect(media.nth(1).locator('.tc-media-copy button')).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(dialog).toBeVisible();
@@ -249,12 +251,7 @@ test('media reading target leaves the media stage independent across supported w
   for (const width of [320, 390, 650, 651, 768, 900, 901, 1280, 1920, 3840]) {
     await page.setViewportSize({ width, height: 640 });
     await card.locator('.tc-media-copy button').focus();
-    await expect
-      .poll(async () => {
-        const r = (await card.locator('.tc-media-copy button').boundingBox())!;
-        return r.y >= 0 && r.y + r.height <= 640;
-      })
-      .toBe(true);
+    await expectZoomControl(card.locator('.tc-media-copy button'));
     const reachable = await card.locator('h2').evaluate((el) => {
       const r = el.getBoundingClientRect();
       const hit = document.elementFromPoint(r.left + 5, r.top + 5);
@@ -291,6 +288,12 @@ for (const width of [390, 1440])
     await expect(page.locator('.tc-dialog [data-media] img')).toHaveCount(2);
     await page.keyboard.press('Escape');
     await expect(copy.getByRole('button')).toBeFocused();
+    await copy.getByRole('button').click();
+    await page.evaluate(() => {
+      document.querySelector<HTMLDialogElement>('.tc-dialog')!.close();
+      document.querySelector<HTMLInputElement>('.tc-search input')!.focus();
+    });
+    await expect(page.locator('.tc-search input')).toBeFocused();
   });
 
 test.describe('touch media actions', () => {

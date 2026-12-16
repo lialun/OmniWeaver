@@ -1,3 +1,4 @@
+import { createRepairService } from './repair-fixture.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -7,7 +8,6 @@ import { createApiServer } from '../src/http/server.ts';
 import { createLlmClient, llmContinuation } from '../src/ai/llm/client.ts';
 import { createLlmSettings } from '../src/ai/llm/settings.ts';
 import { createRepairStore } from '../src/persistence/repair-store.ts';
-import { createRepairService } from '../src/repair/service.ts';
 import { setup } from './helpers.ts';
 
 const token = 'test-only-token-not-for-real-deployment';
@@ -165,6 +165,7 @@ async function fakeLlm(
   reply = 'OK',
   streamToolCalls = true,
   continuation = true,
+  corruptReference = false,
 ) {
   const requests: Array<{
     url: string;
@@ -216,7 +217,7 @@ async function fakeLlm(
         !final &&
         (continuation || results.length === 0);
       const value = results.length
-        ? JSON.parse(results.at(-1)!.content!).nextValue
+        ? corruptReference ? 'changed-private-reference' : JSON.parse(results.at(-1)!.content!).nextValue
         : 'ok';
       // Channel smoke: streaming response with (or without) a real tool call.
       const chunk = (delta: unknown, finish: string | null) => ({
@@ -535,16 +536,13 @@ test('a channel that answers with text instead of a tool call is rejected', asyn
   const llm = await fakeLlm('OK', false);
   const client = createLlmClient();
   const llmSettings = createLlmSettings(app.settingsStore, client);
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    app.secretStore,
-    app.settingsStore,
-    undefined,
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    secretStore: app.secretStore,
+    settingsStore: app.settingsStore,
     llmSettings,
-  );
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -599,17 +597,14 @@ test('LLM settings encrypt the key, never return it, and test the endpoint', asy
     settings: llmSettings,
     llm: client,
   });
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    app.secretStore,
-    app.settingsStore,
-    undefined,
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    secretStore: app.secretStore,
+    settingsStore: app.settingsStore,
     llmSettings,
     repairService,
-  );
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -629,6 +624,7 @@ test('LLM settings encrypt the key, never return it, and test the endpoint', asy
         model: '',
         hasApiKey: false,
         enabled: false,
+        backgroundEnabled: false,
         autoRepair: false,
         repairRetentionDays: 30,
         contextTokens: 0,
@@ -990,4 +986,35 @@ test('model output limits follow provider defaults unless the caller explicitly 
     assert.equal(body[protocol==='responses'?'max_output_tokens':'max_tokens'],maxTokens);
     assert.equal(protocol==='responses' ? (body.reasoning as {effort:string}).effort : body.reasoning_effort,'low');
   }
+});
+
+test('workflow and repair model access can be separated without changing the previous effective choices', async t=>{
+  const app=await setup();
+  t.after(()=>app.db.close());
+  const fresh=()=>createLlmSettings(app.settingsStore,createLlmClient());
+  const legacy=await fresh().update({endpoint:'https://example.invalid',model:'fixture',enabled:true});
+  assert.equal(legacy.backgroundEnabled,true);
+  const disabled=await fresh().update({repairEnabled:false});
+  assert.equal(disabled.enabled,false);
+  assert.equal(disabled.backgroundEnabled,true);
+  assert.equal((await fresh().getPrivate()).backgroundEnabled,true);
+  await fresh().update({backgroundEnabled:false});
+  const repair=await fresh().update({repairEnabled:true});
+  assert.equal(repair.enabled,true);
+  assert.equal(repair.backgroundEnabled,false);
+  await assert.rejects(fresh().update({enabled:false,repairEnabled:true}),{code:'INVALID_SETTINGS'});
+});
+
+test('a model changing the second tool argument is rejected with a specific, redacted diagnosis', async () => {
+  const app=await setup();
+  const llm=await fakeLlm('OK',true,true,true);
+  try {
+    const settings=createLlmSettings(app.settingsStore,createLlmClient());
+    await assert.rejects(settings.test({endpoint:llm.origin,model:'fixture'}),(error:Error & {code?:string})=>{
+      assert.equal(error.code,'LLM_CHANNEL_INCOMPATIBLE');
+      assert.match(error.message,/第二次没有准确传回/);
+      assert.doesNotMatch(error.message,/changed-private-reference|[a-f0-9]{8}-[a-f0-9]{4}-/);
+      return true;
+    });
+  }finally{await llm.close();await app.db.close();}
 });

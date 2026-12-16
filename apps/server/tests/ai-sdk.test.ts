@@ -15,6 +15,40 @@ import {
 import { createConversationStore } from '../src/persistence/conversation-store.ts';
 import { setup } from './helpers.ts';
 
+for (const phase of ['reply', 'compact'] as const)
+test(`chat cancellation aborts ${phase} and saves an aborted conversation`, {timeout:15000}, async () => {
+  const entered = Promise.withResolvers<void>();
+  let seed = phase === 'compact';
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* consume the fixture request */ }
+    response.writeHead(200, {'content-type':'text/event-stream'});
+    if (seed) { seed = false; response.end(modelSse({type:'text',text:'Seed history'})); }
+    else { response.write(': pending fixture\n\n'); entered.resolve(); }
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const app = await setup();
+  const conversations = createConversationStore(app.db);
+  const settings = createLlmSettings(app.settingsStore, createLlmClient());
+  await settings.update({endpoint:`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,model:'fixture',apiKey:'fixture-only'});
+  const agent = createUiAgentService({settings,settingsStore:app.settingsStore,conversations,tools:createPlatformTools({sources:{list:async()=>[]}} as unknown as PlatformServices),skillsRoot:defaultSkillsRoot});
+  const cancel = new AbortController();
+  let pending: Promise<unknown> | undefined;
+  try {
+    const conversationId = phase === 'compact' ? (await agent.chat({message:'Seed'})).conversationId : 'd0e021a3-ec0b-41b3-a885-eb409ffb0b67';
+    pending = agent.chat(phase === 'compact' ? {conversationId,message:'/compact'} : {turnId:conversationId,message:'Wait'}, cancel.signal).then(value => ({value}), error => ({error}));
+    await entered.promise;
+    cancel.abort();
+    const result = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve('still-running'), 1500))]);
+    assert.notEqual(result, 'still-running', 'cancelled chat kept its model request alive');
+    assert.equal((await conversations.get(conversationId, 10, 0))?.status, 'aborted');
+  } finally {
+    cancel.abort();
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections(); await pending;
+    await closed; await app.db.close();
+  }
+});
+
 /**
  * OpenAI-compatible SSE body for the streaming agent calls. The internal
  * non-stream chat API consumes a UI tools stream, so test model endpoints must
@@ -698,6 +732,122 @@ test('history replay is byte-stable so prompt-cache prefixes survive turns', asy
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await app.db.close();
+  }
+});
+
+test('identified chat retries retain the submitted turn across admission failure and duplicate delivery', async () => {
+  const prompts: string[] = [];
+  let providerFails = true;
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    prompts.push(Buffer.concat(chunks).toString('utf8'));
+    response.writeHead(providerFails ? 400 : 200, {
+      'content-type': providerFails ? 'application/json' : 'text/event-stream',
+    });
+    response.end(providerFails
+      ? JSON.stringify({ error: { message: 'fixture provider failure' } })
+      : modelSse({ type: 'text', text: 'Recovered submitted request.' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const app = await setup();
+  const conversations = createConversationStore(app.db);
+  const settings = createLlmSettings(app.settingsStore, createLlmClient());
+  await settings.update({
+    endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    model: 'fixture',
+  });
+  let admissionFails = false;
+  let admissionGate: Promise<void> | undefined;
+  let enteredAdmission: (()=>void) | undefined;
+  const agent = createUiAgentService({
+    settings: {
+      ...settings,
+      getPrivate: async (...args: Parameters<typeof settings.getPrivate>) => {
+        enteredAdmission?.();
+        if (admissionGate) await admissionGate;
+        if (admissionFails) throw new Error('fixture admission failed before storing the turn');
+        return settings.getPrivate(...args);
+      },
+    },
+    settingsStore: app.settingsStore,
+    conversations,
+    tools: createPlatformTools({ sources: { list: async () => [] } } as unknown as PlatformServices),
+    skillsRoot: defaultSkillsRoot,
+  });
+  try {
+    await assert.rejects(agent.chat({ message: 'Earlier failed request' }));
+    const [conversation] = await conversations.list({ limit: 10, offset: 0 });
+    const submitted = {
+      turnId: 'c1111111-1111-4111-8111-111111111111',
+      conversationId: conversation.id,
+      message: 'Current distinct request',
+      researchContext: {
+        taskId: 'd1111111-1111-4111-8111-111111111111',
+        candidateUrl: 'https://example.test/current',
+        articleUrl: 'https://example.test/current/article',
+        label: 'Current selected article',
+        scope: 'similar' as const,
+      },
+    };
+    admissionFails = true;
+    await assert.rejects(agent.chat(submitted), /fixture admission/);
+    admissionFails = false;
+    providerFails = false;
+    await agent.chat({ ...submitted, retry: true });
+    let record = await conversations.get(conversation.id, 100, 0);
+    const users = record!.messages.filter(m => m.role === 'user');
+    assert.equal(users.length, 2, 'a rejected new turn must not replay the older failed user');
+    assert.equal((users[1].content as {uiMessage:{id:string}}).uiMessage.id, submitted.turnId);
+    assert.match(prompts.at(-1)!, /Current distinct request/);
+    assert.match(prompts.at(-1)!, /example.test\/current/);
+    const count = prompts.length;
+    await assert.rejects(agent.chat({ ...submitted, retry: true }), { code: 'CONVERSATION_TURN_RECORDED' });
+    await assert.rejects(agent.chat({ ...submitted, message: 'Changed under the same identity' }), { code: 'CONVERSATION_MESSAGE_CONFLICT' });
+    await assert.rejects(agent.chat({ ...submitted, researchContext: {...submitted.researchContext, candidateUrl:'https://example.test/different'} }), {code:'CONVERSATION_MESSAGE_CONFLICT'});
+    assert.equal(prompts.length, count, 'recorded or changed delivery must not execute the model');
+    record = await conversations.get(conversation.id, 100, 0);
+    assert.equal(record!.status, 'completed', 'reconciliation errors must not mutate recorded status');
+
+    const first = { turnId: 'c2222222-2222-4222-8222-222222222222', message: 'First request with a lost acknowledgement' };
+    const created = await agent.chat(first);
+    assert.equal(created.conversationId, first.turnId, 'the first turn gives the client a recoverable conversation identity');
+    await assert.rejects(agent.chat(first), { code: 'CONVERSATION_TURN_RECORDED' });
+    assert.equal((await conversations.get(first.turnId, 100, 0))!.messages.filter(m => m.role === 'user').length, 1);
+    assert.equal((await conversations.list({ limit: 10, offset: 0 })).length, 2);
+
+    providerFails = true;
+    await assert.rejects(agent.chat({message:'Legacy stored turn'}));
+    const legacy = (await conversations.list({limit:10,offset:0}))[0];
+    const legacyRecord = await conversations.get(legacy.id,100,0);
+    const legacyUser = legacyRecord!.messages.find(m=>m.role==='user')!.content as {uiMessage:{id:string}};
+    providerFails = false;
+    await agent.chat({conversationId:legacy.id,turnId:legacyUser.uiMessage.id,message:'Legacy stored turn',retry:true});
+    assert.equal((await conversations.get(legacy.id,100,0))!.messages.filter(m=>m.role==='user').length,1,'existing UI identities must not append a duplicate row');
+
+    let release!:()=>void;
+    const entered = new Promise<void>(resolve=>{enteredAdmission=resolve;});
+    admissionGate = new Promise<void>(resolve=>{release=resolve;});
+    const concurrent = {turnId:'c3333333-3333-4333-8333-333333333333',message:'Concurrent first request'};
+    const pending = agent.chat(concurrent);
+    await entered;
+    try {
+      await assert.rejects(agent.chat({...concurrent,turnId:concurrent.turnId.toUpperCase()}),{code:'CONVERSATION_BUSY'});
+    } finally { release(); }
+    await pending;
+    admissionGate = undefined;
+    enteredAdmission = undefined;
+    assert.equal((await conversations.get(concurrent.turnId,100,0))!.messages.filter(m=>m.role==='user').length,1);
+    await assert.rejects(agent.chat({turnId:'invalid-id',message:'Not executable'}),{code:'INVALID_ARGUMENT'});
+    const compact = {turnId:'c4444444-4444-4444-8444-444444444444',message:'/compact'};
+    await agent.chat(compact);
+    const afterCompact = prompts.length;
+    await assert.rejects(agent.chat({...compact,retry:true}),{code:'CONVERSATION_TURN_RECORDED'});
+    assert.equal(prompts.length,afterCompact,'a completed compaction receipt must not be replayed');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
     await app.db.close();
   }
 });

@@ -1,10 +1,18 @@
+import { resourceBindings } from './resource-bindings.ts';
+import {instanceSkillId} from '../ai/guidance.ts';
+import { serviceDefinition, appSettings } from './services.ts';
+import {modelPurpose, modelUsage} from '../ai/llm/settings.ts';
 import { calendarSchedule } from './schedule.ts';
 import { z } from 'zod';
 import type { CompileContract, JsonValue } from '@omniweaver/runtime';
 import { datasetName } from './data.ts';
 import { jsonSchema } from './json-schema.ts';
-import { tableId } from '../tables/service.ts';
+import { tableId, resultField } from '../tables/service.ts';
 import { browserOriginSchema } from '@omniweaver/collector-sdk/contracts';
+
+/** External names are opaque identities, shared with exact MCP inspection. */
+export const taskMcpToolName = z.string().min(1).max(200);
+
 export const taskBinding = z
   .object({
     source: z.enum(['input', 'event', 'step', 'item']),
@@ -14,7 +22,7 @@ export const taskBinding = z
   .strict();
 
 export const collectionSelection = z
-  .array(z.uuid())
+  .array(z.uuid().toLowerCase())
   .min(1)
   .max(20)
   .refine((ids) => new Set(ids).size === ids.length)
@@ -22,14 +30,42 @@ export const collectionSelection = z
     'Run only committed changes for these item IDs, pending by default. Leaves the automatic subscription cursor unchanged. replayAcknowledged explicitly includes retained acknowledged events within the current subscription scope.',
   );
 
-export type TaskStartInput = {
-  revision: number;
-  requestId: string;
-  input?: JsonValue;
-  collectionItemIds?: string[];
-  replayAcknowledged?: boolean;
-  retryRunId?: string;
-};
+/** One ingress contract for host, HTTP and tool admission. UUID identity is
+ * canonical before locks, in-memory state and persisted request comparison. */
+export const taskStartInput = z.strictObject({
+  revision: z.number().int().positive(),
+  requestId: z.uuid().toLowerCase(),
+  input: z
+    .json()
+    .describe(
+      'Actual JSON input value. Pass arrays and objects directly; do not JSON.stringify them. Omit to use saved input.',
+    )
+    .optional(),
+  collectionItemIds: collectionSelection.optional(),
+  replayAcknowledged: z.boolean().optional(),
+  retryRunId: z.uuid().toLowerCase().optional(),
+});
+export type TaskStartInput = z.infer<typeof taskStartInput>;
+
+export const taskModelOptions = z.strictObject({
+  maxSteps: z.number().int().min(1).max(16).default(8),
+  useTools: z.boolean().default(true),
+  maxTokens: z.number().int().min(1).default(8192),
+  responseFormat: z.literal('json_object').optional(),
+  imageAssetIds: z
+    .array(z.string().regex(/^[0-9a-f]{64}$/))
+    .max(16)
+    .default([]),
+  modelProfileId: z.uuid().toLowerCase().optional(),
+  modelPurpose: modelPurpose.optional(),
+  modelUsage: modelUsage.optional(),
+});
+
+export const topicBinding = z.strictObject({
+  id: z.uuid().toLowerCase(),
+  revision: z.number().int().positive(),
+}).describe('Only on creation. Attach the new workflow to this topic atomically using its current revision.');
+export type TopicBinding = z.infer<typeof topicBinding>;
 
 export const taskDefinitionSchema = z
   .object({
@@ -47,6 +83,9 @@ export const taskDefinitionSchema = z
       .describe(
         'Explicit shared platform capability or other workflow. Topic association is independent. Never infer platform ownership from a name or missing topic.',
       ),
+    resourceBindings:resourceBindings.optional(),
+    appSettings: appSettings.optional(),
+    service: serviceDefinition.optional().describe('Publish this revision as an authenticated business API and native operator tool. Omit on full replacement to withdraw. Independent of automatic scheduling.'),
     enabled: z.boolean().default(false),
     dataFlow: z
       .object({
@@ -55,7 +94,7 @@ export const taskDefinitionSchema = z
           .array(
             z
               .object({
-                taskId: z.uuid(),
+                taskId: z.uuid().toLowerCase(),
                 dataset: datasetName,
                 title: z.string().trim().min(1).max(120).optional(),
               })
@@ -87,10 +126,17 @@ export const taskDefinitionSchema = z
         'Declared business data flow for graph/inspection. Table inputs describe reads, outputs describe writes; does not grant access, establish exclusive publisher ownership, change triggers or prove execution. Omit internal checkpoint tables unless they are an intended business handoff.',
       ),
     onSchedule: calendarSchedule.optional(),
+    onSourceFailure:z.strictObject({
+      sourceIds:z.array(z.uuid().toLowerCase()).max(1000).default([]).transform(ids=>[...new Set(ids)].sort()),
+    }).optional().describe('Observe new failed collection runs after enabling. Empty sourceIds covers all sources. ctx.input receives sourceId, sourceRunId and failureCode only. No logs, credentials or extra tool permissions.'),
     inputSchema: jsonSchema.optional(),
     onTable: z
       .object({
         tableId,
+        where: z.record(resultField, z.json()).refine(
+          value=>Object.keys(value).length>0 && JSON.stringify(value).length<=4000,
+        ).optional().describe('Match JSON containment against each committed event value before select projection. For example {"kind":"order.paid"}. Filter edits start a new subscription at the current table change position.'),
+        select:z.array(resultField).min(1).max(40).optional(),
         operations: z
           .array(z.enum(['put', 'delete']))
           .min(1)
@@ -111,14 +157,14 @@ export const taskDefinitionSchema = z
     onCollection: z
       .object({
         sourceIds: z
-          .array(z.uuid())
+          .array(z.uuid().toLowerCase())
           .max(200)
           .default([])
           .describe(
             'Collection source filter. Use verified source UUIDs for selected channels. Empty or omitted accepts all sources, including sources added later. Topic membership does not restrict this filter.',
           ),
         prioritySourceIds: z
-          .array(z.uuid())
+          .array(z.uuid().toLowerCase())
           .max(200)
           .transform((ids) => [...new Set(ids)].sort())
           .optional()
@@ -158,6 +204,9 @@ export const taskDefinitionSchema = z
         },
       )
       .optional(),
+    retryMinutes:z.array(z.number().int().min(5).max(1440)).max(2).optional().describe(
+      'Automatic follow-up delays after execution failure or interruption, counted from each failure. Omit for [5,25], [] for none. Does not retry ordinary manual runs or change the input cursor.'
+    ),
     intervalSeconds: z.number().int().min(60).max(31_536_000).default(86400),
     timeoutSeconds: z.number().int().min(1).max(3600).default(600),
     input: z
@@ -244,17 +293,26 @@ export const taskDefinitionSchema = z
               .max(12)
               .default([]),
             dependsOn: z.array(z.string()).max(32).default([]),
-            code: z.string().min(1).max(65536),
+            code: z.string().min(1).max(65536).optional().describe('TypeScript entry. Supply exactly one of code or modelCall.'),
+            modelCall: taskModelOptions.extend({
+              skills:z.array(z.strictObject({id:instanceSkillId,revision:z.uuid()})).min(1).max(12)
+                .refine(entries=>new Set(entries.map(entry=>entry.id)).size===entries.length)
+                .optional().describe('Exact approved instance Skill revisions for this assistant step. Resolve IDs through settings_guidance_get. Changes require explicit rebinding. Skills grant no tools.'),
+              prompt:z.string().trim().min(1).max(65536),
+              includeInput:z.boolean().default(false),
+              useTools:z.boolean().default(false),
+            }).optional().describe('Host model step, no workflow guest while waiting. Set includeInput to send the resolved step input only. Bind dependent fields explicitly. responseFormat json_object returns a parsed object.'),
+
             tools: z.array(z.string().min(1).max(120)).max(24).default([]),
             browserSourceIds: z
-              .array(z.uuid())
+              .array(z.uuid().toLowerCase())
               .max(20)
               .optional()
               .describe(
-                'Explicit source-authenticated browser grant for collection or table subscriptions. Collection grants must also appear in onCollection.sourceIds; table rows cannot expand the declared grant. Sessions stay on the source origin and allow page interaction and snapshots only.',
+                'Explicit source-authenticated browser grant for collection or table subscriptions. Collection grants must also appear in onCollection.sourceIds. Runs with a collection event, including manual launches and retries, may use only sources in that event; table rows cannot expand the declared grant. Sessions stay on the source origin and allow page interaction and snapshots only.',
               ),
             httpAuthConnectionIds: z
-              .array(z.uuid())
+              .array(z.uuid().toLowerCase())
               .max(8)
               .optional()
               .describe(
@@ -271,14 +329,18 @@ export const taskDefinitionSchema = z
               .array(
                 z
                   .object({
-                    connectionId: z.uuid(),
-                    tools: z.array(z.string().min(1).max(120)).min(1).max(24),
+                    connectionId: z.uuid().toLowerCase(),
+                    bindingId: z.uuid().toLowerCase().optional().describe(
+                      'Stable ID used by ctx.mcp.call when moving a workflow. Set connectionId to the owner-approved local destination. Without bindingId the code calls connectionId directly.',
+                    ),
+                    tools: z.array(taskMcpToolName).min(1).max(24),
                   })
                   .strict(),
               )
               .max(8)
               .default([]),
             timeoutSeconds: z.number().int().min(1).max(600).default(300),
+            maxCalls:z.number().int().min(1).max(512).optional(),
           })
           .strict(),
       )
@@ -287,6 +349,14 @@ export const taskDefinitionSchema = z
   })
   .strict();
 export type TaskDefinition = z.output<typeof taskDefinitionSchema>;
+export type TaskToolRun = {
+  id: string;
+  taskId: string;
+  itemIds: string[];
+  replayAcknowledged?: boolean;
+  manualSelection?: boolean;
+};
+
 export interface ProcessingTask {
   id: string;
   revision: number;
@@ -368,8 +438,9 @@ export interface TaskRun {
   requestId: string;
   retryOfRunId?: string;
   retryAttempt?: number;
+  retryLimit?:number;
   retryAt?: string | null;
-  trigger: 'manual' | 'schedule' | 'collection' | 'table' | 'retry';
+  trigger: 'manual' | 'schedule' | 'collection' | 'table' | 'retry' | 'source_failure';
   collectionEvent: CollectionEvent | null;
   tableEvent?: TableEvent | null;
   scheduleEvent?: { scheduledAt: string; timeZone: string } | null;
@@ -432,8 +503,11 @@ export function orderedNodes(definition: TaskDefinition) {
 export const taskDeclarations = `
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface TaskContext {
+  /** Workflow admission identity. Stable on repeated submission, new for explicit retries. */
+  requestId: string;
   input: Json;
   runInput: Json;
+  settings: Readonly<Record<string, string | number | boolean>>;
   retryOfRunId: string | null;
   item: Json;
   index: number | null;
@@ -461,7 +535,8 @@ export const taskContract: CompileContract = {
   entryCheck: `import run from './entry.js'; import type { TaskContext, Json } from '@omniweaver/task'; const check: (ctx: TaskContext) => Json | Promise<Json> = run;`,
 };
 export const taskContextFactory = `(input, call) => ({
-  retryOfRunId: input.retryOfRunId ?? null, input: input.input, runInput: Object.hasOwn(input,'runInput') ? input.runInput : input.input, item: Object.hasOwn(input,'item') ? input.item : input.index === null || input.index === undefined ? null : input.input, index: input.index ?? null, steps: input.steps, event: input.event ?? null, tableEvent: input.tableEvent ?? null, scheduleEvent: input.scheduleEvent ?? null,
+  settings: Object.freeze(input.settings ?? {}),
+  requestId: input.requestId, retryOfRunId: input.retryOfRunId ?? null, input: input.input, runInput: Object.hasOwn(input,'runInput') ? input.runInput : input.input, item: Object.hasOwn(input,'item') ? input.item : input.index === null || input.index === undefined ? null : input.input, index: input.index ?? null, steps: input.steps, event: input.event ?? null, tableEvent: input.tableEvent ?? null, scheduleEvent: input.scheduleEvent ?? null,
   ai: { run: (prompt, options) => call('ai', [prompt, options ?? {}]) },
   fail: (code, message) => call('fail', [code, message]),
   tools: { call: (name, args) => call('tool', [name, args]) },
@@ -477,9 +552,9 @@ export const taskContextFactory = `(input, call) => ({
 
 export const taskSelectionSchema = z
   .object({
-    taskId: z.uuid(),
+    taskId: z.uuid().toLowerCase(),
     revision: z.number().int().positive(),
-    runId: z.uuid().optional(),
+    runId: z.uuid().toLowerCase().optional(),
     nodeId: z
       .string()
       .regex(/^[a-z][a-z0-9_]{0,47}$/)
@@ -501,6 +576,7 @@ export type TaskRunSummary = Pick<
   | 'finishedAt'
   | 'itemFailures'
   | 'retryOfRunId'
+  | 'retryLimit'
   | 'retryAttempt'
   | 'retryAt'
 >;
@@ -515,7 +591,8 @@ export interface TaskSummary {
     | 'trigger'
     | 'errorCode'
     | 'retryAt'
-    | 'retryAttempt'
+    | 'retryLimit'
+  | 'retryAttempt'
     | 'retryOfRunId'
   > | null;
   lastAutomaticRun: Pick<
@@ -526,7 +603,8 @@ export interface TaskSummary {
     | 'trigger'
     | 'errorCode'
     | 'retryAt'
-    | 'retryAttempt'
+    | 'retryLimit'
+  | 'retryAttempt'
   > | null;
   dataFlow?: TaskDefinition['dataFlow'];
   id: string;
@@ -541,5 +619,6 @@ export interface TaskSummary {
   updatedAt: string;
   onCollection?: TaskDefinition['onCollection'];
   onTable?: TaskDefinition['onTable'];
+  onSourceFailure?: TaskDefinition['onSourceFailure'];
   onSchedule?: TaskDefinition['onSchedule'];
 }

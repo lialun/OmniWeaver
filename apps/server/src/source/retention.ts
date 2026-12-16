@@ -9,16 +9,16 @@ import {
   type createFileAssetStore,
 } from '@omniweaver/collector-sdk/host';
 import type { Database, SqlSession } from '../persistence/database.ts';
-import type { createCollectionStore } from '../persistence/collection-store.ts';
+import {
+  retryableStorageInput,
+  type createCollectionStore,
+} from '../persistence/collection-store.ts';
 import type { LockManager } from '../persistence/locks.ts';
 
 // The same protection is evaluated in the preview and in each deleting statement.
 const protectedItem = `EXISTS(SELECT 1 FROM collection_changes c WHERE c.item_id=i.id)
  OR EXISTS(SELECT 1 FROM processing_runs r WHERE r.status='running')
- OR EXISTS(SELECT 1 FROM processing_runs r, jsonb_array_elements(coalesce(r.collection_event->'changes','[]')) event
-   JOIN processing_tasks t ON true
-   WHERE r.task_id=t.id AND event->>'itemId'=i.id::text
-     AND r.status IN ('failed','interrupted') AND t.collection_cursor < (event->>'sequence')::bigint)
+ OR ${retryableStorageInput}
  OR EXISTS(SELECT 1 FROM topics t CROSS JOIN LATERAL jsonb_array_elements(t.views) v
    JOIN data_rows dr ON dr.table_id=v->>'tableId'
     AND dr.value @> jsonb_build_object(coalesce(v->>'itemField',''),i.id::text)
@@ -27,6 +27,7 @@ const activeDays = 'coalesce(s.retention_days,p.days)';
 const due = `${activeDays}>0 AND i.first_seen_at<clock_timestamp()-(${activeDays}*interval '1 day')`;
 
 export function createRetention(options: {
+  enabled?: () => boolean;
   db: Database;
   store: ReturnType<typeof createCollectionStore>;
   assets: ReturnType<typeof createFileAssetStore>;
@@ -124,71 +125,71 @@ export function createRetention(options: {
     };
   }
 
-  async function clean(sourceId: string, ids: string[]) {
-    const unused = new Set(await store.unreferencedSourceAssets(sourceId, ids));
+  async function clean(sourceId: string | undefined, ids: string[]) {
+    const unused = new Set(
+      sourceId ? await store.unreferencedSourceAssets(sourceId, ids) : ids,
+    );
     let completed = true;
     for (const assetId of ids) {
       try {
         if (unused.has(assetId)) {
-          // A report receipt may still replay the normalized item after its source row was removed.
-          const held = (
-            await db.query(
-              `SELECT EXISTS(SELECT 1 FROM report_receipts r
-            WHERE r.normalized::text LIKE '%'||$1||'%') OR
-            EXISTS(SELECT 1 FROM report_receipts WHERE status='processing') OR
-            EXISTS(SELECT 1 FROM collected_items i WHERE i.source_id<>$2 AND
-              (i.attachments::text LIKE '%'||$1||'%' OR i.extra::text LIKE '%'||$1||'%'
-               OR i.content_html LIKE '%'||$1||'%' OR i.message::text LIKE '%'||$1||'%')) OR
-            EXISTS(SELECT 1 FROM agent_messages WHERE content::text LIKE '%'||$1||'%') AS held`,
-              [assetId, sourceId],
-            )
-          ).rows[0].held;
-          const unscoped = !(await assets.metadata(assetId))?.scoped;
           const queued = Boolean(
             (
               await db.query(
-                'SELECT 1 FROM media_cleanup WHERE source_id=$1 AND asset_id=$2',
-                [sourceId, assetId],
+                'SELECT 1 FROM media_cleanup WHERE source_id IS NOT DISTINCT FROM $1::uuid AND asset_id=$2',
+                [sourceId ?? null, assetId],
               )
             ).rows.length,
           );
-          const active =
-            Boolean(options.mediaBusy?.()) ||
-            (unscoped &&
-              Boolean(
-                (
-                  await db.query(
-                    "SELECT EXISTS(SELECT 1 FROM collection_runs WHERE status='running') AS active",
-                  )
-                ).rows[0].active,
-              ));
+          let kept = false;
           await assets.release(
             sourceId,
             assetId,
-            Boolean(held || active),
-            queued,
+            async () => {
+              // Check while holding the same asset lock as reference publication.
+              // No database transaction may be held while acquiring that lock.
+              const held = await store.isAssetHeldOutsideSource(
+                assetId,
+                sourceId,
+              );
+              const unscoped = !(await assets.metadata(assetId))?.scoped;
+              const active =
+                Boolean(options.mediaBusy?.()) ||
+                (unscoped &&
+                  Boolean(
+                    (
+                      await db.query(
+                        "SELECT EXISTS(SELECT 1 FROM collection_runs WHERE status='running') AS active",
+                      )
+                    ).rows[0].active,
+                  ));
+              kept = Boolean(held || active);
+              return kept;
+            },
+            sourceId !== undefined && queued,
           );
-          if (held || active) {
+          if (kept) {
             completed = false;
             await db.query(
-              "UPDATE media_cleanup SET retry_at=clock_timestamp()+interval '1 minute' WHERE source_id=$1 AND asset_id=$2",
-              [sourceId, assetId],
+              `INSERT INTO media_cleanup(source_id,asset_id,retry_at) VALUES($1,$2,clock_timestamp()+interval '1 minute')
+                 ON CONFLICT(source_id,asset_id) DO UPDATE SET retry_at=EXCLUDED.retry_at`,
+              [sourceId ?? null, assetId],
             );
             continue;
           }
         }
         await db.query(
-          'DELETE FROM media_cleanup WHERE source_id=$1 AND asset_id=$2',
-          [sourceId, assetId],
+          'DELETE FROM media_cleanup WHERE source_id IS NOT DISTINCT FROM $1::uuid AND asset_id=$2',
+          [sourceId ?? null, assetId],
         );
       } catch {
         completed = false;
         await db.query(
           `INSERT INTO media_cleanup(source_id,asset_id,attempts,retry_at)
-          VALUES($1,$2,1,clock_timestamp()+interval '1 minute')
-          ON CONFLICT(source_id,asset_id) DO UPDATE SET attempts=media_cleanup.attempts+1,
-          retry_at=clock_timestamp()+interval '1 minute'`,
-          [sourceId, assetId],
+            VALUES($1,$2,1,clock_timestamp()+interval '1 minute')
+            ON CONFLICT(source_id,asset_id) DO UPDATE SET attempts=media_cleanup.attempts+1,
+            retry_at=clock_timestamp()+interval '1 minute'`,
+          [sourceId ?? null, assetId],
         );
       }
     }
@@ -196,7 +197,7 @@ export function createRetention(options: {
   }
 
   async function tick() {
-    if (work || closing) return;
+    if (work || closing || options.enabled?.() === false) return;
     work = (async () => {
       await db.query(
         'DELETE FROM collected_item_exclusions WHERE expires_at<=clock_timestamp()',
@@ -205,13 +206,14 @@ export function createRetention(options: {
         'SELECT source_id,asset_id FROM media_cleanup WHERE retry_at<=clock_timestamp() ORDER BY retry_at LIMIT 100',
       );
       for (const row of pending.rows) {
-        const sourceId = String(row.source_id);
-        if (locks.has(`source:${sourceId}`)) continue;
-        const lock = locks.acquire(`source:${sourceId}`, 'media-cleanup');
+        if (closing || options.enabled?.() === false) return;
+        const sourceId = row.source_id == null ? undefined : String(row.source_id);
+        if (sourceId && locks.has(`source:${sourceId}`)) continue;
+        const lock = sourceId ? locks.acquire(`source:${sourceId}`, 'media-cleanup') : undefined;
         try {
           await clean(sourceId, [String(row.asset_id)]);
         } finally {
-          lock.release();
+          lock?.release();
         }
       }
       const candidates = await db.query(
@@ -224,6 +226,7 @@ export function createRetention(options: {
         : '';
       let deleted = 0;
       for (const row of candidates.rows) {
+        if (closing || options.enabled?.() === false) return;
         const sourceId = String(row.id);
         if (locks.has(`source:${sourceId}`)) continue;
         const lock = locks.acquire(`source:${sourceId}`, 'retention');
@@ -263,7 +266,7 @@ export function createRetention(options: {
               for (const assetId of itemAssetIds(references, true))
                 await tx.query(
                   'INSERT INTO media_cleanup(source_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
-                  [sourceId, assetId],
+                  [sourceId ?? null, assetId],
                 );
             }
             return result.rows.length;
@@ -305,7 +308,7 @@ export function createRetention(options: {
         fingerprint: result.fingerprint,
       });
       const { fingerprint, ...summary } = result;
-      return { token, ...summary };
+      return { token, effectiveDays: days ?? policy.defaultDays, ...summary };
     },
     async apply(token: string) {
       const preview = previews.get(token);

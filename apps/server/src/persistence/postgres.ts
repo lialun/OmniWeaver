@@ -1,10 +1,10 @@
 import pg from 'pg';
 import type { Database, SqlSession } from './database.ts';
 
-export function connectPostgres(connectionString: string): Database {
+export function connectPostgres(connectionString: string, maxConnections = 5): Database {
   const pool = new pg.Pool({
     connectionString,
-    max: 5,
+    max: maxConnections,
     connectionTimeoutMillis: 5000,
     statement_timeout: 10_000,
     idle_in_transaction_session_timeout: 15_000,
@@ -18,6 +18,9 @@ export function connectPostgres(connectionString: string): Database {
     },
     async transaction(fn) {
       const client = await pool.connect();
+      let connectionError: Error | undefined;
+      const onConnectionError = (error: Error) => { connectionError = error; };
+      client.on('error', onConnectionError);
       try {
         await client.query('BEGIN');
         const session: SqlSession = {
@@ -27,13 +30,15 @@ export function connectPostgres(connectionString: string): Database {
           },
         };
         const result = await fn(session);
+        if (connectionError) throw connectionError;
         await client.query('COMMIT');
         return result;
       } catch (error) {
-        await client.query('ROLLBACK');
+        if (!connectionError) await client.query('ROLLBACK').catch(() => {});
         throw error;
       } finally {
-        client.release();
+        client.removeListener('error', onConnectionError);
+        client.release(connectionError);
       }
     },
     close: () => pool.end(),

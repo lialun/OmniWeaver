@@ -6,6 +6,18 @@ export async function lockWorkflowBindings(tx: SqlSession) {
   await tx.query("SELECT pg_advisory_xact_lock(hashtext('workflow-bindings'))");
 }
 
+export function canPublish(nodes: TaskDefinition['nodes'], table: string) {
+  return nodes.some(
+    (node) =>
+      node.tools.some((tool) =>
+        ['table_rows_put', 'table_rows_apply', 'table_rows_commit'].includes(
+          tool,
+        ),
+      ) &&
+      node.tables?.some(({ id, access }) => id === table && access !== 'read'),
+  );
+}
+
 export async function validatePublications(tx: SqlSession) {
   const { rows } = await tx.query(`SELECT id,definition->>'enabled' AS enabled,
     definition->'onTable'->>'tableId' AS input, definition->'nodes' AS nodes
@@ -15,7 +27,10 @@ export async function validatePublications(tx: SqlSession) {
     await tx.query(`SELECT id,definition->>'publisherTaskId' AS publisher
     FROM data_tables WHERE definition ? 'publisherTaskId'`);
   const publishers = new Map(
-    tables.map((table) => [String(table.id), String(table.publisher)]),
+    tables.map((table) => [
+      String(table.id),
+      String(table.publisher).toLowerCase(),
+    ]),
   );
   const upstream = new Map<string, string>();
   for (const [id, task] of tasks) {
@@ -28,17 +43,7 @@ export async function validatePublications(tx: SqlSession) {
         `工作流 ${id} 正在订阅「${String(task.input)}」。请先启用发布任务或暂停此订阅。`,
       );
     const nodes = producer.nodes as TaskDefinition['nodes'];
-    if (
-      !nodes.some(
-        (node) =>
-          node.tools.some(
-            (tool) => tool === 'table_rows_put' || tool === 'table_rows_apply',
-          ) &&
-          node.tables?.some(
-            ({ id, access }) => id === task.input && access !== 'read',
-          ),
-      )
-    )
+    if (!canPublish(nodes, String(task.input)))
       throw new CollectionError(
         'TABLE_UPSTREAM_UNAVAILABLE',
         `工作流 ${id} 正在订阅「${String(task.input)}」，发布任务必须保留具备写入权限的步骤。`,

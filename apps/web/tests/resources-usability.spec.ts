@@ -5,7 +5,7 @@ async function shell(page: Page) {
     const path = new URL(route.request().url()).pathname;
     return route.fulfill({
       json:
-        path === '/api/overview'
+        path === '/api/overview' || path === '/api/sources/catalog'
           ? { sources: [], serverTime: '2026-12-03T00:00:00Z' }
           : path === '/api/settings'
             ? { language: 'zh' }
@@ -116,7 +116,7 @@ test('connection credential retry targets the created connection and blocks swit
   let created = 0,
     updated = 0,
     credentials = 0;
-  const id = '44444444-4444-4444-8444-444444444444';
+  let id = '';
   await page.route('**/api/task-mcp', (route) => {
     if (route.request().method() === 'POST') {
       created++;
@@ -124,7 +124,7 @@ test('connection credential retry targets the created connection and blocks swit
     }
     return route.fulfill({
       json: {
-        items: created
+        items: updated
           ? [
               {
                 id,
@@ -137,15 +137,20 @@ test('connection credential retry targets the created connection and blocks swit
       },
     });
   });
-  await page.route('**/api/task-mcp/' + id, (route) => {
+  await page.route(/\/api\/task-mcp\/[a-f0-9-]{36}$/, (route) => {
     updated++;
+    id = new URL(route.request().url()).pathname.split('/').at(-1)!;
     return route.fulfill({ json: { id } });
   });
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/api/task-mcp/' + id + '/token', async (route) => {
+  await page.route(/\/api\/task-mcp\/[a-f0-9-]{36}\/token$/, async (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      token: 'fixture-secret',
+      url: 'https://example.com/mcp',
+    });
     credentials++;
     if (credentials === 1) {
       await gate;
@@ -154,7 +159,7 @@ test('connection credential retry targets the created connection and blocks swit
         json: { error: 'temporarily unavailable' },
       });
     }
-    return route.fulfill({ json: { ok: true } });
+    return route.fulfill({ json: { hasToken: true } });
   });
   const dialog = await openResource(page, '外部 MCP 连接');
   await dialog.getByLabel('名称', { exact: true }).fill('文档连接');
@@ -171,19 +176,61 @@ test('connection credential retry targets the created connection and blocks swit
   await expect(dialog.getByLabel('选择连接', { exact: true })).toBeDisabled();
   release();
   await expect(dialog.locator('[data-output]')).toContainText(
-    '连接信息已保存，但密钥未保存',
+    '连接信息已保存，但密钥保存结果尚未确认',
   );
   await expect(dialog.getByLabel('Bearer Token', { exact: true })).toHaveValue(
     'fixture-secret',
   );
   await dialog.getByRole('button', { name: '保存连接', exact: true }).click();
   await expect(dialog.locator('[data-output]')).toHaveText('连接已保存');
-  expect(created).toBe(1);
-  expect(updated).toBe(1);
+  expect(created).toBe(0);
+  expect(updated).toBe(2);
   expect(credentials).toBe(2);
   await expect(dialog.getByLabel('Bearer Token', { exact: true })).toHaveValue(
     '',
   );
+});
+
+test('a changed MCP credential endpoint reports a rejected save and retains the form', async ({
+  page,
+}) => {
+  await shell(page);
+  await page.route('**/api/task-mcp', (route) =>
+    route.fulfill({ json: { items: [] } }),
+  );
+  await page.route(/\/api\/task-mcp\/[a-f0-9-]{36}$/, (route) =>
+    route.fulfill({
+      json: { id: new URL(route.request().url()).pathname.split('/').at(-1) },
+    }),
+  );
+  let writes = 0;
+  await page.route(/\/api\/task-mcp\/[a-f0-9-]{36}\/token$/, (route) => {
+    writes++;
+    expect(route.request().postDataJSON().url).toBe(
+      'https://original.example/mcp',
+    );
+    return route.fulfill({ status: 409, json: { error: 'INPUT_CONFLICT' } });
+  });
+  const dialog = await openResource(page, '外部 MCP 连接');
+  await dialog.getByLabel('名称', { exact: true }).fill('Original connection');
+  await dialog
+    .getByLabel('URL', { exact: true })
+    .fill('https://original.example/mcp');
+  await dialog
+    .getByLabel('Bearer Token', { exact: true })
+    .fill('fixture-original-only');
+  await dialog.getByRole('button', { name: '保存连接', exact: true }).click();
+  await expect(dialog.locator('[data-output]')).toContainText(
+    '连接地址已变化，密钥未保存',
+  );
+  await expect(dialog.locator('[data-output]')).not.toContainText('尚未确认');
+  await expect(dialog.getByLabel('Bearer Token', { exact: true })).toHaveValue(
+    'fixture-original-only',
+  );
+  await expect(dialog.getByLabel('URL', { exact: true })).toHaveValue(
+    'https://original.example/mcp',
+  );
+  expect(writes).toBe(1);
 });
 
 test('table inventory failures retry without presenting an empty editable catalog', async ({

@@ -12,7 +12,7 @@ Before acting, read `omniweaver-overview:references/architecture.md` for the sta
 Read first:
 
 - This Skill's `references/dynamic-auth-spec.md`: use its reading map for the affected security/lifecycle path (`docs/dynamic-auth-spec.md` is only a pointer)
-- `docs/capability-spec.md` §4.7
+- `docs/capability-spec.md` for current Skill/tool ownership; executable auth shapes live in `packages/collector-sdk/src/auth/` and `platform_contract`.
 - `apps/server/src/auth/`
 - `packages/collector-sdk/src/auth/`
 
@@ -37,8 +37,11 @@ Read first:
 - Verify and trusted refresh preserve established identity without new evidence; manual imports into identified connections require explicit identity reset. Keep HTTP, MCP and Web semantics identical, including the host-owned confirmation step.
 - Active sessions use code/definition/binding snapshots; driver updates affect new sessions only.
 - Late results after cancel/expiry must not commit.
+- Identity-bearing completion coordinates lookup through finalization before using the selected connection's normal lock; concurrent new logins still converge, and unrelated authorization contexts stay independent. Confirmed credential commits do not depend on optional read refreshes.
+- Session sealed-content and SDK-call limits span event VMs; reject reference expansion before allocating combined host values and check output bytes before persistence. Retire volatile session payloads and own both deadline and terminal-receipt timers through close.
 - OAuth callback stable path, wrong state, duplicate callbacks, callbacks after cancel.
 - Device code `slow_down` and `device_code` confidentiality.
+- Custom renewal recipes have complete runtime validation before persistence: JSON without session refs/secrets and a valid timezone-bearing timestamp. Reject malformed stored recipes explicitly without exposing them; preserve valid due timestamps and ordinary JSON data.
 - Same-connection refresh is coalesced and updated atomically; old refresh tokens are never replayed concurrently.
 - Unknown blocks/controls are code errors; only legal unknown capabilities for old clients fall back.
 - Web and MCP return the same InteractionView.

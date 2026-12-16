@@ -2,6 +2,7 @@ import {
   createElement as h,
   useState,
   useRef,
+  useLayoutEffect,
   type CSSProperties,
 } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -33,6 +34,7 @@ import { graphlib, layout } from '@dagrejs/dagre';
 import '@xyflow/react/dist/style.css';
 import { activeLanguage } from './i18n';
 const tr = (zh: string, en: string) => (activeLanguage() === 'en' ? en : zh);
+const minimumZoom = 0.01;
 
 export interface FlowNode {
   id: string;
@@ -57,11 +59,12 @@ export interface FlowEdge {
 }
 interface CanvasOptions {
   label: string;
+  toolbar?: HTMLElement;
   select: (id: string) => void;
   resize?: () => void;
   scroll?: () => void;
   labelsOnDemand?: boolean;
-  fitSingleChain?: boolean;
+  fitInitialChain?: boolean;
   controls: { zoomIn: string; zoomOut: string; fit: string; actual: string };
 }
 type CanvasNode = Node<{ model: FlowNode; dimmed?: boolean }, 'artifact'>;
@@ -369,12 +372,15 @@ function roundedPath(points: { x: number; y: number }[]) {
 function ConnectionEdge(props: EdgeProps<CanvasEdge>) {
   const [expanded, setExpanded] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [labelOffset, setLabelOffset] = useState(0);
   const trigger = useRef<HTMLButtonElement>(null);
   const close = () => {
     setExpanded(false);
     trigger.current?.focus();
   };
-  const { zoom } = useViewport();
+  const viewport = useViewport();
+  const { zoom } = viewport;
   const nodes = useNodes<CanvasNode>();
   let [path, x, y] = getSmoothStepPath({
     ...props,
@@ -435,6 +441,66 @@ function ConnectionEdge(props: EdgeProps<CanvasEdge>) {
     y = lane;
   }
   const model = props.data!.model;
+  const emphasized = Boolean(
+    hovered || focused || expanded || props.data?.labelVisible,
+  );
+  useLayoutEffect(() => {
+    const label = trigger.current;
+    if (!label || !emphasized) {
+      setLabelOffset(0);
+      return;
+    }
+    // Move only an obscured caption, leaving its wire and the canvas underneath
+    // floating controls continuous and interactive.
+    const measure = () => {
+      if (!label.checkVisibility()) return;
+      const rect = label.getBoundingClientRect();
+      const top = rect.top - labelOffset;
+      const controls = new Set<HTMLElement>();
+      for (const px of [
+        rect.left + 1,
+        rect.left + rect.width / 2,
+        rect.right - 1,
+      ])
+        for (const py of [top + 1, top + rect.height - 1])
+          for (const element of document.elementsFromPoint(px, py)) {
+            const control = element.closest<HTMLElement>(
+              '[data-flow-overlay] button, [data-flow-overlay] select',
+            );
+            if (control) controls.add(control);
+          }
+      const obstacles = [...controls].map((control) =>
+        control.getBoundingClientRect(),
+      );
+      const host = label.closest('.flow-viewport')!.getBoundingClientRect();
+      const candidates = obstacles.length
+        ? [
+            Math.min(
+              ...obstacles.map(
+                (obstacle) => obstacle.top - top - rect.height - 6,
+              ),
+            ),
+            Math.max(...obstacles.map((obstacle) => obstacle.bottom - top + 6)),
+          ]
+        : [0];
+      const fitting = candidates.filter(
+        (offset) =>
+          top + offset >= host.top + 4 &&
+          top + offset + rect.height <= host.bottom - 4,
+      );
+      setLabelOffset(
+        (fitting.length ? fitting : candidates).sort(
+          (a, b) => Math.abs(a) - Math.abs(b),
+        )[0],
+      );
+    };
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(label);
+    const host = label.closest('.flow-viewport');
+    if (host) resize.observe(host);
+    return () => resize.disconnect();
+  }, [emphasized, labelOffset, viewport.x, viewport.y, zoom, x, y]);
   return h(
     'g',
     {
@@ -465,13 +531,11 @@ function ConnectionEdge(props: EdgeProps<CanvasEdge>) {
         {
           className:
             'flow-edge-caption nodrag nopan' +
-            (hovered || expanded || props.data?.labelVisible
-              ? ' is-emphasized'
-              : '') +
+            (emphasized ? ' is-emphasized' : '') +
             (props.data?.dimmed ? ' is-dimmed' : ''),
           style: {
             position: 'absolute',
-            transform: `translate(${x}px,${y}px) scale(${1 / zoom}) translate(-50%, -50%)`,
+            transform: `translate(${x}px,${y}px) scale(${1 / zoom}) translate(-50%, -50%) translateY(${labelOffset}px)`,
             '--flow-edge-gap': `${Math.max(100, props.targetX - props.sourceX - 12)}px`,
           } as CSSProperties,
         },
@@ -485,6 +549,8 @@ function ConnectionEdge(props: EdgeProps<CanvasEdge>) {
             'aria-label':
               tr('连接详情：', 'Connection details: ') + model.label,
             'aria-expanded': expanded,
+            onFocus: () => setFocused(true),
+            onBlur: () => setFocused(false),
             onClick: (event) => {
               event.stopPropagation();
               setExpanded(!expanded);
@@ -502,7 +568,7 @@ function ConnectionEdge(props: EdgeProps<CanvasEdge>) {
           ? h(
               'div',
               {
-                className: 'flow-edge-popover',
+                className: 'flow-edge-popover nowheel',
                 role: 'region',
                 'aria-label': tr('连接详情', 'Connection details'),
                 onKeyDown: (event) => {
@@ -644,14 +710,20 @@ export class FlowCanvas {
       Boolean(options.labelsOnDemand),
     );
     root.innerHTML = `<div class="flow-viewport" tabindex="0" role="region" aria-label="${options.label.replaceAll('"', '&quot;')}"><div class="flow-react-root"></div></div>`;
+    const viewport = root.querySelector<HTMLElement>('.flow-viewport')!;
+    const toolbar = options.toolbar;
+    if (toolbar) {
+      toolbar.setAttribute('data-flow-toolbar', '');
+      toolbar.setAttribute('data-flow-overlay', '');
+      viewport.append(toolbar);
+    }
     const controller = this;
-    const fitOnOpen =
-      options.fitSingleChain &&
-      sections.length === 1 &&
-      root.clientWidth >= 720 &&
-      this.initialNodes.length > 0;
-    const initialViewport = fitOnOpen
-      ? this.viewportFor(this.initialNodes)
+    const initialChain = options.fitInitialChain ? sections[0] : undefined;
+    const initialChainNodes = initialChain
+      ? this.initialNodes.filter((node) => initialChain.ids.includes(node.id))
+      : [];
+    const initialViewport = initialChainNodes.length
+      ? this.viewportFor(initialChainNodes, true)
       : { x: 18, y: 12, zoom: 1 };
     function Diagram() {
       const [nodes, , onNodesChange] = useNodesState<CanvasNode>(
@@ -661,6 +733,7 @@ export class FlowCanvas {
         controller.initialEdges,
       );
       const [zoom, setZoom] = useState(initialViewport.zoom);
+      const [ready, setReady] = useState(false);
       const initialized = useRef(false);
       const [, refreshControls] = useState(0);
       controller.notify = () => refreshControls((v) => v + 1);
@@ -672,7 +745,8 @@ export class FlowCanvas {
           if (controller.dead) return;
           if (controller.selected)
             controller.applyFocus(controller.pendingCenter);
-          else if (!fitOnOpen && controller.sections.length === 1) {
+          else if (initialChain) controller.fit(initialChain.ids);
+          else if (controller.sections.length === 1) {
             const { width, height } = controller.sections[0];
             if (
               width * 0.7 < controller.root.clientWidth &&
@@ -680,12 +754,15 @@ export class FlowCanvas {
             )
               controller.fit();
           }
+          setReady(true);
         });
       };
       const zoomBy = (amount: number) => {
         const api = controller.api;
         if (api)
-          void api.zoomTo(Math.max(0.1, Math.min(2, api.getZoom() + amount)));
+          void api.zoomTo(
+            Math.max(minimumZoom, Math.min(2, api.getZoom() + amount)),
+          );
       };
       return h(
         ReactFlow<CanvasNode, CanvasEdge>,
@@ -714,11 +791,12 @@ export class FlowCanvas {
           },
           panOnDrag: [0, 1],
           preventScrolling: false,
-          panOnScroll: false,
+          // Remote browsers can forward finger swipes as wheel events.
+          panOnScroll: true,
           zoomOnScroll: false,
           zoomOnPinch: true,
           zoomOnDoubleClick: false,
-          minZoom: 0.1,
+          minZoom: minimumZoom,
           maxZoom: 2,
           defaultViewport: initialViewport,
           onMove: (_event, viewport) => {
@@ -794,46 +872,9 @@ export class FlowCanvas {
                         64,
                     },
                   },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'nodrag nopan',
-                      'aria-label':
-                        tr('查看链路：', 'View chain: ') + section.label,
-                      onClick: () => controller.fit(section.ids),
-                    },
-                    section.label,
-                  ),
+                  h('span', { className: 'flow-chain-caption' }, section.label),
                 );
               }),
-            )
-          : null,
-        controller.sections.length > 1 && !controller.chainOnly
-          ? h(
-              'div',
-              {
-                className: 'flow-chain-nav nodrag nopan',
-                'aria-label': tr('独立链路', 'Independent chains'),
-              },
-              h(
-                'span',
-                null,
-                tr('独立链路', 'Chains') + ` · ${controller.sections.length}`,
-              ),
-              ...controller.sections.map((section, i) =>
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    key: i,
-                    onClick: () => controller.fit(section.ids),
-                    title: section.label,
-                  },
-                  section.label +
-                    ` · ${section.ids.filter((id) => controller.models.find((n) => n.id === id)?.kind === 'workflow').length || section.ids.length}`,
-                ),
-              ),
             )
           : null,
         h(MiniMap<CanvasNode>, {
@@ -862,12 +903,16 @@ export class FlowCanvas {
         }),
         h(
           'div',
-          { className: 'flow-canvas-controls nodrag nopan' },
+          {
+            className: 'flow-canvas-controls nodrag nopan',
+            'data-flow-overlay': '',
+          },
           h(
             'button',
             {
               type: 'button',
               'data-canvas-out': '',
+              disabled: !ready,
               'aria-label': options.controls.zoomOut,
               onClick: () => zoomBy(-0.15),
             },
@@ -883,6 +928,7 @@ export class FlowCanvas {
             {
               type: 'button',
               'data-canvas-in': '',
+              disabled: !ready,
               'aria-label': options.controls.zoomIn,
               onClick: () => zoomBy(0.15),
             },
@@ -893,6 +939,7 @@ export class FlowCanvas {
             {
               type: 'button',
               'data-canvas-fit': '',
+              disabled: !ready,
               onClick: () => controller.fit(),
             },
             options.controls.fit,
@@ -902,6 +949,7 @@ export class FlowCanvas {
             {
               type: 'button',
               'data-canvas-actual': '',
+              disabled: !ready,
               onClick: () => void controller.api?.zoomTo(1),
             },
             options.controls.actual,
@@ -915,7 +963,7 @@ export class FlowCanvas {
                 '隐藏无关节点；长链可拖动查看',
                 'Hide unrelated nodes; pan to explore long chains',
               ),
-              disabled: !controller.selected,
+              disabled: !ready || !controller.selected,
               'aria-pressed': controller.chainOnly,
               onClick: () => controller.toggleChain(),
             },
@@ -928,6 +976,7 @@ export class FlowCanvas {
             {
               type: 'button',
               'data-canvas-layout': '',
+              disabled: !ready,
               onClick: () => controller.resetLayout(),
             },
             tr('重新整理', 'Arrange'),
@@ -944,7 +993,6 @@ export class FlowCanvas {
         ),
       );
     }
-    const viewport = root.querySelector<HTMLElement>('.flow-viewport')!;
     const keyboard = (event: KeyboardEvent) => {
       if (event.target !== viewport || !this.api) return;
       const delta = (
@@ -979,6 +1027,7 @@ export class FlowCanvas {
     this.cleanup = () => {
       viewport.removeEventListener('keydown', keyboard);
       resize?.disconnect();
+      toolbar?.remove();
       if (options.resize) window.removeEventListener('resize', options.resize);
       if (options.scroll)
         window.removeEventListener('scroll', options.scroll, true);
@@ -1022,12 +1071,13 @@ export class FlowCanvas {
       const node = this.api.getNode(this.selected);
       if (node) {
         const zoom = Math.max(0.85, this.api.getZoom());
+        const area = this.drawingArea();
         void this.api.setViewport({
           x:
-            this.root.clientWidth / 2 -
-            (node.position.x + (node.width ?? 232) / 2) * zoom,
+            area.width / 2 - (node.position.x + (node.width ?? 232) / 2) * zoom,
           y:
-            this.root.clientHeight / 2 -
+            area.top +
+            area.height / 2 -
             (node.position.y + (node.height ?? 108) / 2) * zoom,
           zoom,
         });
@@ -1060,22 +1110,70 @@ export class FlowCanvas {
     };
     return new Set([...walk(true), ...walk(false)]);
   }
-  private viewportFor(nodes: CanvasNode[]) {
+  private drawingArea() {
+    const canvas =
+      this.root.querySelector<HTMLElement>('.react-flow') ?? this.root;
+    const bounds = canvas.getBoundingClientRect();
+    const top = Math.max(
+      12,
+      ...[...this.root.querySelectorAll<HTMLElement>('[data-flow-toolbar]')]
+        .filter((node) => node.checkVisibility())
+        .map((node) => node.getBoundingClientRect().bottom - bounds.top + 12),
+    );
+    const bottom = Math.max(
+      50,
+      ...[
+        ...this.root.querySelectorAll<HTMLElement>(
+          '.flow-canvas-controls, .react-flow__minimap',
+        ),
+      ]
+        .filter((node) => node.checkVisibility())
+        .map(
+          (node) =>
+            Math.max(0, bounds.bottom - node.getBoundingClientRect().top) + 12,
+        ),
+    );
+    return {
+      width: Math.max(1, canvas.clientWidth),
+      height: Math.max(1, canvas.clientHeight - top - bottom),
+      top,
+    };
+  }
+  private viewportFor(nodes: CanvasNode[], keepReadable = false) {
     const x = Math.min(...nodes.map((n) => n.position.x));
     const y = Math.min(...nodes.map((n) => n.position.y));
     const width =
       Math.max(...nodes.map((n) => n.position.x + (n.width ?? 232))) - x;
     const height =
       Math.max(...nodes.map((n) => n.position.y + (n.height ?? 108))) - y;
+    const area = this.drawingArea();
     const result = getViewportForBounds(
       { x, y, width, height },
-      Math.max(160, this.root.clientWidth),
-      Math.max(160, this.root.clientHeight - 90),
-      0.1,
+      area.width,
+      area.height,
+      minimumZoom,
       1,
       '24px',
     );
-    return { ...result, y: result.y + 40 };
+    if (keepReadable && result.zoom < 0.65) {
+      const target =
+        nodes.find((node) => node.id === this.selected) ??
+        nodes.find((node) =>
+          ['workflow', 'step'].includes(node.data.model.kind),
+        ) ??
+        nodes[0];
+      return {
+        x:
+          area.width / 2 -
+          (target.position.x + (target.width ?? 232) / 2) * 0.85,
+        y:
+          area.top +
+          area.height / 2 -
+          (target.position.y + (target.height ?? 108) / 2) * 0.85,
+        zoom: 0.85,
+      };
+    }
+    return { ...result, y: result.y + area.top };
   }
   private fit(ids?: string[]) {
     if (!this.api) return;
@@ -1083,22 +1181,7 @@ export class FlowCanvas {
       .getNodes()
       .filter((n) => !n.hidden && (!ids || ids.includes(n.id)));
     if (!nodes.length) return;
-    const viewport = this.viewportFor(nodes);
-    if (ids && viewport.zoom < 0.65) {
-      const target =
-        nodes.find((node) => node.id === this.selected) ??
-        nodes.find((node) => node.data.model.kind === 'workflow') ??
-        nodes[0];
-      void this.api.setViewport({
-        x:
-          this.root.clientWidth / 2 -
-          (target.position.x + (target.width ?? 232) / 2) * 0.85,
-        y:
-          this.root.clientHeight / 2 -
-          (target.position.y + (target.height ?? 108) / 2) * 0.85,
-        zoom: 0.85,
-      });
-    } else void this.api.setViewport(viewport);
+    void this.api.setViewport(this.viewportFor(nodes, Boolean(ids)));
   }
   private toggleChain() {
     if (!this.api) return;

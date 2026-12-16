@@ -2,13 +2,17 @@
 
 Current implementation: `apps/server/src/ai/`. Roles have been removed. Source/auth/adapter code is a dynamic platform artifact; framework source changes belong to repository development.
 
+## Owner-editable content
+
+An owner can add scene-specific instructions and on-demand instance-* skills through settings_guidance_get/change. They are versioned and stored in the instance, cannot replace a built-in Skill ID or the base prompt, and grant no tools. The compiled tool registry is shared by internal Chat and MCP. platform_tools_find locates registered operations without reading business tables. platform_runtime reports the current deployment and scope of its metrics. A compact MCP client can call the same operations after discovery via platform_tool_call. Small-context Chat uses the same six discovery and dispatch tools and loads complete manuals through versioned resources. See [the operator entry points](mcp.md) for examples.
+
 ## Canonical content
 
 - `skills/operator`: overview, topic-research, add-source, repair-source, source-auth, source-sdk.
 - `skills/developer`: source-development, source-auth-development, source-sdk-development.
 - `skills/operator/omniweaver-overview/references`: shared source semantics, research, SDK reference and error guidance. Source schema/types come from `platform_contract`, not copied historical limits.
 - Root/local AGENTS files: initialization, architecture, paths and hard development constraints.
-- `ai/prompts/base.md` plus `chat.md`, `repair.md` or `research.md`: shared operating rules and scenario instructions.
+- The host loads shared rules and chat guidance from `ai/prompts/`. Installed application packages supply repair, research and topic instructions.
 
 A Skill ID exists in exactly one category. Runtime clients only receive operator content. Generated `.agents/skills` and `.claude/skills` contain the union for repository agents and are gitignored. Do not add client-specific Skill directories or duplicate canonical content.
 
@@ -45,9 +49,9 @@ Interactive task management stays in the main task Skill. Background discovery l
 
 A paired Token has owner access; there is no viewer Role or hidden read-only guarantee. Internal automatic repair has additional host-enforced tool and object restrictions, independent of prompts.
 
-Topic discovery adds `research_open_page`, `research_guidance_draft`, `research_tasks_list/get/save/run`, `research_runs_get/cancel` and `research_candidates_save`. These share `research/service.ts`; background execution has its own host-enforced tool allowlist, task/browser ownership and timed execution. It cannot call arbitrary source/settings/auth writes. The host verifies new source proposals through the existing source service. Records, schedules and stopping behavior are described in [research-discovery.md](research-discovery.md). `platform_overview.capabilities.research` reports service availability; merely listing tools does not imply an older/mocked host supplies it.
+Topic discovery adds `research_open_page`, `research_guidance_draft`, `research_tasks_list/get/save/run`, `research_runs_get/cancel` and `research_candidates_save`. These share `apps/server/applications/research/host/lifecycle.ts`; background execution has its own host-enforced tool allowlist, task/browser ownership and timed execution. It cannot call arbitrary source/settings/auth writes. The host verifies new source proposals through the existing source service. Records, schedules and stopping behavior are described in [research-discovery.md](research-discovery.md). `platform_overview.capabilities.research` reports service availability; merely listing tools does not imply an older/mocked host supplies it.
 
-The same service backs the workbench's topic discovery routes. `research_tasks_save` accepts a full `input` or a `patch` containing `guidance` or `enabled`. Read older runs using `research_tasks_get.runOffset`. New runs record the guidance used at their start, executable search plans, observed pages and snapshots of findings. The host executes planned searches before collector authoring; canonical instructions and the live SDK are supplied directly. The investigation tool set excludes platform introspection. Guidance drafts require approval before the workbench saves or starts a run.
+The same service backs the workbench's topic discovery routes. Updates and deletes require the last reviewed task revision. Creation omits both taskId and revision. `research_tasks_save` accepts a full `input` or a `patch` containing `guidance` or `enabled`. Read older runs using `research_tasks_get.runOffset`. New runs record the guidance used at their start, executable search plans, observed pages and snapshots of findings. The host executes planned searches before collector authoring; canonical instructions and the live SDK are supplied directly. The investigation tool set excludes platform introspection. Guidance drafts require approval before the workbench saves or starts a run.
 
 ## Discovery
 

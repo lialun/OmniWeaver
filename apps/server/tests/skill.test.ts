@@ -116,7 +116,10 @@ test('existing-source helper preview retains auth and dependencies while apply s
 test('skill helper reads live contracts, previews, installs and validates repeat collection with its RSS starter', async () => {
   const app = await setupFeedWithArticles();
   const token = 'test-token-skill-integration-only';
-  const server = createApiServer(app.engine, token);
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const directory = await mkdtemp(join(tmpdir(), 'omniweaver-skill-'));

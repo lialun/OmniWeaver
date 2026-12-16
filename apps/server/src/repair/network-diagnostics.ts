@@ -1,3 +1,4 @@
+import { textPrefix } from '@omniweaver/runtime';
 import type { HttpRequester } from '@omniweaver/collector-sdk/host';
 
 export interface NetworkProbe {
@@ -84,7 +85,7 @@ export function networkDiagnosisMarkdown(result: NetworkDiagnosis, english = fal
     reachable:'At least one route can reach the target. Inspect content, data endpoints and resources rather than declaring the whole site inaccessible.',
     inconclusive:'Evidence does not isolate a cause. Cross-check routing, DNS and browser access; do not declare a site or proxy outage.',
   };
-    const lines = result.probes.map(p => `| ${p.target === 'source' ? (english?'Target':'目标入口') : (english?'Control':'对照站')} ${p.url.replaceAll('|', '%7C').slice(0,200)} | ${p.route === 'proxy' ? (english?'Proxy':'平台代理') : (english?'Direct':'直连')} | ${p.method??'GET'} ${p.status !== undefined ? `HTTP ${p.status}` : p.error} | ${p.elapsedMs} ms |`);
+    const lines = result.probes.map(p => `| ${p.target === 'source' ? (english?'Target':'目标入口') : (english?'Control':'对照站')} ${textPrefix(p.url.replaceAll('|', '%7C'), 200)} | ${p.route === 'proxy' ? (english?'Proxy':'平台代理') : (english?'Direct':'直连')} | ${p.method??'GET'} ${p.status !== undefined ? `HTTP ${p.status}` : p.error} | ${p.elapsedMs} ms |`);
   if (english) return `## Network comparison\n\n${en[result.conclusion]}\n\nChecked: ${result.checkedAt}. ${result.proxyConfigured?'Direct and configured-proxy routes compared.':'No proxy configured; only direct access was tested.'}\n\n| Target | Route | Result | Time |\n| --- | --- | --- | --- |\n${lines.join('\n')}\n\nThese are platform HTTP observations, not proof of browser or global availability.`;
   return `## 网络对照检查\n\n${labels[result.conclusion]}\n\n检查时间：${result.checkedAt}。${result.proxyConfigured ? '已比较直连与平台代理。' : '平台未配置代理，仅验证直连，不推断代理结果。'}\n\n| 检查对象 | 线路 | 结果 | 耗时 |\n| --- | --- | --- | --- |\n${lines.join('\n')}\n\n以上是当前平台 HTTP 路径的连接检查，不代表浏览器、GET 正文完整性或所有地区的可达性；优先 HEAD，服务不支持时再使用有界 GET。`;
 }

@@ -1,6 +1,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { itemSchema, publicUrlSchema } from '../src/contracts/index.ts';
+import { z } from 'zod';
+import { authOutputSchema, authRefreshSchema } from '../src/auth/index.ts';
+
+test('published renewal schemas compile when embedded and agree with host validation', () => {
+  const published = z.fromJSONSchema(JSON.parse(JSON.stringify(authOutputSchema)));
+  for (const refresh of [
+    {
+      data: { ref: 'business-reference', nested: [null, true, 12] },
+      notBefore: '2099-01-01T08:00:00+08:00',
+    },
+    { data: null, notBefore: '2020-01-01T00:00:00Z' },
+    { data: [], notBefore: 'invalid' },
+    { notBefore: '2099-01-01T00:00:00Z' },
+    { data: {}, notBefore: 123 },
+    { data: {}, notBefore: '2099-01-01T00:00:00Z', unknown: true },
+    null,
+  ]) {
+    assert.equal(
+      published.safeParse({
+        outcome: 'complete',
+        credentials: {},
+        verification: { status: 'unverified' },
+        refresh,
+      }).success,
+      authRefreshSchema.safeParse(refresh).success,
+    );
+  }
+});
 
 test('collected items reject text that PostgreSQL cannot persist, including nested JSON keys', () => {
   for (const invalid of ['before\0after', '\ud800', '\udfff']) {

@@ -1,10 +1,13 @@
+import {fixturePolicy} from './helpers.ts';
+import { createRepairService } from './repair-fixture.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { sourceAdapterKeys } from '@omniweaver/collector-engine';
+import { createCollectorEngine, sourceAdapterKeys } from '@omniweaver/collector-engine';
+import { ExecutionError } from '@omniweaver/runtime';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createApiServer } from '../src/http/server.ts';
 import { createLlmClient } from '../src/ai/llm/client.ts';
@@ -13,10 +16,9 @@ import { createRepairStore } from '../src/persistence/repair-store.ts';
 import { createConversationStore } from '../src/persistence/conversation-store.ts';
 import { createRepairTranscript } from '../src/ai/repair-transcript.ts';
 import {
-  createRepairService,
   failureCodeOf,
   isRepairableFailure,
-} from '../src/repair/service.ts';
+} from '../applications/repair/host/lifecycle.ts';
 import { setup } from './helpers.ts';
 import { createNetworkDiagnostics } from '../src/repair/network-diagnostics.ts';
 import {
@@ -77,6 +79,190 @@ test('repair admission reserves capacity before creating conversations, includin
   await repair.close();
 });
 
+for (const stage of ['settings', 'conversation'] as const)
+  test(`repair close drains ${stage} preparation without admitting late model work`, async (t) => {
+    const app = await setup();
+    t.after(() => app.db.close());
+    const source = await app.engine.saveSource({
+      name: 'Closing repair',
+      type: 'custom',
+      url: 'https://example.com/',
+      code: initialCode,
+      enabled: false,
+      intervalSeconds: 600,
+    });
+    await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 1);
+    let calls = 0;
+    const llm = {
+      chat: async (
+        request: import('../src/ai/llm/client.ts').LlmChatRequest,
+      ) => {
+        calls++;
+        return new Promise<never>((_resolve, reject) =>
+          request.signal!.addEventListener(
+            'abort',
+            () => reject(Error('stopped')),
+            { once: true },
+          ),
+        );
+      },
+    };
+    const settings = createLlmSettings(app.settingsStore, llm);
+    await settings.update({
+      enabled: true,
+      endpoint: 'https://model.example',
+      model: 'fixture',
+      apiKey: 'fixture',
+    });
+    const conversations = createConversationStore(app.db);
+    const locks = createLockManager();
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    t.after(() => gate.resolve());
+    const repair = createRepairFixture({
+      engine: app.engine,
+      store: createRepairStore(app.db),
+      llm,
+      locks,
+      settings: {
+        ...settings,
+        getPrivate: async (...args) => {
+          if (stage === 'settings') {
+            entered.resolve();
+            await gate.promise;
+          }
+          return settings.getPrivate(...args);
+        },
+      },
+      conversations: {
+        ...conversations,
+        create: async (input) => {
+          const saved = await conversations.create(input);
+          if (stage === 'conversation') {
+            entered.resolve();
+            await gate.promise;
+          }
+          return saved;
+        },
+      },
+    });
+    t.after(() => repair.close());
+    const starting = Promise.allSettled([repair.start(source.id)]);
+    await entered.promise;
+    let closed = false;
+    const closing = repair.close().then(() => {
+      closed = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const closedBeforePreparation = closed;
+    gate.resolve();
+    const [result] = await starting;
+    await closing;
+    assert.equal(
+      closedBeforePreparation,
+      false,
+      'close returned before preparation drained',
+    );
+    assert.equal(result.status, 'rejected');
+    if (result.status === 'rejected')
+      assert.equal(result.reason.code, 'SERVICE_RESTARTED');
+    assert.equal(calls, 0);
+    const chats = await conversations.list({ limit: 20, offset: 0 });
+    assert.ok(chats.every((chat) => chat.status !== 'running'));
+    if (stage === 'conversation') {
+      assert.equal(chats.length, 1);
+      assert.match(
+        JSON.stringify(await conversations.get(chats[0]!.id, 100, 0)),
+        /SERVICE_RESTARTED/,
+      );
+    }
+    const lock = locks.acquire(`source:${source.id}`, 'repair');
+    lock.release();
+  });
+
+test('automatic repair does not create per-source records for an unconfigured model', async t => {
+  const app = await setup();
+  t.after(() => app.db.close());
+  const llm = { chat: async () => { throw Error('an unconfigured model must not be called'); } };
+  const settings = createLlmSettings(app.settingsStore, llm);
+  const configured = await settings.update({ enabled: true, autoRepair: true, endpoint: 'https://models.example', model: 'fixture', apiKey: 'fixture' });
+  await settings.manage({ action: 'save', id: configured.activeProfileId!, endpoint: 'https://models.example', model: '' });
+  const conversations = createConversationStore(app.db);
+  const repair = createRepairFixture({ engine: app.engine, store: createRepairStore(app.db), settings, llm, conversations });
+  t.after(() => repair.close());
+  const sources = await Promise.all(['first', 'second'].map(name => app.engine.saveSource({
+    name, url: 'https://publisher.example', type: 'custom', code: initialCode, enabled: true,
+  })));
+  for (const source of sources) {
+    await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 245);
+    await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 1);
+  }
+  await Promise.all(sources.map(source => repair.maybeRepair(source.id)));
+  for (const source of sources) {
+    assert.equal((await repair.list(source.id)).length, 0);
+    await assert.rejects(repair.start(source.id), { code: 'LLM_NOT_CONFIGURED' });
+  }
+  assert.equal((await conversations.list({ limit: 20, offset: 0 })).length, 0);
+});
+
+for (const automatic of [false, true]) {
+  for (const headers of ['', '{"x-fixture-token":"fixture-credential"}']) {
+    test(`repair accepts a model without an API key: automatic=${automatic}, customHeaders=${Boolean(headers)}`, async (t) => {
+      const app = await setup();
+      t.after(() => app.db.close());
+      const source = await app.engine.saveSource({
+        name: 'Keyless model repair', url: 'https://publisher.example',
+        type: 'custom', code: initialCode, enabled: true,
+      });
+      await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 245);
+      await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 1);
+      let calls = 0;
+      const llm = {
+        chat: async (request: import('../src/ai/llm/client.ts').LlmChatRequest) => {
+          calls++;
+          assert.equal(request.apiKey, undefined);
+          assert.equal(request.headers, headers);
+          assert.equal(request.model, 'advanced-fixture');
+          return {
+            model: request.model,
+            content: JSON.stringify({ outcome: 'unfixable', diagnosis: 'Fixture diagnosis completed.' }),
+          };
+        },
+      };
+      const settings = createLlmSettings(app.settingsStore, llm);
+      const configured = await settings.update({
+        enabled: true, autoRepair: true, endpoint: 'https://models.example',
+        model: 'general-fixture', headers,
+      });
+      await settings.manage({
+        action: 'routing',
+        routing: { advancedProfileId: configured.activeProfileId!, advancedModel: 'advanced-fixture', rules: [] },
+      });
+      const locks = createLockManager();
+      const repair = createRepairService({ engine: app.engine, store: createRepairStore(app.db), settings, llm, locks });
+      t.after(() => repair.close());
+      if (automatic) {
+        const [current, stale] = await app.engine.store.listRuns(source.id, 2);
+        await repair.maybeRepair(source.id, stale.id);
+        assert.equal(locks.has('source:' + source.id), false);
+        assert.deepEqual(await repair.list(source.id), []);
+        assert.equal(calls, 0);
+        await repair.maybeRepair(source.id, current.id);
+      } else await repair.start(source.id);
+      let result;
+      for (let attempt = 0; attempt < 200; attempt++) {
+        [result] = await repair.list(source.id);
+        if (result && result.status !== 'running') break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(result?.status, 'unfixable');
+      assert.equal(result?.committed, false);
+      assert.equal(calls, 1);
+      assert.equal((await app.engine.store.getSource(source.id))?.code, initialCode);
+    });
+  }
+}
+
 for(const recovered of [true,false])test(`platform preparation failure completes diagnosis without model or code changes; recovered=${recovered}`,async t=>{
   const app=await setup();t.after(()=>app.db.close());
   const source=await app.engine.saveSource({name:'Platform failure',type:'custom',url:'https://example.com/',code:initialCode,enabled:false,intervalSeconds:600});
@@ -133,7 +319,7 @@ test('repeated length exhaustion reports model output capacity instead of a site
   assert.equal((await app.engine.store.getSource(source.id))?.code,initialCode);
 });
 
-test('an imported adapter update releases the old automatic blocker and verifies the current formal path without a model', async t => {
+test('an imported adapter update releases the old automatic blocker and verifies collection even with no model selected', async t => {
   const app = await setup(); t.after(() => app.db.close());
   const adapter = {name: 'Fixture', description: '', code: 'export async function readFixture(){return [{externalId:"stable-item",title:"Current result"}];}'};
   await app.engine.store.savePlatformAdapter('fixture-feed', adapter);
@@ -147,7 +333,9 @@ test('an imported adapter update releases the old automatic blocker and verifies
   await app.db.query("UPDATE source_repairs SET created_at=now()-interval '30 seconds',finished_at=now()-interval '30 seconds' WHERE source_id=$1",[source.id]);
   await app.engine.store.savePlatformAdapter('fixture-feed', {...adapter, code:adapter.code+'\n// corrected protocol'});
   let calls=0;const llm={chat:async()=>{calls++;throw Error('historical evidence must not reach model');}};
-  const settings=createLlmSettings(app.settingsStore,llm);await settings.update({enabled:true,autoRepair:true,endpoint:'https://model.example',model:'fixture',apiKey:'fixture'});
+  const settings=createLlmSettings(app.settingsStore,llm);
+  const configured = await settings.update({enabled:true,autoRepair:true,endpoint:'https://model.example',model:'fixture',apiKey:'fixture'});
+  await settings.manage({action:'save',id:configured.activeProfileId!,endpoint:'https://model.example',model:''});
   const conversations=createConversationStore(app.db);
   const repair=createRepairFixture({engine:app.engine,store,settings,llm,conversations});t.after(()=>repair.close());
   await repair.maybeRepair(source.id);
@@ -432,7 +620,7 @@ async function addRun(
   // their chronology consistent; tests of later edits update them afterward.
   await app.db.query("UPDATE sources SET updated_at=least(updated_at,$2::timestamptz - interval '1 second') WHERE id=$1", [sourceId, startedAt]);
   const source = await app.engine.store.getSource(sourceId);
-  if (source) await app.db.query("UPDATE platform_adapters SET updated_at=least(updated_at,$2::timestamptz - interval '1 second') WHERE key=ANY($1::text[])", [sourceAdapterKeys(source.code), startedAt]);
+  if (source) await app.db.query("UPDATE platform_adapters SET updated_at=least(updated_at,$2::timestamptz - interval '1 second') WHERE key=ANY($1::text[])", [await sourceAdapterKeys(source.code), startedAt]);
 }
 
 async function refreshStreak(
@@ -486,10 +674,24 @@ test('failure classification extracts wrapped codes and keeps unsafe failures ou
   // Unclassified failures may be code defects, so automatic repair tries them.
   assert.equal(isRepairableFailure('SOURCE_UNKNOWN: some odd failure'), true);
   assert.equal(isRepairableFailure('COLLECTION_FAILED'), true);
+  assert.equal(isRepairableFailure('COLLECTION_HOST_FAILED'), false);
+  assert.equal(isRepairableFailure('SDK_OPERATION_FAILED'), false);
+  assert.equal(isRepairableFailure('INVALID_ASSET_ARGUMENT'), true);
+  assert.equal(isRepairableFailure('RSS_ITEM_INVALID'), true);
+  assert.equal(isRepairableFailure('RSS_ITEM_LIMIT'), true);
+  assert.equal(isRepairableFailure('HISTORY_QUERY_FAILED'), false);
+  assert.equal(isRepairableFailure('HISTORY_RESULT_TOO_LARGE'), true);
   assert.equal(isRepairableFailure('BROWSER_OPERATION_FAILED'), true);
+  for (const code of ['BROWSER_EGRESS_CONFIG_INVALID', 'BROWSER_EGRESS_NOT_CONFIGURED', 'BROWSER_EGRESS_UNSUPPORTED']) assert.equal(isRepairableFailure(code), false);
   assert.equal(isRepairableFailure('SANDBOX_EXECUTION_FAILED'), true);
+  assert.equal(isRepairableFailure('SANDBOX_TIMEOUT'), true);
+  assert.equal(isRepairableFailure('SANDBOX_GVISOR_REQUIRED'), false);
+  assert.equal(isRepairableFailure('SANDBOX_PREPARATION_FAILED: stage=artifact code=ENOSPC'), false);
+  assert.equal(isRepairableFailure('WORKSPACE_BUSY'), false);
   // Known environment, credential and infrastructure failures stay excluded.
   assert.equal(isRepairableFailure('SOURCE_ACCESS_DENIED'), false);
+  assert.equal(isRepairableFailure('AUTH_REFRESH_FAILED'), false);
+  assert.equal(isRepairableFailure('AUTH_OAUTH_RESPONSE_INVALID'), false);
   assert.equal(isRepairableFailure('HTTP_STATUS_503'), false);
   assert.equal(isRepairableFailure('NETWORK_DENIED'), false);
   assert.equal(isRepairableFailure('NETWORK_FAILED'), false);
@@ -505,6 +707,58 @@ test('failure classification extracts wrapped codes and keeps unsafe failures ou
   assert.equal(isRepairableFailure('SERVICE_RESTARTED'), false);
   assert.equal(isRepairableFailure('EXECUTION_LIMIT'), false);
   assert.equal(isRepairableFailure(null), false);
+});
+
+test('automatic repair does not allocate conversations or model work for host runtime failures', async () => {
+  const app = await setup();
+  let modelCalls = 0;
+  const llm = { chat: async () => {
+    modelCalls++;
+    return { model: 'fixture', content: JSON.stringify({ outcome: 'unfixable', diagnosis: 'Host maintenance required.' }) };
+  } };
+  const settings = createLlmSettings(app.settingsStore, llm);
+  await settings.update({ endpoint: 'https://model.example', model: 'fixture', apiKey: 'fixture-not-a-real-key', enabled: true, autoRepair: true });
+  let failure = '';
+  const engine = createCollectorEngine({
+    store: {
+      ...app.store,
+      complete: async (...args) => {
+        if (failure === 'COLLECTION_HOST_FAILED')
+          throw new Error('ENOENT: fixture-private host query');
+        return app.store.complete(...args);
+      },
+    },
+    capabilities: () => ({}),
+    execute: async () => {
+      if (failure === 'COLLECTION_HOST_FAILED') return [];
+      throw new ExecutionError(failure);
+    },
+  });
+  const repair = createRepairService({ engine, store: createRepairStore(app.db), settings, llm, conversations: createConversationStore(app.db) });
+  try {
+    for (const [index, code] of [
+      'SANDBOX_PREPARATION_FAILED: stage=workspace code=ENOSPC',
+      'SANDBOX_GVISOR_REQUIRED',
+      'WORKSPACE_BUSY',
+      'COLLECTION_HOST_FAILED',
+    ].entries()) {
+      failure = code;
+      const source = await engine.saveSource({ name: 'Host failure fixture', url: `https://fixture.example/host-${index}`, type: 'custom', code: initialCode, enabled: true, intervalSeconds: 600 });
+      const run = await engine.runSource(source.id);
+      assert.equal(run.status, 'failed');
+      assert.equal(run.error, code);
+      await addRun(app, source.id, 'failed', code, 300);
+      await addRun(app, source.id, 'failed', code, 250);
+      await repair.maybeRepair(source.id);
+      assert.deepEqual(await repair.list(source.id), []);
+      assert.equal((await app.store.getSource(source.id))?.code, initialCode);
+    }
+    assert.equal(modelCalls, 0);
+    assert.equal((await createConversationStore(app.db).list({ limit: 10, offset: 0 })).length, 0);
+  } finally {
+    await repair.close();
+    await app.db.close();
+  }
 });
 
 test('automatic repair starts for an unclassified failure code', async (t) => {
@@ -629,12 +883,16 @@ for (const withTools of [false, true]) test(`repair conversations retain core gu
     assert.ok(value.tools.includes('platform_contract'));
   } else assert.ok(value.system.includes('\"declarations\":'));
   assert.match(value.user, /Source metadata:/);
-  assert.match(value.user, /return minimal exact edits against the supplied original source/);
+  // The editable repair scene owns the method. Replacing that scene must
+  // not leave a second copy of its instructions in the evidence message.
+  assert.match(value.system, /return minimal exact edits against the supplied original source/);
+  assert.doesNotMatch(value.user, /return minimal exact edits against the supplied original source/);
   assert.ok(value.user.includes(`"id": "${source.id}"`));
   assert.match(value.user, /https:\/\/example\.com\/prompt/);
   assert.match(value.user, /export default async function collect/);
   assert.ok(!value.tools.includes('sources_get'));
-  assert.ok(value.tools.includes('skills_read'));
+  assert.equal(value.tools.includes('skills_read'),withTools);
+  if(!withTools)assert.deepEqual(value.tools,[]);
   assert.match(value.user, /"intervalSeconds": 600/);
   assert.ok(!JSON.stringify(conversation).includes('repair-secret'));
 });
@@ -721,7 +979,7 @@ test('repair conversation records live research, sanitized tool evidence and hos
     history = await conversations.get(started.conversationId!, 100, 0);
     if (
       history?.messages.some((m) =>
-        JSON.stringify(m.content).includes('dynamic-tool'),
+        JSON.stringify(m.content).includes('"state":"output-available"'),
       )
     )
       break;
@@ -1126,17 +1384,14 @@ test('auto repair recovers from a model disconnect and malformed candidate, then
     ),
   );
 
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    app.secretStore,
-    app.settingsStore,
-    undefined,
-    settings,
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    secretStore: app.secretStore,
+    settingsStore: app.settingsStore,
+    llmSettings: settings,
     repairService,
-  );
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -1596,7 +1851,9 @@ test('a configured proxy is tried before asking the model to change code', async
   assert.equal(llm.requests.length, 0);
 });
 
-test('automatic repair waits for the backoff window after a failed attempt', async (t) => {
+for (const changed of [false, true]) test(changed
+  ? 'repair release controls the cooldown when the failure code changes'
+  : 'automatic repair waits for the backoff window after a failed attempt', async (t) => {
   const app = await setup();
   const llm = await fakeLlm(
     JSON.stringify({ outcome: 'unfixable', diagnosis: 'still broken' }),
@@ -1614,7 +1871,11 @@ test('automatic repair waits for the backoff window after a failed attempt', asy
     enabled: true,
     autoRepair: true,
   });
+  const {createPolicies} = await import('../src/policies/service.ts');
+  const {fixtureExecute} = await import('@omniweaver/runtime/testing');
+  const policies = createPolicies(app.settingsStore,fixtureExecute,fixturePolicy);
   const repairService = createRepairFixture({
+    policies,
     engine: app.engine,
     store: createRepairStore(app.db),
     settings,
@@ -1647,12 +1908,45 @@ test('automatic repair waits for the backoff window after a failed attempt', asy
   await app.db.query(
     `INSERT INTO source_repairs
      (id,source_id,status,failure_code,failure_message,diagnosis,model,committed,trigger)
-     VALUES ($1,$2,'failed','SOURCE_SCHEMA_CHANGED','missing','candidate rejected','model',false,'auto')`,
-    [randomUUID(), source.id],
+     VALUES ($1,$2,'failed',$3,'missing','candidate rejected','model',false,'auto')`,
+    [randomUUID(), source.id, changed ? 'SOURCE_OTHER' : 'SOURCE_SCHEMA_CHANGED'],
   );
   await repairService.maybeRepair(source.id);
   assert.equal(llm.requests.length, 0);
   assert.equal((await repairService.list(source.id)).length, 1);
+
+  await app.db.query("UPDATE source_repairs SET created_at=now()-interval '90 minutes',finished_at=now() WHERE source_id=$1",[source.id]);
+  await repairService.maybeRepair(source.id);
+  assert.equal((await repairService.list(source.id)).length,1);
+  const {sample,code}=await policies.get('repair');
+  const delay = changed ? '6 * 60' : '12 * 60';
+  const trial={id:'repair',sample,code:code.replace(delay,'60')};
+  const {hash}=await policies.preview(trial);
+  const bad={...trial,code:code.replace(delay,'1')};
+  const preview=await policies.preview(bad);
+  await assert.rejects(policies.change({action:'save',trial:bad,expectedHash:preview.hash,expectedRevision:null}),{code:'POLICY_INVALID'});
+  await policies.change({action:'save',trial,expectedHash:hash,expectedRevision:null});
+  if (changed) {
+    // A -> B -> A. Shortening the B cooldown alone cannot bypass A's backoff.
+    await app.db.query(
+      `INSERT INTO source_repairs
+       (id,source_id,status,failure_code,failure_message,diagnosis,model,committed,trigger,created_at,finished_at)
+       VALUES ($1,$2,'failed','SOURCE_SCHEMA_CHANGED','missing','rejected','model',false,'auto',now()-interval '2 hours',now())`,
+      [randomUUID(), source.id],
+    );
+    await repairService.maybeRepair(source.id);
+    assert.equal((await repairService.list(source.id)).length, 2);
+    const both = {...trial, code: trial.code.replace('12 * 60', '60')};
+    const reviewed = await policies.preview(both);
+    await policies.change({action:'save', trial:both, expectedHash:reviewed.hash,
+      expectedRevision:(await policies.get('repair')).revision});
+  }
+  const before = changed ? 2 : 1;
+  await repairService.maybeRepair(source.id);
+  for(let i=0;i<200 && (await repairService.list(source.id)).length===before;i++)
+    await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal((await repairService.list(source.id)).length,before+1);
+  await repairService.close();
 });
 
 
@@ -1715,4 +2009,327 @@ test('automatic repair retention deletes the expired records, full transcripts a
     assert.equal((await app.db.query('SELECT id FROM ai_model_calls WHERE operation_id=$1', [repairId])).rows.length, Number(keepRepair), label);
   }
   assert.ok(await app.engine.store.getSource(source.id));
+});
+
+
+for (const unavailable of ['source', 'language', 'unicode'] as const) {
+  test(
+    unavailable === 'unicode'
+      ? 'repair terminal diagnostics retain Unicode boundaries and finish the persisted conversation'
+      : `repair finalization survives an unavailable optional ${unavailable} read and releases its source`,
+    async () => {
+      const app = await setup();
+      const locks = createLockManager();
+      let finishing = false,
+        lateSourceReads = 0,
+        failedLanguageReads = 0;
+      const diagnosis =
+        unavailable === 'unicode'
+          ? 'x'.repeat(4999) + '😀 Fixture conclusion remains intact.'
+          : 'Fixture conclusion remains intact.';
+      const errors: unknown[] = [];
+      const llm = {
+        chat: async () => {
+          finishing = true;
+          return {
+            model: 'fixture',
+            content: JSON.stringify({ outcome: 'unfixable', diagnosis }),
+          };
+        },
+      };
+      const settings = createLlmSettings(app.settingsStore, llm);
+      await settings.update({
+        enabled: true,
+        endpoint: 'https://model.example',
+        model: 'fixture',
+        apiKey: 'fixture',
+      });
+      const source = await app.engine.saveSource({
+        name: 'Terminal owner fixture',
+        type: 'custom',
+        url: 'https://publisher.example',
+        code: initialCode,
+        enabled: false,
+        intervalSeconds: 600,
+      });
+      await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 1);
+      const snapshot = (await app.engine.store.getSource(source.id))!;
+      const conversations = createConversationStore(app.db);
+      const store = createRepairStore(app.db);
+      const engine = {
+        ...app.engine,
+        store: {
+          ...app.engine.store,
+          getSource: async (id: string) => {
+            if (finishing && unavailable === 'source') {
+              lateSourceReads++;
+              throw Error('private fixture final source read');
+            }
+            return app.engine.store.getSource(id);
+          },
+        },
+      };
+      const repair = createRepairFixture({
+        engine,
+        locks,
+        store,
+        settings,
+        llm,
+        conversations,
+        settingsStore: {
+          ...app.settingsStore,
+          get: async (key: string) => {
+            if (
+              finishing &&
+              unavailable === 'language' &&
+              key === 'ui_language'
+            ) {
+              failedLanguageReads++;
+              throw Error('private fixture language read');
+            }
+            return app.settingsStore.get(key);
+          },
+        },
+        onError: (error) => errors.push(error),
+      });
+      try {
+        const result = await repair.repair(source.id);
+        assert.equal(result.status, 'unfixable');
+        if (unavailable === 'unicode')
+          assert.equal(result.diagnosis, 'x'.repeat(4999));
+        else
+          assert.match(
+            result.diagnosis ?? '',
+            /Fixture conclusion remains intact/,
+          );
+        assert.equal(result.diagnosis?.isWellFormed(), true);
+        assert.doesNotMatch(JSON.stringify(result), /private fixture/);
+        assert.equal(result.sourceUpdatedAt, snapshot.updatedAt);
+        assert.equal((await store.get(result.id))?.status, 'unfixable');
+        assert.equal(locks.has(`source:${source.id}`), false);
+        const history = await conversations.get(result.conversationId!, 100, 0);
+        assert.equal(history?.status, 'completed');
+        assert.match(JSON.stringify(history), /data-repair-result/);
+        assert.equal(
+          lateSourceReads,
+          0,
+          'The owned revision does not require a post-result source read.',
+        );
+        assert.equal(failedLanguageReads, unavailable === 'language' ? 1 : 0);
+        assert.equal(errors.length, unavailable === 'language' ? 1 : 0);
+      } finally {
+        await repair.close();
+        assert.equal(locks.has(`source:${source.id}`), false);
+        await app.db.close();
+      }
+    },
+  );
+}
+
+test('an owner repair policy may change the timing but never override credentials or access gates',async t=>{
+  const {createPolicies}=await import('../src/policies/service.ts');
+  const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+  const app=await setup();
+  const policies=createPolicies(app.settingsStore,fixtureExecute,fixturePolicy);
+  const llm={chat:async()=>({model:'fixture',content:JSON.stringify({outcome:'unfixable',diagnosis:'No change'})})};
+  const settings=createLlmSettings(app.settingsStore,llm);
+  await settings.update({enabled:true,autoRepair:true,endpoint:'https://models.example',model:'fixture'});
+  const service=createRepairService({engine:app.engine,store:createRepairStore(app.db),settings,policies,llm});
+  t.after(async()=>{await service.close();await app.db.close();});
+  const source=async(code:string)=>{
+    const item=await app.engine.saveSource({name:code,type:'custom',url:'https://example.com/'+code,code:initialCode,enabled:true});
+    await addRun(app,item.id,'failed',code,10);
+    return item;
+  };
+  const a=await source('SOURCE_SCHEMA_CHANGED');
+  const b=await source('SOURCE_CAPTCHA_REQUIRED');
+  await service.maybeRepair(a.id);
+  assert.equal((await service.list(a.id)).length,0);
+  const trial={id:'repair',sample:(await policies.get('repair')).sample,code:'export default function decide(){return true}'};
+  const {hash}=await policies.preview(trial);
+  await policies.change({action:'save',trial,expectedRevision:null,expectedHash:hash});
+  await service.maybeRepair(b.id);
+  assert.equal((await service.list(b.id)).length,0);
+  await service.maybeRepair(a.id);
+  for(let i=0;i<200 && !(await service.list(a.id)).length;i++)
+    await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal((await service.list(a.id)).length,1);
+});
+
+for (const action of ['hold', 'stop', 'pause'] as const)
+  test(
+    'editable repair flow retains scope and records its decision: ' + action,
+    async (t) => {
+      const { createPolicies } = await import('../src/policies/service.ts');
+      const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+      const app = await setup();
+      const source = await app.engine.saveSource({
+        name: 'Flow fixture',
+        type: 'custom',
+        url: 'https://publisher.example/',
+        code: initialCode,
+        enabled: false,
+      });
+      await addRun(app, source.id, 'failed', 'SOURCE_SCHEMA_CHANGED', 1);
+      const policies = createPolicies(app.settingsStore, fixtureExecute, fixturePolicy);
+      const { code, sample } = await policies.get('repair-flow');
+      const trial = {
+        id: 'repair-flow',
+        sample,
+        code: code
+          .replace('tools: input.availableTools', 'tools: []')
+          .replace(
+            "return { action: 'verify' }",
+            action === 'hold'
+              ? "return { action: 'hold' }"
+              : "return { action: 'verify' }",
+          )
+          .replace("action: 'revise'", "action: 'stop'")
+          .replace(
+            'investigate: true',
+            'investigate: ' + String(action !== 'pause'),
+          ),
+      };
+      const { hash } = await policies.preview(trial);
+      const { revision } = await policies.change({
+        action: 'save',
+        trial,
+        expectedHash: hash,
+        expectedRevision: null,
+      });
+      let calls = 0,
+        reviews = 0;
+      const llm = {
+        chat: async (
+          input: import('../src/ai/llm/client.ts').LlmChatRequest,
+        ) => {
+          if (
+            input.tools?.some(
+              (tool) => tool.function.name === 'record_collector_review',
+            )
+          ) {
+            reviews++;
+            return {
+              model: 'fixture',
+              content: JSON.stringify({
+                verdict: 'fail',
+                reason: 'Synthetic independent rejection',
+              }),
+            };
+          }
+          calls++;
+          assert.equal(input.tools?.length ?? 0, 0);
+          if (action === 'hold')
+            await policies.change({
+              action: 'reset',
+              id: 'repair-flow',
+              expectedRevision: revision,
+            });
+          return {
+            model: 'fixture',
+            content: JSON.stringify({
+              outcome: 'candidate',
+              code: repairedCode,
+              diagnosis: 'Check this change.',
+            }),
+          };
+        },
+      };
+      const settings = createLlmSettings(app.settingsStore, llm);
+      await settings.update({
+        enabled: true,
+        endpoint: 'https://models.example',
+        model: 'fixture',
+      });
+      const tools = createPlatformTools({
+        engine: app.engine,
+        settings: app.settingsStore,
+      } as PlatformServices);
+      const repair = createRepairService({
+        engine: app.engine,
+        store: createRepairStore(app.db),
+        settings,
+        llm,
+        policies,
+        tools: () => tools,
+      });
+      t.after(async () => {
+        await repair.close();
+        await app.db.close();
+      });
+      const result = await repair.repair(source.id);
+      assert.equal(result.report?.flow?.revision, revision);
+      assert.equal(
+        result.status,
+        action === 'stop' ? 'unfixable' : 'needs_user',
+      );
+      assert.equal(calls, action === 'pause' ? 0 : 1);
+      assert.equal(reviews, action === 'stop' ? 1 : 0);
+      assert.deepEqual(
+        result.report?.flow?.decisions,
+        action === 'stop'
+          ? ['collector:verify', 'collector:stop']
+          : action === 'hold'
+            ? ['collector:hold']
+            : [],
+      );
+      assert.equal(result.committed, false);
+      assert.equal((await app.store.getSource(source.id))?.code, initialCode);
+    },
+  );
+
+test('repair history reads a complete second page with the same order as the first', async t=>{
+  const app=await setup();
+  t.after(()=>app.db.close());
+  const source=await app.engine.saveSource({name:'History fixture',type:'custom',url:'https://example.com/',code:initialCode,enabled:false,intervalSeconds:600});
+  const store=createRepairStore(app.db);
+  const llm=createLlmClient();
+  const repair=createRepairService({engine:app.engine,store,settings:createLlmSettings(app.settingsStore,llm),llm});
+  t.after(()=>repair.close());
+  for(let i=0;i<5;i++) await store.finish({id:randomUUID(),sourceId:source.id,status:'failed',failureCode:'SOURCE_SCHEMA_CHANGED',failureMessage:'capture',diagnosis:'Synthetic record',model:'fixture',committed:false});
+  const tools=createPlatformTools({repair} as PlatformServices);
+  const all=await repair.list(source.id,5);
+  const page=await tools.invoke('repairs_list',{sourceId:source.id,limit:2,offset:2}) as {items:{id:string}[]};
+  assert.deepEqual(page.items.map(item=>item.id),all.slice(2,4).map(item=>item.id));
+});
+
+test('an editable repair plan can hold a passing proxy preview before any write and limit evidence before model work', async t=>{
+  const {createPolicies}=await import('../src/policies/service.ts');
+  const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+  const app=await setup();
+  const policies=createPolicies(app.settingsStore,fixtureExecute,fixturePolicy);
+  const {code,sample,declarations}=await policies.get('repair-flow');
+  assert.ok(declarations.includes('proxyPreview'));
+  const save=async(next:string)=>{
+    const trial={id:'repair-flow',code:next,sample};
+    const {hash}=await policies.preview(trial);
+    await policies.change({action:'save',trial,expectedHash:hash,expectedRevision:(await policies.get('repair-flow')).revision});
+  };
+  let calls=0,reads=0;
+  const llm={chat:async()=>{
+    calls++;
+    return {model:'fixture',content:JSON.stringify({outcome:'unfixable',diagnosis:'No further evidence'})};
+  }};
+  const settings=createLlmSettings(app.settingsStore,llm);
+  await settings.update({endpoint:'https://models.example',model:'fixture',enabled:true});
+  const source=await app.engine.saveSource({name:'Route',url:'https://example.org/',type:'custom',enabled:false,code:initialCode});
+  await addRun(app,source.id,'failed','SOURCE_UNKNOWN',1);
+  const repair=createRepairService({
+    policies,engine:{...app.engine,store:{...app.engine.store,listItems:async(...args)=>{reads++;return app.engine.store.listItems(...args);}}},
+    store:createRepairStore(app.db),settings,llm,proxyProvider:async()=> 'http://127.0.0.1:7890',
+  });
+  t.after(async()=>{await repair.close();await app.db.close();});
+  await save(code.replace("proxyPreview: 'verify'","proxyPreview: 'hold'"));
+  const held=await repair.repair(source.id);
+  assert.equal(held.status,'needs_user');
+  assert.deepEqual(held.report?.flow?.decisions,['proxy:hold']);
+  assert.equal(held.committed,false);
+  assert.equal((await app.store.getSource(source.id))!.useProxy,false);
+  assert.equal(calls,0);
+  assert.equal(reads,0);
+  await save(code.replace('checks: input.availableChecks','checks: []').replace('recentItems: 5','recentItems: 0').replace('siteLessons: 4','siteLessons: 0'));
+  assert.equal((await repair.repair(source.id)).status,'unfixable');
+  assert.equal(calls,1);
+  assert.equal(reads,0);
+  await assert.rejects(policies.preview({id:'repair-flow',sample,code:code.replace('recentItems: 5','recentItems: 6')}),{code:'POLICY_INVALID'});
 });

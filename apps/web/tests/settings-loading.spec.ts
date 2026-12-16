@@ -16,7 +16,7 @@ async function shell(page: Page) {
     const path = new URL(route.request().url()).pathname;
     return route.fulfill({
       json:
-        path === '/api/overview'
+        (path === '/api/overview' || path === '/api/sources/catalog')
           ? { sources: [], serverTime: '2026-12-03T00:00:00Z' }
           : path === '/api/settings'
             ? settings
@@ -29,6 +29,40 @@ async function shell(page: Page) {
 async function revisit(page: Page) {
   await page.locator('#nav-all').click();
   await page.locator('#nav-settings').click();
+}
+
+for (const width of [390, 900, 1099, 1100, 1280, 1440, 2560, 3840]) {
+  test(`network settings use the available workspace and separate related forms at ${width}px`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await shell(page);
+    await page.goto('/#settings/proxy');
+    await expect(page.locator('#proxy-input')).toBeEnabled();
+    const workspace = (await page.locator('.content').boundingBox())!;
+    const settings = (await page.locator('#settings-page').boundingBox())!;
+    expect(settings.width).toBeGreaterThanOrEqual(workspace.width - 50);
+    const panel = (await page.locator('#settings-proxy').boundingBox())!;
+    const proxy = (await page.locator('#proxy-form').boundingBox())!;
+    const network = (await page
+      .locator('#private-network-form')
+      .boundingBox())!;
+    if (width >= 1920) {
+      expect(network.x).toBeGreaterThanOrEqual(proxy.x + proxy.width);
+      expect(Math.abs(network.y - proxy.y)).toBeLessThan(2);
+      expect(network.x + network.width).toBeGreaterThan(panel.x + panel.width - 70);
+      expect(proxy.width).toBeGreaterThan(panel.width * 0.4);
+    }
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: info.outputPath(`network-workspace-${width}.png`),
+      fullPage: true,
+    });
+  });
 }
 
 test('initial network reads lock unknown values and later reads retain edited rules', async ({
@@ -115,7 +149,11 @@ test('a delayed task catalog retains the latest translation choice and cannot un
   page,
 }) => {
   await shell(page);
-  await page.goto('/#settings/language');
+  await page.route('**/api/applications', route=>route.fulfill({json:{revision:1,items:[
+    {id:'collection',title:'数据采集',state:'enabled',requires:[],views:['source.list']},
+    {id:'translation',title:'内容翻译',state:'enabled',requires:['collection'],views:['settings.translation']},
+  ]}}));
+  await page.goto('/#applications');
   await expect(page.locator('#translation-task')).toBeEnabled();
   let releaseCatalog!: () => void;
   const catalogGate = new Promise<void>(
@@ -127,7 +165,8 @@ test('a delayed task catalog retains the latest translation choice and cannot un
     await catalogGate;
     return route.fulfill({ json: { items: tasks } });
   });
-  await revisit(page);
+  await page.locator('#nav-all').click();
+  await page.locator('#nav-applications').click();
   await expect.poll(() => reading).toBe(true);
   await page.locator('#translation-task').selectOption('second');
   await page.locator('#article-translation').check();
@@ -145,7 +184,8 @@ test('a delayed task catalog retains the latest translation choice and cannot un
     return route.fulfill({ json: { ok: true } });
   });
   await page.locator('#translation-form button').click();
-  await revisit(page);
+  await page.locator('#nav-all').click();
+  await page.locator('#nav-applications').click();
   await expect(page.locator('#translation-task')).toBeDisabled();
   await expect(page.locator('#article-translation')).toBeDisabled();
   releaseSave();
@@ -162,7 +202,11 @@ test('failed translation inventories retry in place without replacing a saved bi
       ? route.fulfill({ status: 503, json: { error: 'TASKS_UNAVAILABLE' } })
       : route.fulfill({ json: { items: tasks } }),
   );
-  await page.goto('/#settings/language');
+  await page.route('**/api/applications', route=>route.fulfill({json:{revision:1,items:[
+    {id:'collection',title:'数据采集',state:'enabled',requires:[],views:['source.list']},
+    {id:'translation',title:'内容翻译',state:'enabled',requires:['collection'],views:['settings.translation']},
+  ]}}));
+  await page.goto('/#applications');
   await expect(page.locator('#translation-error')).toContainText(
     '翻译任务列表暂时无法读取',
   );

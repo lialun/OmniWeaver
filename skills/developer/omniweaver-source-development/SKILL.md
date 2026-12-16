@@ -13,6 +13,12 @@ This Skill covers the general runtime, SDK, engine, server and Web framework. Us
 
 Explicit user requirements take priority. Resolve implementation choices from the current architecture and task evidence; do not preserve an inferior design solely because it already exists.
 
+## Decide how much change is justified
+
+Start with one real user action and trace its data, result, side effects and recovery. Identify the authoritative writer. For instance, when changing an event schedule, check whether editing the time can also change the filter or advance the cursor. Compare the options in the repository development instructions against that same scenario. Leaving a low-impact problem alone can be correct. State what evidence would change that choice.
+
+Use the language or an existing library for ordinary application code. A host capability needs an actual platform responsibility such as using a protected credential, enforcing grants or resuming durable work. Do not wrap a library just to make it look like a platform feature.
+
 ## Understand the affected path
 
 Read `DESIGN.md`, the relevant parts of `docs/development.md`, and the affected module's source/tests/public exports. Use the [module reference](references/architecture.md) to locate the owner. At the start of a defect investigation or after a user correction, read [verified experience in the same change](references/quality.md#verified-experience-in-the-same-change); apply it during the work, not only while writing the final reply. Read `platform_contract` when changing dynamic-code contracts.
@@ -24,10 +30,10 @@ Dependency direction is `runtime ← collector-sdk ← collector-engine ← serv
 - Apply the overview architecture reference's "Choosing the change" procedure before proposing or modifying a host contract, including for platform-wide defaults. Review the same proposed definition with an unrelated input or workflow. Keep source-specific selection, analysis and display mappings in the artifacts that configure them.
 - For a shared lifecycle change, trace the ordinary execution path from input through validation, commit, downstream delivery, failure and retry. State how existing callers and stored artifacts move to the new contract and test normal entry points. Keep proposed semantics distinct from current behavior until the full path works.
 - Keep all provider implementations/registrations out of the repository, including examples, installers and fixtures, per the canonical architecture rule. A generic SDK addition needs independent verification using fictitious protocols, followed by separate real-provider verification through database code.
-- SDK changes synchronize definitions, runtime validation, guest/host APIs, public exports, generic examples, guidance and meaningful tests. Node/npm imports stay inside gVisor; host secrets, files, environment and database remain inaccessible. Use `packages/runtime/README.md` for execution setup and bounds.
+- SDK changes synchronize definitions, runtime validation, guest/host APIs, public exports, generic examples, guidance and meaningful tests. Node/npm imports stay inside the configured executor; host secrets, files, environment and database remain inaccessible. Use `packages/runtime/README.md` for execution setup and bounds.
 - Data changes synchronize `apps/server/schema.sql` (the only schema), stores, shared services, APIs and the development database without destroying local data or adding an incidental migration framework.
 - A platform business action belongs in a shared service. Classify public methods in `ai/tools/exposure.ts`, expose a tool/resource or give a concrete host-only reason, and supply operator guidance or explain why the tool schema suffices.
-- Define tools once in `ai/tools/`; MCP and the internal AI SDK agent reuse them. After tool contract changes run `npm run ai:contract:update` and inspect the reviewed schema diff. No per-client installers or duplicated tool contracts.
+- Use the shared registry in `ai/tools/` for MCP and the internal AI SDK agent. Official apps declare operations in the package manifest. Read `docs/modules/operations.md` for existing bindings, sandboxed computations and reviewed upgrades. Prefer workflow publications for instance tools. After tool contract changes run `npm run ai:contract:update` and inspect the reviewed schema diff. No per-client installers or duplicated tool contracts.
 - Model entry points and workflow guidance follow the overview architecture reference's "Model selection for extensible capabilities": use the shared resolver, declare per-call needs/scopes, preserve owner overrides, and synchronize guest contracts, tools, Prompts and meaningful routing tests. Never add a fixed business-function catalog or infer model quality from names.
 - Prompt changes use `ai/prompts/base.md`, the relevant scene and `ai/context.ts`. Required guidance must fail explicitly when unavailable. Keep interactive management instructions out of background repair/research methods; host tool grants still enforce their scopes.
 - New presentation forms use a common data contract and generic rendering. They do not decode provider protocols in Web. Current `CollectedItem` fields and discussed future forms are different implementation states; inspect code rather than treating a proposal as shipped.
@@ -35,6 +41,8 @@ Dependency direction is `runtime ← collector-sdk ← collector-engine ← serv
 ## Quality and scope
 
 Apply **KISS, SOLID and Occam's razor** to requirement design, implementation and review. Choose the simplest design that satisfies the confirmed requirements, correctness, safety and maintainability. When an existing field or option is sufficient, use it; add pages, navigation, configuration, state or dependencies only for a current need. Keep responsibilities and module boundaries clear without adding interfaces or layers merely to demonstrate SOLID.
+
+For an application request, follow the reuse procedure in `skills/operator/omniweaver-overview/references/business-services.md`. Inspect installed capabilities, publications, workflow handoffs and installable packages before proposing new framework code. Keep business contracts with their providers. Document any missing platform guarantee and check compatibility with existing consumers before changing a shared interface.
 
 Implement the current requirement in existing modules. Do not over-engineer with speculative queues, DI, ORMs, one-implementation registries or compatibility layers. Before adding an abstraction, identify the concrete requirement it serves and prefer the simpler implementation when both meet that requirement. Delete obsolete files and consumers after a migration; moving a provider implementation to another directory is not a migration to dynamic operation.
 

@@ -1,5 +1,7 @@
 #settings-storage {
-  max-width: 920px;
+  max-width: none;
+  min-width: 0;
+  container: storage-settings / inline-size;
 }
 .storage-heading {
   display: flex;
@@ -25,6 +27,12 @@
 .storage-policy {
   display: grid;
   gap: 8px;
+  overflow-wrap: anywhere;
+}
+.storage-policy-note {
+  color: var(--theme-muted);
+  font-size: 13px;
+  line-height: 1.7;
 }
 .storage-policy-controls {
   display: flex;
@@ -54,16 +62,27 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+.storage-policy-keep {
+  background: var(--theme-surface-muted);
+}
+.storage-policy > h3:focus {
+  outline: none;
+}
 .storage-body {
   display: grid;
+  min-width: 0;
   gap: 16px;
   padding: 0 28px 26px;
+}
+.storage-body > * {
+  min-width: 0;
 }
 .storage-body :is(h3, p, dl) {
   margin: 0;
 }
 .storage-body h3 {
   font-size: 16px;
+  overflow-wrap: anywhere;
 }
 .storage-volume {
   display: grid;
@@ -71,6 +90,15 @@
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 16px;
+}
+@container storage-settings (min-width: 1000px) {
+  .storage-body:has(> .storage-policy):has(> .storage-volume) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  .storage-body > :not(.storage-policy, .storage-volume) {
+    grid-column: 1 / -1;
+  }
 }
 .storage-volume-metrics {
   display: flex;
@@ -99,8 +127,10 @@
   gap: 8px;
   margin-block: 8px;
 }
-.storage-section-header select,
-.storage-table select {
+.storage-body .storage-source-hint {
+  margin-bottom: 8px;
+}
+.storage-section-header select {
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 6px;
@@ -108,14 +138,16 @@
   background: var(--theme-surface, white);
   color: inherit;
 }
-.storage-table select {
-  font: inherit;
-}
 .storage-table-wrap {
-  overflow-x: auto;
+  min-width: 0;
+  max-height: min(65dvh, 36rem);
+  overflow: auto;
+  overscroll-behavior-inline: contain;
+  scroll-padding-block: calc(1lh + 24px) 12px;
 }
 .storage-table {
   width: 100%;
+  min-width: 36rem;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
@@ -124,8 +156,18 @@
   border-bottom: 1px solid var(--border);
   text-align: right;
 }
+.storage-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--theme-surface, white);
+}
+.storage-table thead th {
+  white-space: nowrap;
+}
 .storage-table th:first-child {
   text-align: left;
+  min-width: 10rem;
 }
 .storage-table td {
   white-space: nowrap;
@@ -134,6 +176,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: left;
+  max-width: 22rem;
 }
 #storage-back {
   justify-self: start;
@@ -187,6 +230,7 @@
 .storage-search {
   flex: 1 1 200px;
   max-width: 320px;
+  min-width: 0;
   margin-inline-start: auto;
 }
 .storage-search input {

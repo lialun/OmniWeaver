@@ -6,7 +6,7 @@ import {
   groundChannel,
   groundChannelReview,
   equivalentLanguageChannel,
-} from '../src/ai/research-exploration.ts';
+} from '../applications/research/host/exploration.ts';
 import type { ResearchRun, CandidateInput } from '../src/research/contracts.ts';
 import {
   channelReviewFixture,

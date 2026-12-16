@@ -1,6 +1,31 @@
 -- Current development schema. Apply to an empty database with `npm run db:schema`.
 -- This project has no migration history: change the database directly during development.
 
+-- Capture pre-existing installations before creating any business tables.
+CREATE TABLE IF NOT EXISTS application_installation (
+  id integer PRIMARY KEY CHECK (id=1),
+  legacy boolean NOT NULL,
+  revision integer NOT NULL DEFAULT 1,
+  applications jsonb
+);
+ALTER TABLE application_installation ADD COLUMN IF NOT EXISTS hidden_views text[] NOT NULL DEFAULT '{}';
+ALTER TABLE application_installation ADD COLUMN IF NOT EXISTS paused_automations text[] NOT NULL DEFAULT '{}';
+ALTER TABLE application_installation ADD COLUMN IF NOT EXISTS view_titles jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE application_installation ADD COLUMN IF NOT EXISTS view_sections jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE application_installation ADD COLUMN IF NOT EXISTS operation_overrides jsonb NOT NULL DEFAULT '{}';
+INSERT INTO application_installation(id,legacy)
+SELECT 1, to_regclass('public.app_settings') IS NOT NULL OR to_regclass('public.sources') IS NOT NULL
+  OR to_regclass('public.topics') IS NOT NULL
+ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS application_packages (
+  id text PRIMARY KEY,
+  manifest jsonb NOT NULL,
+  modules jsonb NOT NULL,
+  installed_commit text,
+  CHECK (id = manifest->>'id')
+);
+
 CREATE TABLE IF NOT EXISTS auth_drivers (
   key text PRIMARY KEY,
   name text NOT NULL,
@@ -59,6 +84,8 @@ CREATE TABLE IF NOT EXISTS sources (
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS dependencies jsonb NOT NULL DEFAULT '{}';
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS report jsonb;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS schedule_group text;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS last_poll_started_at timestamptz;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS content_kind text NOT NULL DEFAULT 'document' CHECK (content_kind IN ('document','message','record')); 
 ALTER TABLE sources DROP CONSTRAINT IF EXISTS sources_type_check;
 ALTER TABLE sources ADD CONSTRAINT sources_type_check CHECK (type IN ('rss','web','api','custom','report'));
@@ -111,6 +138,8 @@ CREATE INDEX IF NOT EXISTS report_deliveries_by_source ON report_deliveries(sour
 
 CREATE INDEX IF NOT EXISTS sources_auth_connection ON sources (auth_connection_id);
 CREATE INDEX IF NOT EXISTS sources_due ON sources (next_run_at) WHERE enabled;
+CREATE INDEX IF NOT EXISTS sources_schedule_group ON sources (schedule_group, next_run_at, id)
+  WHERE schedule_group IS NOT NULL AND type <> 'report';
 
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS use_proxy boolean NOT NULL DEFAULT false;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS browser_provider text CHECK (browser_provider IN ('obscura','chrome'));
@@ -142,7 +171,12 @@ CREATE TABLE IF NOT EXISTS collection_runs (
   error text,
   logs text NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS runs_by_source ON collection_runs (source_id, started_at DESC);
+-- The ID tie-breaker lets a one-row lookup stop immediately, even for simultaneous starts.
+CREATE INDEX IF NOT EXISTS source_run_head ON collection_runs (source_id, started_at DESC, id DESC);
+DROP INDEX IF EXISTS runs_by_source;
+CREATE INDEX IF NOT EXISTS successful_runs_by_source
+  ON collection_runs (source_id, finished_at DESC) WHERE status='succeeded';
+DROP INDEX IF EXISTS runs_success_by_source_finished;
 
 CREATE TABLE IF NOT EXISTS collected_items (
   id uuid PRIMARY KEY,
@@ -185,12 +219,17 @@ CREATE TABLE IF NOT EXISTS storage_retention (
 );
 INSERT INTO storage_retention(id) VALUES(1) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS media_cleanup (
-  source_id uuid NOT NULL,
+  source_id uuid,
   asset_id text NOT NULL CHECK (asset_id ~ '^[0-9a-f]{64}$'),
   retry_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  attempts integer NOT NULL DEFAULT 0,
-  PRIMARY KEY(source_id,asset_id)
+  attempts integer NOT NULL DEFAULT 0
 );
+-- NULL denotes a report file without a source hard link. Reuse the same durable
+-- reclamation owner; source IDs still identify only actual source namespaces.
+ALTER TABLE media_cleanup DROP CONSTRAINT IF EXISTS media_cleanup_pkey;
+ALTER TABLE media_cleanup ALTER COLUMN source_id DROP NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS media_cleanup_owner_asset ON media_cleanup(source_id,asset_id) NULLS NOT DISTINCT;
+CREATE INDEX IF NOT EXISTS media_cleanup_due ON media_cleanup(retry_at);
 CREATE INDEX IF NOT EXISTS items_by_source
   ON collected_items (source_id, first_seen_at DESC, id DESC);
 -- Run deletion checks this foreign key once per historical run, including runs
@@ -350,6 +389,7 @@ CREATE TABLE IF NOT EXISTS research_tasks (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE research_tasks ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS research_candidates (
   id uuid PRIMARY KEY,
   task_id uuid NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
@@ -379,6 +419,7 @@ CREATE TABLE IF NOT EXISTS research_runs (
 );
 -- The platform has one process; discovery consumes a single background slot.
 CREATE UNIQUE INDEX IF NOT EXISTS research_one_running ON research_runs((true)) WHERE status='running';
+CREATE INDEX IF NOT EXISTS research_runs_history ON research_runs(task_id,started_at DESC,id DESC);
 
 -- User-authored processing tasks. Graph and execution share the same definition.
 CREATE TABLE IF NOT EXISTS processing_tasks (
@@ -395,7 +436,7 @@ CREATE TABLE IF NOT EXISTS processing_runs (
   revision integer NOT NULL,
   definition jsonb NOT NULL,
   request_id uuid NOT NULL,
-  trigger text NOT NULL CHECK (trigger IN ('manual','schedule','collection','table','retry')),
+  trigger text NOT NULL CHECK (trigger IN ('manual','schedule','collection','table','retry','source_failure')),
   status text NOT NULL DEFAULT 'running' CHECK (status IN ('running','succeeded','failed','cancelled','interrupted')),
   input jsonb NOT NULL,
   steps jsonb NOT NULL,
@@ -408,6 +449,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS processing_runs_active ON processing_runs(task
 ALTER TABLE item_translations ADD COLUMN IF NOT EXISTS task_run_id uuid REFERENCES processing_runs(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS item_translations_task_run ON item_translations(task_run_id) WHERE task_run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS processing_runs_history ON processing_runs(task_id,started_at DESC);
+-- Automatic admission and the workbench must find the latest automatic
+-- attempt without scanning an arbitrarily long history of manual runs.
+CREATE INDEX IF NOT EXISTS automatic_runs_by_task
+  ON processing_runs(task_id,started_at DESC,id DESC) WHERE trigger <> 'manual';
 CREATE TABLE IF NOT EXISTS processing_results (
   id uuid PRIMARY KEY,
   task_id uuid NOT NULL REFERENCES processing_tasks(id) ON DELETE CASCADE,
@@ -419,6 +464,7 @@ CREATE TABLE IF NOT EXISTS processing_results (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   UNIQUE(run_id,node_id,key)
 );
+CREATE INDEX IF NOT EXISTS processing_results_task ON processing_results(task_id);
 CREATE TABLE IF NOT EXISTS task_mcp_connections (
   id uuid PRIMARY KEY,
   name text NOT NULL,
@@ -461,6 +507,8 @@ DROP TRIGGER IF EXISTS collected_item_change ON collected_items;
 CREATE TRIGGER collected_item_change AFTER INSERT OR UPDATE ON collected_items
   FOR EACH ROW EXECUTE FUNCTION record_collection_change();
 
+ALTER TABLE processing_tasks ADD COLUMN IF NOT EXISTS failure_since timestamptz NOT NULL DEFAULT clock_timestamp();
+CREATE INDEX IF NOT EXISTS failed_source_events ON collection_runs(finished_at,id) WHERE status='failed';
 ALTER TABLE processing_tasks ADD COLUMN IF NOT EXISTS collection_cursor bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS collection_priority_receipts (
   task_id uuid NOT NULL REFERENCES processing_tasks(id) ON DELETE CASCADE,
@@ -473,7 +521,7 @@ CREATE INDEX IF NOT EXISTS collection_priority_receipts_by_sequence ON collectio
 ALTER TABLE processing_tasks DROP COLUMN IF EXISTS collection_blocked;
 ALTER TABLE processing_runs ADD COLUMN IF NOT EXISTS collection_event jsonb;
 ALTER TABLE processing_runs DROP CONSTRAINT IF EXISTS processing_runs_trigger_check;
-ALTER TABLE processing_runs ADD CONSTRAINT processing_runs_trigger_check CHECK (trigger IN ('manual','schedule','collection','table','retry'));
+ALTER TABLE processing_runs ADD CONSTRAINT processing_runs_trigger_check CHECK (trigger IN ('manual','schedule','collection','table','retry','source_failure'));
 
 -- Durable, task-owned data is independent of per-run results. Business schemas,
 -- normalization, deduplication and annotations remain in database task code.
@@ -487,10 +535,18 @@ CREATE TABLE IF NOT EXISTS processing_data (
 );
 CREATE INDEX IF NOT EXISTS processing_data_run ON processing_data(run_id);
 CREATE INDEX IF NOT EXISTS processing_data_search ON processing_data USING gin(to_tsvector('simple',search_text));
+-- Recent bounded reads must not fetch and sort every dataset value first.
+CREATE INDEX IF NOT EXISTS processing_data_recent ON processing_data(task_id,updated_at DESC,dataset,key);
+CREATE INDEX IF NOT EXISTS processing_data_dataset_recent ON processing_data(task_id,dataset,updated_at DESC,key);
 
 -- User-declared logical tables are independent of task lifetime. No guest SQL/DDL.
 CREATE TABLE IF NOT EXISTS data_tables (
   id text PRIMARY KEY, revision integer NOT NULL DEFAULT 1, definition jsonb NOT NULL
+);
+-- One guard per currently deleted name. Re-creation consumes the guard.
+-- Neither prior definitions nor rows are retained.
+CREATE TABLE IF NOT EXISTS data_table_revision_floors (
+  id text PRIMARY KEY, revision integer NOT NULL, data_revision bigint NOT NULL
 );
 CREATE TABLE IF NOT EXISTS topics (
   id uuid PRIMARY KEY,
@@ -501,6 +557,8 @@ CREATE TABLE IF NOT EXISTS topics (
   views jsonb NOT NULL DEFAULT '[]',
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE topics ADD COLUMN IF NOT EXISTS page jsonb;
+CREATE INDEX IF NOT EXISTS topics_research_task ON topics(research_task_id) WHERE research_task_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS topic_research_tasks (
   topic_id uuid NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
   research_task_id uuid NOT NULL REFERENCES research_tasks(id),
@@ -508,6 +566,7 @@ CREATE TABLE IF NOT EXISTS topic_research_tasks (
   PRIMARY KEY(topic_id,research_task_id),
   UNIQUE(topic_id,position)
 );
+CREATE INDEX IF NOT EXISTS topic_research_tasks_research_task ON topic_research_tasks(research_task_id);
 INSERT INTO topic_research_tasks(topic_id,research_task_id,position)
 SELECT id,research_task_id,0 FROM topics WHERE research_task_id IS NOT NULL
 ON CONFLICT DO NOTHING;
@@ -524,6 +583,7 @@ CREATE TABLE IF NOT EXISTS data_rows (
   version bigint NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY(table_id,key)
 );
 CREATE INDEX IF NOT EXISTS data_rows_value ON data_rows USING gin(value);
+CREATE INDEX IF NOT EXISTS data_rows_recent ON data_rows(table_id,updated_at DESC,key);
 CREATE TABLE IF NOT EXISTS data_changes (
   sequence bigint PRIMARY KEY, table_id text NOT NULL REFERENCES data_tables(id), key text NOT NULL,
   operation text NOT NULL CHECK(operation IN ('put','delete')), value jsonb NOT NULL,
@@ -535,15 +595,21 @@ CREATE TABLE IF NOT EXISTS table_priority_receipts (
   sequence bigint NOT NULL REFERENCES data_changes(sequence) ON DELETE CASCADE,
   PRIMARY KEY(task_id,sequence)
 );
+CREATE INDEX IF NOT EXISTS table_priority_receipts_by_sequence ON table_priority_receipts(sequence);
+ALTER TABLE data_tables ADD COLUMN IF NOT EXISTS data_revision bigint NOT NULL DEFAULT 0;
+UPDATE data_tables t SET data_revision=coalesce((SELECT max(version) FROM data_rows r WHERE r.table_id=t.id),0)
+WHERE t.data_revision=0;
 CREATE OR REPLACE FUNCTION record_data_change() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE seq bigint;
 BEGIN
   IF TG_OP='UPDATE' AND NEW.value IS NOT DISTINCT FROM OLD.value THEN RETURN NEW; END IF;
   UPDATE data_change_clock SET value=value+1 WHERE id=1 RETURNING value INTO seq;
   IF TG_OP='DELETE' THEN
+    UPDATE data_tables SET data_revision=seq WHERE id=OLD.table_id;
     INSERT INTO data_changes(sequence,table_id,key,operation,value) VALUES(seq,OLD.table_id,OLD.key,'delete',OLD.value);
     RETURN OLD;
   END IF;
+  UPDATE data_tables SET data_revision=seq WHERE id=NEW.table_id;
   INSERT INTO data_changes(sequence,table_id,key,operation,value) VALUES(seq,NEW.table_id,NEW.key,'put',NEW.value);
   UPDATE data_rows SET version=seq WHERE table_id=NEW.table_id AND key=NEW.key;
   RETURN NEW;
@@ -559,6 +625,10 @@ ALTER TABLE processing_runs ADD COLUMN IF NOT EXISTS retry_attempt integer NOT N
 ALTER TABLE processing_runs ADD COLUMN IF NOT EXISTS retry_at timestamptz;
 CREATE INDEX IF NOT EXISTS processing_runs_retry_due ON processing_runs(task_id,retry_at) WHERE retry_at IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS processing_runs_automatic_retry_parent ON processing_runs(retry_of_run_id) WHERE trigger='retry';
+-- Retain pending attempts while moving only the former default deadlines.
+UPDATE processing_runs SET retry_at=finished_at + CASE WHEN retry_attempt=0 THEN interval '5 minutes' ELSE interval '25 minutes' END
+  WHERE NOT (definition ? 'retryMinutes') AND retry_at IS NOT NULL AND retry_attempt<2 AND retry_at=finished_at + CASE WHEN retry_attempt=0 THEN interval '1 minute' ELSE interval '5 minutes' END;
+
 -- One failure policy: every automatic batch is claimed with its durable run.
 -- Historical snapshots remain unchanged; only obsolete current options are removed.
 UPDATE processing_tasks SET definition=(definition - 'resumeInterrupted') #- '{onCollection,acknowledge}',
@@ -573,3 +643,70 @@ CREATE TABLE IF NOT EXISTS platform_feedback (
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS platform_feedback_status ON platform_feedback((definition->>'status'),updated_at DESC);
+
+-- A workflow may wait for an owner reply without keeping an execution/model alive.
+CREATE TABLE IF NOT EXISTS task_questions (
+  id uuid PRIMARY KEY,
+  task_id uuid NOT NULL REFERENCES processing_tasks(id) ON DELETE CASCADE,
+  question_key text NOT NULL,
+  title text NOT NULL,
+  question text NOT NULL,
+  evidence text NOT NULL DEFAULT '',
+  asset_ids jsonb NOT NULL DEFAULT '[]',
+  context jsonb NOT NULL DEFAULT 'null',
+  conversation_id uuid REFERENCES agent_conversations(id) ON DELETE SET NULL,
+  answer_text text,
+  answer_message_id text,
+  answer_sequence integer NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE(task_id,question_key)
+);
+CREATE INDEX IF NOT EXISTS task_questions_conversation ON task_questions(conversation_id);
+CREATE INDEX IF NOT EXISTS task_questions_updated ON task_questions(task_id,updated_at DESC,id DESC);
+
+-- Optional native vector execution for the generic logical-table search API.
+DO $$
+DECLARE existed boolean; projection_version text;
+BEGIN
+  IF EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='vector') THEN
+    EXECUTE 'CREATE EXTENSION IF NOT EXISTS vector';
+    EXECUTE $function$
+      CREATE OR REPLACE FUNCTION logical_row_embedding(value jsonb) RETURNS vector
+      LANGUAGE plpgsql IMMUTABLE STRICT AS $body$
+      DECLARE result vector; scale numeric; normalized real[];
+      BEGIN
+        IF jsonb_typeof(value)<>'array' OR jsonb_array_length(value)<1
+           OR jsonb_array_length(value)>4096 THEN RETURN NULL; END IF;
+        IF EXISTS(SELECT 1 FROM jsonb_array_elements(value) entry
+          WHERE jsonb_typeof(entry)<>'number' OR CASE WHEN jsonb_typeof(entry)='number'
+            THEN abs((entry #>> '{}')::numeric)>1000000 ELSE true END) THEN RETURN NULL; END IF;
+        SELECT max(abs((entry #>> '{}')::numeric)) INTO scale
+          FROM jsonb_array_elements(value) entry;
+        IF scale=0 THEN RETURN NULL; END IF;
+        -- A shared finite representation avoids float underflow in either backend.
+        SELECT array_agg(CASE WHEN abs((entry #>> '{}')::numeric / scale)<1e-30
+            THEN 0::real ELSE ((entry #>> '{}')::numeric / scale)::real END ORDER BY ordinality)
+          INTO normalized FROM jsonb_array_elements(value) WITH ORDINALITY e(entry,ordinality);
+        result := normalized::vector;
+        IF vector_norm(result)=0 THEN RETURN NULL; END IF;
+        RETURN result;
+      EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR data_exception THEN
+        RETURN NULL;
+      END;
+      $body$;
+    $function$;
+    SELECT col_description('data_rows'::regclass,attnum),true INTO projection_version,existed
+      FROM pg_attribute WHERE attrelid='data_rows'::regclass AND attname='search_embedding' AND NOT attisdropped;
+    EXECUTE 'ALTER TABLE data_rows ADD COLUMN IF NOT EXISTS search_embedding vector
+      GENERATED ALWAYS AS (logical_row_embedding(value->''embedding'')) STORED';
+    IF existed AND projection_version IS DISTINCT FROM 'logical-row-embedding-v2' THEN
+      -- Recompute derived storage without changing business values or emitting row events.
+      UPDATE data_rows SET value=value WHERE value ? 'embedding';
+    END IF;
+    EXECUTE 'COMMENT ON COLUMN data_rows.search_embedding IS ''logical-row-embedding-v2''';
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS data_rows_embedding_space
+  ON data_rows(table_id,(value->>'embeddingSpace'))
+  WHERE jsonb_typeof(value->'embedding')='array';

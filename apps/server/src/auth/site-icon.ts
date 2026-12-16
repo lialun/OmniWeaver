@@ -4,7 +4,7 @@ import type { createSiteIcons } from '../site/icon.ts';
 /** Host-only presentation: public site icons never use account credentials. */
 export function createAuthSiteIconResolver(
   store: AuthStore,
-  icons: ReturnType<typeof createSiteIcons>,
+  icons: Pick<ReturnType<typeof createSiteIcons>, 'get' | 'collect'>,
 ) {
   return async (key: string) => {
     const connections = (await store.listConnections()).filter(

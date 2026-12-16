@@ -288,26 +288,16 @@ test('login selects an account application without changing the default, other a
     assert.equal(apps[1].connectionId, 'account-a');
     assert.equal(apps[1].profiles[0].clientId, 'account-client');
     assert.doesNotMatch(JSON.stringify(apps), /account-secret|default-secret/);
-    const start = f.auth.startNew;
-    let selected = '';
-    f.auth.startNew = (input, method, clientId) => {
-      selected = (input as { oauthProfiles: Array<{ clientId: string }> })
-        .oauthProfiles[0].clientId;
-      return start(input, method, clientId);
-    };
-    const session = await f.auth.siteLogin(
-      'fixture',
-      'device',
-      undefined,
-      undefined,
-      'account-a',
-    );
+    const session = await f.auth.siteLogin('fixture', {
+      method: 'device',
+      templateConnectionId: 'account-a',
+    });
     assert.equal(
       session.status,
       'waiting_user',
       JSON.stringify('error' in session ? session.error : null),
     );
-    assert.equal(selected, 'account-client');
+    assert.equal((await f.auth.connection(session.connectionId))?.oauthProfiles[0].clientId,'account-client');
     await f.auth.cancel(session.sessionId);
     assert.deepEqual(await f.store.getConnection('account-a'), before);
     assert.equal(
@@ -316,7 +306,10 @@ test('login selects an account application without changing the default, other a
     );
     assert.equal((await f.store.listConnections()).length, 1);
     await assert.rejects(
-      f.auth.siteLogin('fixture', 'device', undefined, undefined, 'missing'),
+      f.auth.siteLogin('fixture', {
+        method: 'device',
+        templateConnectionId: 'missing',
+      }),
       /AUTH_DRIVER_MISMATCH/,
     );
   } finally {
@@ -363,12 +356,11 @@ test('application credential references stay sealed and bound to their token end
     return{outcome:'fail',code:'FIXTURE_SENT',message:'Should not reach this'};
    }`,
     });
-    const login = await f.auth.siteLogin(
-      'fixture',
-      'native',
-      'Fixture',
-      'fixture',
-    );
+    const login = await f.auth.siteLogin('fixture', {
+      method: 'native',
+      label: 'Fixture',
+      clientId: 'fixture',
+    });
     assert.equal(login.status, 'failed');
     assert.equal(
       'error' in login && login.error?.code,
@@ -383,12 +375,11 @@ test('application credential references stay sealed and bound to their token end
         "path:'/oauth/token',method:'POST',headers:{'x-client-secret':encoded},query:{extra:'changed'}",
       ),
     });
-    const queryAttempt = await f.auth.siteLogin(
-      'fixture',
-      'native',
-      'Fixture',
-      'fixture',
-    );
+    const queryAttempt = await f.auth.siteLogin('fixture', {
+      method: 'native',
+      label: 'Fixture',
+      clientId: 'fixture',
+    });
     assert.equal(queryAttempt.status, 'failed');
     assert.equal(
       'error' in queryAttempt && queryAttempt.error?.code,
@@ -501,8 +492,7 @@ test('native application login and renewal inject the sealed secret only at the 
           },
         ],
       },
-      'native',
-      'fixture',
+      { method: 'native', clientId: 'fixture' },
     );
     assert.equal(login.status, 'succeeded', JSON.stringify(login));
     assert.doesNotMatch(
@@ -521,4 +511,57 @@ test('native application login and renewal inject the sealed secret only at the 
   } finally {
     await f.close();
   }
+});
+
+test('interactive operators can select installed application IDs and check readiness without receiving or submitting plaintext secrets', async (t) => {
+  const f = await fixture();
+  t.after(f.close);
+  const { createPlatformTools } = await import('../src/ai/tools/index.ts');
+  const registry = createPlatformTools({
+    auth: f.auth,
+  } as import('../src/ai/tools/index.ts').PlatformServices);
+  const driverKey = 'fixture';
+  const get = () =>
+    registry.invoke('auth_site_setup_get', { driverKey }) as ReturnType<
+      typeof f.auth.siteSetup
+    >;
+  const { driverHash } = await get();
+  const setup = {
+    driverHash,
+    profiles: [{ id: 'fixture', clientId: 'app_one' }],
+  };
+  const protectedSetup = {
+    driverHash,
+    profiles: [{ ...setup.profiles[0], clientSecret: 'private-only-value' }],
+  };
+  await assert.rejects(
+    registry.invoke('auth_site_setup_save', { driverKey, ...protectedSetup }),
+    { code: 'INVALID_ARGUMENT' },
+  );
+  await assert.rejects(
+    registry.invoke('auth_site_setup_save', { driverKey, ...setup }),
+    { code: 'AUTH_APP_SECRET_REQUIRED' },
+  );
+  await f.auth.saveSiteSetup(driverKey, protectedSetup);
+  const names = await registry.invoke('auth_application_secrets_list', {
+    driverKey,
+  });
+  const selected = await registry.invoke('auth_site_setup_save', {
+    driverKey,
+    ...setup,
+  });
+  assert.doesNotMatch(
+    JSON.stringify({ selected, names }),
+    /private-only-value/,
+  );
+  assert.equal((await get()).profiles[0].secretConfigured, true);
+  await assert.rejects(
+    registry.invoke('auth_site_setup_save', {
+      driverKey,
+      ...setup,
+      driverHash: 'stale',
+    }),
+    { code: 'AUTH_CONFIGURATION_CHANGED' },
+  );
+  assert.equal((await f.auth.connections()).length, 0);
 });

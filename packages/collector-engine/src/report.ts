@@ -99,7 +99,7 @@ export async function parseReport(
 ) {
   try {
     const result = await run({
-      prepared: await compile(code, reportParserContract),
+      prepared: await compile(code, reportParserContract, { signal }),
       input: {
         body: input.body,
         request: input.request ? { ...input.request } : null,

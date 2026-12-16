@@ -2,6 +2,7 @@ import { createSecretBox } from './secrets.ts';
 import type { Database, SqlSession } from './database.ts';
 
 export interface SettingsStore {
+  writeInTransaction?(session: SqlSession,key:string,value:string):Promise<void>;
   get(key: string): Promise<string | undefined>;
   /** Pass undefined/null to remove the override. */
   set(key: string, value: string | null | undefined): Promise<void>;
@@ -27,6 +28,7 @@ export function createSettingsStore(
     );
   }
   return {
+    writeInTransaction: write,
     async get(key) {
       const result = await db.query(
         'SELECT value FROM app_settings WHERE key=$1',

@@ -1,7 +1,7 @@
-import { openNavigation } from './navigation';
+import { openNavigation, openTopicManagement } from './navigation';
 import { expect, test } from '@playwright/test';
 
-test('topics combine input workflows, read configured views, and return from the shared workflow editor', async ({
+test('basic topic edits preserve linked workflows and scoped result reading', async ({
   page,
 }) => {
   const first = '11111111-1111-4111-8111-111111111111';
@@ -34,23 +34,32 @@ test('topics combine input workflows, read configured views, and return from the
     name: '运营观察',
     objective: '',
     revision: 1,
-    taskIds: [],
+    taskIds: [first, next],
     researchTaskIds: [],
-    views: [],
+    views: [
+      {
+        id: 'feed',
+        title: '近期结果',
+        tableId: 'records_v1',
+        layout: 'list',
+        fields: [{ key: 'label', label: '标题' }],
+        where: { active: true },
+      },
+    ],
   };
   const queries: string[] = [];
   let phrase: string | null = null;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (url.pathname === '/api/settings') return json({ language: 'zh' });
     if (url.pathname === '/api/topics' && route.request().method() === 'POST') {
       saved = {
         ...route.request().postDataJSON().definition,
         id: topicId,
-        revision: 1,
+        revision: Number(saved.revision) + 1,
       };
       return json({ topic: saved });
     }
@@ -112,32 +121,21 @@ test('topics combine input workflows, read configured views, and return from the
     return json({ items: [] });
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '编辑专题' }).click();
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容' }).click();
   await page.getByLabel('专题名称').fill('运营观察');
-  await page.getByLabel('会话处理').check();
-  await page.getByLabel('业务记录处理').check();
-  await page.getByRole('button', { name: '添加结果视图' }).click();
-  await page.getByLabel('标题', { exact: true }).fill('近期结果');
-  await page.getByLabel('显示字段').selectOption('label');
-  await page.getByText('筛选条件', { exact: true }).click();
-  await page.getByLabel('JSON 字段匹配').fill('{"active":true}');
+  await page.getByLabel('关注目标').fill('持续关注运营变化');
   await page.getByRole('button', { name: '保存专题' }).click();
+  await expect(page.locator('#topic-management .topic-editor')).toHaveCount(0);
+  await expect(page.locator('#topics-page')).toBeHidden();
+  await page.getByRole('button', { name: '返回内容', exact: true }).click();
   await expect(
     page
       .locator('[data-topic-detail]')
       .getByText('<img src=x onerror=alert(1)>', { exact: true }),
   ).toBeVisible();
   await expect(page.locator('[data-topic-rows] img')).toHaveCount(0);
-  const health = page.locator('.topic-workflow-warning');
-  await expect(health).toContainText('单次失败不停止后续自动处理');
-  await health.locator('summary').click();
-  await expect(health.getByRole('button')).toHaveCount(2);
-  await health.getByRole('button', { name: '会话处理 · 查看记录 →' }).click();
-  await expect(page.locator('[data-task-title]')).toHaveText('会话处理');
-  workflows[0]!.lastRun.status = 'succeeded';
-  workflows[1]!.lastRun.status = 'succeeded';
-  await page.getByRole('button', { name: '返回专题' }).click();
-  await expect(health).toHaveCount(0);
+  expect(saved.taskIds).toEqual([first, next]);
   expect(queries).toContain('{"active":true}');
   await page
     .getByRole('searchbox', { name: '搜索当前视图' })
@@ -145,22 +143,6 @@ test('topics combine input workflows, read configured views, and return from the
   await page.getByRole('searchbox', { name: '搜索当前视图' }).press('Enter');
   await expect(page.getByText('没有匹配的结果。')).toBeVisible();
   expect(phrase).toBe('当前视图的查询');
-  await page.getByRole('tab', { name: '数据来源', exact: true }).click();
-  await expect(
-    page.getByText('全部来源 · 消息', { exact: true }),
-  ).toBeVisible();
-  await expect(page.getByText('业务输出', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '会话处理', exact: true }).click();
-  await expect(page.locator('[data-task-title]')).toHaveText('会话处理');
-  await page.locator('.task-browser > summary').click();
-  await page.getByLabel('工作流范围').selectOption(topicId);
-  await expect(page.locator('[data-task-list] [data-open-task]')).toHaveCount(
-    2,
-  );
-  await page.getByRole('button', { name: '返回专题' }).click();
-  await expect(
-    page.getByText('全部来源 · 消息', { exact: true }),
-  ).toBeVisible();
 });
 
 test('topic results offer a compact browse list and a readable mobile detail', async ({
@@ -197,7 +179,7 @@ test('topic results offer a compact browse list and a readable mobile detail', a
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (url.pathname === '/api/settings') return json({ language: 'zh' });
     if (url.pathname === '/api/topics') return json({ items: [topic] });
@@ -341,7 +323,7 @@ test('a topic reader browses ranked stories, follows related reports, and rememb
   ];
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         json: { sources: [], serverTime: new Date().toISOString() },
       });
@@ -376,6 +358,8 @@ test('a topic reader browses ranked stories, follows related reports, and rememb
     'aria-pressed',
     'true',
   );
+  await expect(page.locator('.reader-highlight')).not.toHaveAttribute('open');
+  await page.locator('.reader-highlight > summary').press('Enter');
   await page.getByRole('link', { name: '新评测发布', exact: true }).click();
   await expect(page.getByRole('heading', { name: '报道时间线' })).toBeVisible();
   await expect(
@@ -445,7 +429,7 @@ test('a briefing reader opens the latest issue and follows dated archive links',
   }));
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         json: { sources: [], serverTime: new Date().toISOString() },
       });
@@ -514,129 +498,6 @@ test('a briefing reader opens the latest issue and follows dated archive links',
   );
 });
 
-test('creates multiple discoveries alongside linked tasks from the topic editor', async ({
-  page,
-}) => {
-  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  const existing = {
-    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-    name: '现有信源任务',
-    enabled: false,
-  };
-  const at = new Date().toISOString();
-  await page.route('**/api/**', (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    const reply = (json: unknown) => route.fulfill({ json });
-    if (path === '/api/settings') return reply({ language: 'zh' });
-    if (path === '/api/overview') return reply({ sources: [], serverTime: at });
-    if (path === '/api/research/tasks') return reply({ items: [existing] });
-    if (path === '/api/research/topic-plan') {
-      expect(request.postDataJSON()).toEqual({
-        name: '政策观察',
-        objective: '跟踪官方消息',
-      });
-      return reply({
-        reuse: [existing.id],
-        drafts: [
-          {
-            name: '原文目录',
-            objective: '整理研究机构目录',
-            mode: 'find',
-            intervalSeconds: 604800,
-            guidance: '核对机构原文',
-          },
-        ],
-      });
-    }
-    if (path === '/api/topics' && request.method() === 'POST') {
-      const { definition, newResearchTasks } = request.postDataJSON();
-      expect(definition.researchTaskIds).toEqual([existing.id]);
-      expect(newResearchTasks).toEqual([
-        {
-          name: '发布渠道',
-          objective: '跟踪官方消息',
-          mode: 'collect',
-          enabled: true,
-          intervalSeconds: 86400,
-        },
-        {
-          name: '原文目录',
-          objective: '整理研究机构目录',
-          guidance: '核对机构原文',
-          mode: 'find',
-          enabled: false,
-          intervalSeconds: 604800,
-        },
-      ]);
-      const researchTasks = [
-        existing,
-        ...newResearchTasks.map(
-          (task: { name: string; enabled: boolean }, index: number) => ({
-            ...task,
-            id: 'new-' + index,
-          }),
-        ),
-      ];
-      return reply({
-        topic: {
-          ...definition,
-          id,
-          revision: 1,
-          researchTaskIds: researchTasks.map((task) => task.id),
-          researchTasks,
-        },
-      });
-    }
-    if (path === '/api/topics')
-      return reply({
-        items: [
-          {
-            id,
-            name: '政策观察',
-            objective: '',
-            revision: 1,
-            taskIds: [],
-            viewCount: 0,
-          },
-        ],
-      });
-    if (path === `/api/topics/${id}`)
-      return reply({
-        topic: {
-          id,
-          name: '政策观察',
-          objective: '',
-          revision: 1,
-          taskIds: [],
-          researchTaskIds: [],
-          views: [],
-        },
-      });
-    return reply({ items: [] });
-  });
-  await page.goto('/');
-  await page.getByRole('button', { name: '编辑专题' }).click();
-  await page.getByLabel('专题名称').fill('政策观察');
-  await page.getByLabel('关注目标').fill('跟踪官方消息');
-  const add = page.getByRole('button', { name: '添加新发现任务' });
-  await add.click();
-  const drafts = page.locator('[data-discovery-config]');
-  await expect(drafts.nth(0).getByLabel('要找什么')).toHaveValue(
-    '跟踪官方消息',
-  );
-  await drafts.nth(0).getByLabel('任务名称').fill('发布渠道');
-  await drafts.nth(0).getByLabel('启用定时发现').check();
-  await drafts.nth(0).getByLabel('定时间隔').selectOption('86400');
-  await page.getByRole('button', { name: '根据目标建议任务' }).click();
-  await expect(drafts.nth(1).getByLabel('任务名称')).toHaveValue('原文目录');
-  await expect(drafts.nth(1).getByLabel('处理方式')).toHaveValue('find');
-  await expect(page.getByLabel(existing.name)).toBeChecked();
-  await page.getByRole('button', { name: '保存专题' }).click();
-  for (const name of [existing.name, '发布渠道', '原文目录'])
-    await expect(page.getByRole('button', { name, exact: true })).toBeVisible();
-});
-
 test('new topic directly opens a dedicated AI conversation and normal chats retain generic suggestions', async ({
   page,
 }) => {
@@ -659,7 +520,7 @@ test('new topic directly opens a dedicated AI conversation and normal chats reta
     return route.fulfill({
       json: req.url().endsWith('/settings')
         ? { language: 'zh' }
-        : req.url().endsWith('/overview')
+        : req.url().match(/\/(?:overview|sources\/catalog)$/)
           ? { sources: [] }
           : { items: [] },
     });
@@ -700,4 +561,42 @@ test('new topic directly opens a dedicated AI conversation and normal chats reta
     page.getByRole('button', { name: '列出所有来源', exact: true }),
   ).toBeVisible();
   await expect(page.locator('[data-topic-chat]')).toHaveCount(0);
+});
+
+for(const width of [390,1280]) test('create a manual workflow inside a topic without chat at '+width,async({page})=>{
+  await page.setViewportSize({width,height:840});
+  const topic={id:'22222222-2222-4222-8222-222222222222',name:'销售',revision:2,objective:'',taskIds:[],researchTaskIds:[],views:[]};
+  const id='33333333-3333-4333-8333-333333333333';
+  const code='export default () => 42';
+  let saved: {topic:{id:string;revision:number};definition:{name:string;enabled:boolean;nodes:{code:string}[]}} | undefined;
+  await page.route('**/api/**',async route=>{
+    const req=route.request(), path=new URL(req.url()).pathname;
+    const reply=(json:unknown)=>route.fulfill({json});
+    if(path==='/api/applications') return reply({revision:1,items:[
+      {id:'topics',title:'专题',requires:[],state:'enabled',views:['topic.directory']},
+      {id:'workflows',title:'工作流',requires:[],state:'enabled',views:['workflow.editor'],starters:[{title:'测试模板',englishTitle:'Test',code}]},
+      {id:'chat',title:'AI 对话',requires:[],state:'disabled',views:['chat.workspace']},
+    ]});
+    if(path==='/api/settings')return reply({language:'zh'});
+    if(path==='/api/topics')return reply({items:[topic]});
+    if(path==='/api/topics/'+topic.id)return reply({topic});
+    if(path==='/api/tasks'&&req.method()==='POST'){
+      saved=req.postDataJSON();
+      return reply({taskId:id,revision:1});
+    }
+    if(path==='/api/tasks/'+id)return reply({task:{id,revision:1,...saved.definition,definition:saved.definition},runs:[]});
+    if(path==='/api/tasks'&&saved)return reply({items:[{id,name:'销量',revision:1,enabled:false,nodeCount:1}]});
+    return reply({items:[],sources:[]});
+  });
+  await page.goto('/#topic/'+topic.id+'?panel=flows');
+  await expect(page.locator('#nav-chat')).toBeHidden();
+  await page.locator('[data-topic-new-workflow]').click();
+  await page.getByLabel('工作流名称').fill('销量');
+  await page.getByRole('button',{name:'创建并打开'}).click();
+  await expect(page.locator('#tasks-page')).toBeVisible();
+  expect(saved?.topic).toEqual({id:topic.id,revision:2});
+  expect(saved?.definition.nodes[0].code).toBe(code);
+  expect(saved?.definition.enabled).toBe(false);
+  await expect(page.locator('#return-topic')).toBeVisible();
+  await expect(page.locator('.task-assistant')).toBeHidden();
 });

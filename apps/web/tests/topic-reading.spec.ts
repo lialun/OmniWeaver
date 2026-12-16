@@ -1,5 +1,10 @@
+import {
+  zoomTest,
+  nativeZoomScreenshot,
+  expectZoomControl,
+} from './browser-zoom';
 import { auditAcrossThemes } from './accessibility-check';
-import { openNavigation } from './navigation';
+import { openNavigation, openTopicManagement } from './navigation';
 import { expect, test, type Page } from '@playwright/test';
 
 const archiveId = '35ae0821-6928-42dc-85bb-fa1911caa871';
@@ -61,14 +66,14 @@ const records = ['a', 'b'].map((section) => ({
   },
 }));
 
-async function fixture(page: Page) {
+async function fixture(page: Page, language = 'zh') {
   const queries: URL[] = [];
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
-    if (url.pathname === '/api/settings') return json({ language: 'zh' });
+    if (url.pathname === '/api/settings') return json({ language });
     if (url.pathname === '/api/topics')
       return json({
         items: [archive, news].map((topic) => ({
@@ -133,6 +138,182 @@ async function fixture(page: Page) {
   });
   return queries;
 }
+
+async function originalFixture(page: Page) {
+  await fixture(page);
+  const href = `#topic/${newsId}?view=feed&item=note&original=${itemId}`;
+  await page.route('**/api/topics/' + newsId, (route) =>
+    route.fulfill({ json: { topic: { ...news, views: [{
+      ...news.views[0], fields: [
+        { key: 'title', label: '标题' },
+        { key: 'summary', label: '摘要' },
+        { key: 'body', label: '正文', format: 'markdown' },
+      ],
+    }] } } }),
+  );
+  await page.route('**/api/tables/news/rows*', (route) =>
+    route.fulfill({
+      json: {
+        items: [{ key: 'note', value: {
+          title: '研究汇总', summary: '汇总摘要', body: `汇总正文。[查看引用的访谈](${href})`,
+        } }],
+        nextOffset: null,
+      },
+    }),
+  );
+  await page.route('**/api/items/' + itemId, (route) =>
+    route.fulfill({ json: {
+      id: itemId, sourceId: archiveId, externalId: 'interview',
+      title: '准确引用的原始访谈', content: '这条原始消息包含完整的访谈条件。',
+      contentKind: 'document', publishedAt: '2026-12-04T03:00:00Z',
+      firstSeenAt: '2026-12-04T03:01:00Z', lastSeenAt: '2026-12-04T03:01:00Z',
+    } }),
+  );
+  return href;
+}
+
+test('source citations and copied deep links open the exact original while retaining the report', async ({ page }) => {
+  const href = await originalFixture(page);
+  await page.goto(`/#topic/${newsId}?view=feed&item=note`);
+  await page.getByRole('link', { name: '查看引用的访谈', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '准确引用的原始访谈' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('完整的访谈条件');
+  expect(page.url()).toContain(`view=feed&item=note`);
+  expect(page.url()).not.toContain('original=');
+  await dialog.press('Escape');
+  await expect(page.locator('.reader-detail')).toContainText('研究汇总');
+  await page.goto('/' + href);
+  await expect(dialog).toBeVisible();
+  await dialog.press('Escape');
+  await page.reload();
+  await expect(page.locator('.reader-detail')).toContainText('研究汇总');
+  await expect(dialog).not.toBeVisible();
+});
+
+test('opening a citation retains the reading position and returns focus to that citation', async ({ page }) => {
+  const href = await originalFixture(page);
+  await page.route('**/api/tables/news/rows*', (route) => route.fulfill({ json: {
+    items: [{ key: 'note', value: {
+      title: '长篇研究汇总', summary: '保留上下文与阅读位置。',
+      body: Array.from({ length: 60 }, (_, i) => `第${i + 1}段：这是有独立证据和条件的研究记录。`).join('\n\n') + `\n\n[查看引用的访谈](${href})`,
+    } }], nextOffset: null,
+  } }));
+  await page.goto(`/#topic/${newsId}?view=feed&item=note`);
+  const link = page.getByRole('link', { name: '查看引用的访谈', exact: true });
+  await link.scrollIntoViewIfNeeded();
+  const position = await page.evaluate(() => scrollY);
+  expect(position).toBeGreaterThan(1000);
+  await link.click();
+  const dialog = page.getByRole('dialog', { name: '准确引用的原始访谈' });
+  await expect(dialog).toBeVisible();
+  await dialog.press('Escape');
+  await expect(link).toBeFocused();
+  await expect.poll(async () => Math.abs((await page.evaluate(() => scrollY)) - position)).toBeLessThan(2);
+});
+
+test('selecting another citation cancels the earlier same-page original request', async ({ page }) => {
+  const href = await originalFixture(page);
+  const otherId = '90c97c92-c264-46b4-9f20-74dddb64d048';
+  await page.route('**/api/tables/news/rows*', (route) => route.fulfill({ json: {
+    items: [{ key: 'note', value: {
+      title: '两条引用', summary: '按最后选择的原文阅读。',
+      body: `[第一条](${href})\n\n[第二条](${href.replace(itemId, otherId)})`,
+    } }], nextOffset: null,
+  } }));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/items/' + itemId, async (route) => {
+    await gate;
+    await route.fulfill({ json: { id: itemId, title: '较早选择的原文' } });
+  });
+  await page.route('**/api/items/' + otherId, (route) => route.fulfill({ json: {
+    id: otherId, sourceId: archiveId, externalId: 'second',
+    title: '最后选择的原文', content: '第二条访谈的完整内容。',
+    publishedAt: '2026-12-04T03:00:00Z', firstSeenAt: '2026-12-04T03:01:00Z', lastSeenAt: '2026-12-04T03:01:00Z',
+  } }));
+  await page.goto(`/#topic/${newsId}?view=feed&item=note`);
+  const requested = page.waitForRequest('**/api/items/' + itemId);
+  await page.getByRole('link', { name: '第一条', exact: true }).click();
+  await requested;
+  const cancelled = page.waitForEvent('requestfailed', {
+    predicate: (request) => request.url().endsWith('/api/items/' + itemId),
+  });
+  try {
+    await page.getByRole('link', { name: '第二条', exact: true }).click();
+    expect((await cancelled).failure()?.errorText).toContain('ERR_ABORTED');
+    await expect(page.getByRole('dialog', { name: '最后选择的原文' })).toBeVisible();
+  } finally { release(); }
+});
+
+test('late source fetches cannot open an original over a different topic', async ({ page }) => {
+  const href = await originalFixture(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/items/' + itemId, async (route) => {
+    await gate;
+    await route.fulfill({ json: { id: itemId, title: '过期的原文', content: '过期的内容' } });
+  });
+  const requested = page.waitForRequest('**/api/items/' + itemId);
+  await page.goto('/' + href);
+  await requested;
+  const cancelled = page.waitForEvent('requestfailed', {
+    predicate: (request) => request.url().endsWith('/api/items/' + itemId),
+  });
+  await page.evaluate((id) => { location.hash = '#topic/' + id + '?view=a'; }, archiveId);
+  await expect(page.getByRole('button', { name: /^第一场访谈/ })).toBeVisible();
+  expect((await cancelled).failure()?.errorText).toContain('ERR_ABORTED');
+  release();
+  await page.evaluate((id) => { location.hash = '#topic/' + id + '?view=feed&item=note'; }, newsId);
+  await expect(page.locator('.reader-detail')).toContainText('研究汇总');
+  await expect(page.locator('#article-dialog')).not.toBeVisible();
+});
+
+test('invalid original identifiers are discarded without reading an item', async ({ page }) => {
+  await originalFixture(page);
+  const requests: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/api/items/')) requests.push(request.url());
+  });
+  await page.goto(`/#topic/${newsId}?view=feed&item=note&original=invalid`);
+  await expect(page.locator('.reader-detail')).toContainText('研究汇总');
+  await expect(page).not.toHaveURL(/original=/);
+  expect(requests).toEqual([]);
+});
+
+test('a failed original read preserves the report and offers a working retry', async ({ page }) => {
+  const href = await originalFixture(page);
+  let reads = 0;
+  await page.route('**/api/items/' + itemId, (route) => {
+    reads++;
+    return reads === 1
+      ? route.fulfill({ status: 503, json: { error: '暂时无法读取原文' } })
+      : route.fallback();
+  });
+  await page.goto('/' + href);
+  await expect(page.getByRole('alert')).toContainText('暂时无法读取原文');
+  await expect(page.locator('.reader-detail')).toContainText('研究汇总');
+  await page.getByRole('link', { name: '重试打开原文', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '准确引用的原始访谈' })).toBeVisible();
+  expect(reads).toBe(2);
+});
+
+test('citation Markdown only admits valid originals in the current topic and reading context', async ({ page }) => {
+  const href = await originalFixture(page);
+  await page.route('**/api/tables/news/rows*', (route) => route.fulfill({ json: {
+    items: [{ key: 'note', value: {
+      title: '引用边界', summary: '验证引用',
+      body: `[正确引用](${href})\n\n[无效编号](${href.replace(itemId, 'invalid')})\n\n[其他专题](${href.replace(newsId, archiveId)})\n\n[管理入口](${href}&panel=settings)`,
+    } }], nextOffset: null,
+  } }));
+  await page.goto(`/#topic/${newsId}?view=feed&item=note`);
+  const report = page.locator('.reader-detail');
+  await expect(report.getByRole('link', { name: '正确引用', exact: true })).toHaveAttribute('href', href);
+  for (const name of ['无效编号', '其他专题', '管理入口']) {
+    await expect(report).toContainText(name);
+    await expect(report.getByRole('link', { name, exact: true })).toHaveCount(0);
+  }
+});
 
 test('refreshing a feed replaces stale rows while preserving the current search and reading state', async ({
   page,
@@ -245,6 +426,58 @@ test.describe('date-only publications', () => {
     await expect(instant.locator('.reader-gutter time')).toHaveText('06:30');
   });
 });
+
+for (const timezoneId of ['Asia/Shanghai', 'America/Los_Angeles']) {
+  test.describe(`declared dates in ${timezoneId}`, () => {
+    test.use({ timezoneId });
+    for (const mode of ['feed', 'briefing']) {
+      test(`${mode} retains secondary dates without repeating its primary date`, async ({ page }) => {
+        await fixture(page);
+        await page.route('**/api/topics/' + newsId, (route) => route.fulfill({ json: {
+          topic: { ...news, views: [{ ...news.views[0],
+            reader: { ...news.views[0].reader, mode, date: 'publishedAt' },
+            fields: [...news.views[0].fields,
+              { key: 'publishedAt', label: '观察时间', format: 'date' },
+              { key: 'updatedAt', label: '修改时间', format: 'date' },
+              { key: 'validUntil', label: '截止日期', format: 'date' },
+              { key: 'invalidDate', label: '待核对日期', format: 'date' },
+              { key: 'yearOnly', label: '年份线索', format: 'date' },
+            ],
+          }] },
+        } }));
+        await page.route('**/api/tables/news/rows*', (route) => route.fulfill({ json: {
+          items: [{ key: 'note', value: {
+            title: '可追溯记录', summary: '观察与修改发生在不同时间。',
+            publishedAt: '2026-11-27T08:00:00Z',
+            updatedAt: '2026-11-27T20:00:00Z',
+            validUntil: '2026-11-30', invalidDate: '2026-02-31',
+            yearOnly: '2027',
+          } }], nextOffset: null,
+        } }));
+        await page.goto(`/#topic/${newsId}?view=feed&item=note`);
+        const detail = page.locator('.reader-detail');
+        await expect(detail.locator('.reader-meta')).toContainText('11月27日');
+        await expect(detail.getByRole('heading', { name: '观察时间', exact: true })).toHaveCount(0);
+        const revised = detail.locator('.reader-field').filter({
+          has: page.getByRole('heading', { name: '修改时间', exact: true }),
+        });
+        await expect(revised).toContainText(timezoneId === 'Asia/Shanghai' ? '2026年11月28日' : '2026年11月27日');
+        await expect(revised).toContainText(timezoneId === 'Asia/Shanghai' ? '04:00' : '12:00');
+        const deadline = detail.locator('.reader-field').filter({
+          has: page.getByRole('heading', { name: '截止日期', exact: true }),
+        });
+        await expect(deadline).toContainText('2026年11月30日');
+        await expect(deadline).not.toContainText(/\d{2}:\d{2}/);
+        await expect(detail.locator('.reader-field').filter({
+          has: page.getByRole('heading', { name: '待核对日期', exact: true }),
+        })).toContainText('2026-02-31');
+        await expect(detail.locator('.reader-field').filter({
+          has: page.getByRole('heading', { name: '年份线索', exact: true }),
+        }).locator('div')).toHaveText('2027');
+      });
+    }
+  });
+}
 
 test('RSS exposes a stable scoped subscription URL and a truthful manual-copy fallback on desktop and mobile', async ({
   page,
@@ -473,9 +706,11 @@ test('a single-view topic can omit its internal navigation while platform manage
   await expect(page.getByRole('button', { name: /^第一场访谈/ })).toBeVisible();
   await expect(page.locator('#topics-page .topic-view-picker')).toHaveCount(0);
   await expect(
-    page
-      .locator('.topic-workspace-heading')
-      .getByRole('button', { name: '编辑专题' }),
+    page.locator('#topics-page').getByRole('button', { name: '修改关注内容' }),
+  ).toHaveCount(0);
+  await openTopicManagement(page);
+  await expect(
+    page.getByRole('button', { name: '修改关注内容', exact: true }),
   ).toBeVisible();
 });
 
@@ -546,7 +781,9 @@ test('continuous reading crosses pages within the source and falls back when a s
   await page.getByRole('button', { name: '下一篇', exact: true }).click();
   await expect(page.locator('.tc-record-page h1')).toHaveText('记录 2');
   await expect(
-    page.locator('.tc-record-page').getByRole('tabpanel'),
+    page
+      .locator('.tc-record-page')
+      .getByRole('region', { name: '纪要', exact: true }),
   ).toContainText('纪要内容 2');
   await page.goto('/#topic/' + archiveId + '?view=a&item=r20');
   await page.getByRole('button', { name: '下一篇', exact: true }).click();
@@ -753,201 +990,37 @@ test('topic feeds, record reading and topic editing remain accessible', async ({
   await expect(page.locator('.tc-record-page')).toBeVisible();
   await auditAcrossThemes(page, info, 'topic-reading');
   await page.goBack();
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容', exact: true }).click();
   await expect(page.getByLabel('专题名称')).toBeVisible();
-  await page.locator('.topic-view-editor > summary').first().click();
   await auditAcrossThemes(page, info, 'topic-editor');
 });
 
-for (const theme of ['light', 'dark'] as const) {
-  for (const width of [320, 390, 650, 651, 768, 1024, 1440, 1920, 3840]) {
-    test(`${theme} topic view editing keeps labels and fields readable at ${width}px`, async ({
+for (const theme of ['light', 'dark'] as const)
+  for (const width of [320, 390, 650, 651, 768, 1024, 1440, 1920, 3840])
+    test(`${theme} basic topic editing keeps fields readable at ${width}px`, async ({
       page,
     }, info) => {
       await page.emulateMedia({ colorScheme: theme });
       await page.setViewportSize({ width, height: 900 });
       await fixture(page);
       await page.goto('/#topic/' + archiveId);
-      await page.getByRole('button', { name: '编辑专题', exact: true }).click();
-      const first = page.locator('.topic-view-editor').first();
-      const title = first.getByLabel('标题', { exact: true });
-      await expect(title).toBeHidden();
-      await first.locator('summary').first().press('Enter');
-      await expect(title).toBeVisible();
-      await title.fill('访谈与完整记录');
-      await expect(first.locator('[data-view-title]')).toHaveText(
-        '访谈与完整记录',
-      );
-      await title.click();
-      const bounds = await title.boundingBox();
+      await openTopicManagement(page);
+      await page
+        .getByRole('button', { name: '修改关注内容', exact: true })
+        .click();
+      const name = page.getByLabel('专题名称');
+      await name.fill('访谈与完整记录');
+      const bounds = await name.boundingBox();
       expect(bounds!.width).toBeGreaterThan(200);
       expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
-      expect(
-        await title.evaluate((element) => {
-          const box = element.getBoundingClientRect();
-          return (
-            document.elementFromPoint(
-              box.x + box.width / 2,
-              box.y + box.height / 2,
-            ) === element
-          );
-        }),
-      ).toBe(true);
+      await name.press('Tab');
+      await expect(page.getByLabel('关注目标')).toBeFocused();
+      await expect(page.locator('#topic-management select')).toHaveCount(0);
       await page.screenshot({
-        path: info.outputPath(`topic-view-${theme}-${width}.png`),
+        path: info.outputPath(`topic-basic-${theme}-${width}.png`),
       });
-      let previous = title;
-      for (const control of [
-        first.locator('select[name="table"]'),
-        first.locator('select[name="layout"]'),
-        first.locator('select[name="field"]'),
-        first.locator('select[name="itemField"]'),
-        first.locator('fieldset > details > summary').first(),
-      ]) {
-        await previous.press('Tab');
-        await expect(control).toBeFocused();
-        const visibility = await control.evaluate((element) => {
-          const box = element.getBoundingClientRect();
-          const hit = document.elementFromPoint(
-            box.x + box.width / 2,
-            box.y + box.height / 2,
-          );
-          return {
-            unobscured:
-              hit === element || (hit !== null && element.contains(hit)),
-            name: element.getAttribute('name'),
-            y: box.y,
-            bottom: box.bottom,
-            hit: hit?.className,
-            padding: getComputedStyle(document.documentElement)
-              .scrollPaddingBottom,
-          };
-        });
-        expect(visibility.unobscured, JSON.stringify(visibility)).toBe(true);
-        previous = control;
-      }
-      await first.locator('summary').first().click();
-      await expect(title).toBeHidden();
-      await first.locator('summary').first().press('Space');
-      await expect(title).toHaveValue('访谈与完整记录');
-      await first
-        .getByRole('button', { name: '移除视图', exact: true })
-        .click();
-      await expect(page.locator('.topic-view-editor > summary')).toHaveCount(1);
-      await expect(page.locator('.topic-view-editor > summary')).toBeFocused();
-      await page
-        .getByRole('button', { name: '添加结果视图', exact: true })
-        .click();
-      const added = page.locator('.topic-view-editor').last();
-      await expect(added.getByLabel('标题', { exact: true })).toBeFocused();
-      await expect(added).toHaveAttribute('open', '');
     });
-  }
-}
-
-test('saving reveals a collapsed invalid view and targets malformed advanced JSON without losing drafts', async ({
-  page,
-}) => {
-  await fixture(page);
-  const writes: unknown[] = [];
-  await page.route('**/api/topics', (route) => {
-    if (route.request().method() !== 'POST') return route.fallback();
-    writes.push(route.request().postDataJSON());
-    return route.fulfill({ status: 503, json: { error: '暂时无法保存专题' } });
-  });
-  await page.goto('/#topic/' + archiveId);
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
-  const first = page.locator('.topic-view-editor').first();
-  await first.locator('summary').first().click();
-  const title = first.getByLabel('标题', { exact: true });
-  await title.fill('');
-  await first.locator('summary').first().click();
-  await page.getByRole('button', { name: '保存专题', exact: true }).click();
-  await expect(title).toBeFocused();
-  expect(writes).toHaveLength(0);
-  await title.fill('保留修改后的标题');
-  await first.getByText('筛选条件', { exact: true }).click();
-  const json = first.getByRole('textbox', {
-    name: 'JSON 字段匹配',
-    exact: true,
-  });
-  await json.fill('{');
-  await first.locator('summary').first().click();
-  await page.getByRole('button', { name: '保存专题', exact: true }).click();
-  await expect(json).toBeFocused();
-  await expect(page.locator('[data-topic-error]')).toContainText(
-    '筛选条件必须是有效的 JSON 对象',
-  );
-  expect(writes).toHaveLength(0);
-  await json.fill('{"section":"a"}');
-  await first.getByText('阅读页设置', { exact: true }).click();
-  const reader = first.getByRole('textbox', {
-    name: '阅读页配置 JSON',
-    exact: true,
-  });
-  await reader.fill('[]');
-  await first.locator('summary').first().click();
-  await page.getByRole('button', { name: '保存专题', exact: true }).click();
-  await expect(reader).toBeFocused();
-  await expect(page.locator('[data-topic-error]')).toContainText(
-    '阅读页配置必须是有效的 JSON 对象',
-  );
-  expect(writes).toHaveLength(0);
-  await reader.fill('{"summary":"summary"}');
-  await page.getByRole('button', { name: '保存专题', exact: true }).click();
-  await expect(page.locator('[data-topic-error]')).toContainText(
-    '暂时无法保存专题',
-  );
-  await expect(page.locator('[data-topic-error]')).toBeInViewport();
-  await expect(page.locator('[data-topic-error]')).toBeFocused();
-  expect(writes).toHaveLength(1);
-  await expect(title).toHaveValue('保留修改后的标题');
-});
-
-test('an unavailable saved result table stays selected until an explicit replacement is chosen', async ({
-  page,
-}) => {
-  await fixture(page);
-  await page.route('**/api/tables', (route) =>
-    route.fulfill({
-      json: {
-        items: [
-          {
-            id: 'replacement',
-            title: '另一张数据表',
-            schema: { properties: { title: {} } },
-          },
-        ],
-      },
-    }),
-  );
-  let writes = 0;
-  await page.route('**/api/topics', (route) => {
-    if (route.request().method() !== 'POST') return route.fallback();
-    writes++;
-    return route.fulfill({ json: { topic: archive } });
-  });
-  await page.goto('/#topic/' + archiveId);
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
-  await page.getByRole('button', { name: '保存专题', exact: true }).click();
-  const table = page
-    .locator('.topic-view-editor')
-    .first()
-    .getByRole('combobox', { name: '数据表', exact: true });
-  await expect(table).toBeFocused();
-  await expect(table).toHaveValue('records');
-  await expect(table.locator('option:checked')).toHaveText(
-    '已保存的数据表（当前不可用）',
-  );
-  expect(writes).toBe(0);
-  await table.selectOption('replacement');
-  await expect(table).toHaveValue('replacement');
-  expect(
-    await table.evaluate(
-      (element: HTMLSelectElement) => element.validationMessage,
-    ),
-  ).toBe('');
-});
 
 for (const failure of ['unavailable', 'pending', 'topic-index'] as const)
   test(`saved topic content opens independently of ${failure} metadata`, async ({
@@ -984,310 +1057,60 @@ for (const failure of ['unavailable', 'pending', 'topic-index'] as const)
     }
   });
 
-for (const moveFocus of [false, true])
-  test(`workflow metadata retry retains mounted reading content and ${moveFocus ? 'newer' : 'owned'} focus`, async ({
-    page,
-  }, info) => {
-    await fixture(page);
-    let failed = true,
-      release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await page.route('**/api/tasks', async (route) => {
-      if (failed)
-        return route.fulfill({
-          status: 503,
-          json: { error: 'SERVICE_UNAVAILABLE' },
-        });
-      await gate;
-      return route.fulfill({ json: { items: [] } });
-    });
-    await page.goto('/#topic/' + newsId);
-    const card = page.getByText('独立的研究消息', { exact: true });
-    await expect(card).toBeVisible();
-    const original = await card.elementHandle();
-    await page.getByText('运行状态暂不可用', { exact: true }).click();
-    if (!moveFocus)
-      await auditAcrossThemes(page, info, 'topic-content-status-unavailable');
-    failed = false;
-    await page
-      .getByRole('button', { name: '重新读取运行状态', exact: true })
-      .click();
-    await expect(
-      page.getByRole('button', { name: '正在读取…', exact: true }),
-    ).toBeDisabled();
-    if (moveFocus)
-      await page.getByRole('tab', { name: '内容', exact: true }).focus();
-    release();
-    await expect(
-      page.getByText('运行状态暂不可用', { exact: true }),
-    ).toHaveCount(0);
-    expect(await card.evaluate((e, before) => e === before, original)).toBe(
-      true,
-    );
-    await expect(
-      page.getByRole('tab', { name: '内容', exact: true }),
-    ).toBeFocused();
-  });
-
-test('a late workflow response from the first topic visit cannot overwrite the newer visit', async ({
-  page,
-}) => {
-  await fixture(page);
-  const flowId = '88888888-8888-4888-8888-888888888888';
-  await page.route('**/api/topics/' + newsId, (route) =>
-    route.fulfill({ json: { topic: { ...news, taskIds: [flowId] } } }),
-  );
-  let initial = true,
-    release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route('**/api/tasks', async (route) => {
-    if (initial) {
-      await gate;
-      return route.fulfill({
-        json: {
-          items: [
-            {
-              id: flowId,
-              name: '旧读取的失败状态',
-              lastRun: { status: 'failed' },
-            },
-          ],
-        },
-      });
-    }
-    return route.fulfill({ json: { items: [] } });
-  });
-  await page.goto('/#topic/' + newsId);
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  initial = false;
-  await page.goto('/#topic/' + archiveId);
-  await expect(
-    page.getByRole('heading', { name: '观察档案', exact: true }),
-  ).toBeVisible();
-  await page.goto('/#topic/' + newsId);
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  release();
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-  await expect(page.locator('[data-topic-health]')).not.toContainText(
-    '有运行失败',
-  );
-});
-
-test('editing and cancelling a topic ignores older workflow reads and keeps operation loading recoverable', async ({
-  page,
-}) => {
-  await fixture(page);
-  let reads = 0,
-    release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route('**/api/tasks', async (route) => {
-    if (++reads === 1) {
-      await gate;
-      return route.fulfill({ status: 503, json: { error: 'OLD_READ' } });
-    }
-    return route.fulfill({ json: { items: [] } });
-  });
-  await page.goto('/#topic/' + newsId);
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
-  const name = page.locator('.topic-editor input[name="name"]');
-  await name.fill('保留编辑器草稿');
-  release();
-  await expect(name).toHaveValue('保留编辑器草稿');
-  await expect(page.locator('[data-topic-health]')).toHaveCount(0);
-  page.once('dialog', (dialog) => dialog.accept());
-  await page.locator('[data-cancel-topic]').click();
-  await page.getByRole('tab', { name: '概览', exact: true }).click();
-  await expect(
-    page.getByRole('heading', { name: '这个专题如何更新', exact: true }),
-  ).toBeVisible();
-});
-
-test('a late operational read cannot replace the newer topic reading panel', async ({
-  page,
-}) => {
-  await fixture(page);
-  await page.goto('/#topic/' + newsId);
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  let release!: () => void,
-    pending = false;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await page.route('**/api/overview', async (route) => {
-    pending = true;
-    await gate;
-    return route.fallback();
-  });
-  await page.getByRole('tab', { name: '概览', exact: true }).click();
-  await expect.poll(() => pending).toBe(true);
-  await page.getByRole('tab', { name: '内容', exact: true }).click();
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  const response = page.waitForResponse(
-    (r) => new URL(r.url()).pathname === '/api/overview',
-  );
-  release();
-  await (await response).finished();
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-  await expect(page.getByText('独立的研究消息', { exact: true })).toBeVisible();
-  await expect(page.locator('[data-topic-content]')).not.toContainText(
-    '这个专题如何更新',
-  );
-});
-
-test('workflow-backed topic panels show unavailable state before a successful empty configuration', async ({
-  page,
-}, info) => {
-  await fixture(page);
-  let failed = true;
-  await page.route('**/api/tasks', (route) =>
-    failed
-      ? route.fulfill({ status: 503, json: { error: 'SERVICE_UNAVAILABLE' } })
-      : route.fulfill({ json: { items: [] } }),
-  );
-  await page.goto('/#topic/' + newsId + '?panel=flows');
-  await expect(
-    page.getByRole('heading', { name: '暂时无法读取工作流状态', exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.locator('[data-topic-content] .topic-operation-empty'),
-  ).toHaveCount(0);
-  await auditAcrossThemes(page, info, 'topic-operations-status-unavailable');
-  failed = false;
-  await page
-    .getByRole('button', { name: '重新读取运行状态', exact: true })
-    .click();
-  await expect(
-    page.locator('[data-topic-content] .topic-operation-empty'),
-  ).toBeVisible();
-  await expect(
-    page.getByRole('tab', { name: '工作流', exact: true }),
-  ).toBeFocused();
-});
-
-for (const kind of ['failed', 'unavailable'] as const)
-  for (const width of [320, 390, 650, 651, 1440])
-    test(`${kind} workflow status stays inside the viewport and dismisses without moving reading at ${width}px`, async ({
-      page,
-    }, info) => {
-      await fixture(page);
-      await page.setViewportSize({ width, height: 540 });
-      const flowId = '88888888-8888-4888-8888-888888888888';
-      await page.route('**/api/topics/' + newsId, (route) =>
-        route.fulfill({ json: { topic: { ...news, taskIds: [flowId] } } }),
-      );
-      await page.route('**/api/tasks', (route) =>
-        kind === 'unavailable'
-          ? route.fulfill({
-              status: 503,
-              json: { error: 'SERVICE_UNAVAILABLE' },
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    zoomTest.describe(`${language} ${theme} native topic zoom`, () => {
+      zoomTest.use({ colorScheme: theme });
+      zoomTest(
+        'native topic zoom retains search drafts and reachable reading actions',
+        async ({ page, zoom }, info) => {
+          await page.addInitScript(
+            (lang) => localStorage.setItem('ui_language', lang),
+            language,
+          );
+          await fixture(page, language);
+          await page.goto('/#topic/' + archiveId + '?view=a');
+          const search = page.locator('.tc-search input');
+          await expect(search).toBeVisible();
+          await search.fill('访谈草稿');
+          const width = await page.evaluate(() => innerWidth);
+          for (const factor of [2, 4, 1]) {
+            expect(await zoom(factor)).toBeCloseTo(factor, 6);
+            await expect
+              .poll(() => page.evaluate(() => innerWidth))
+              .toBeCloseTo(width / factor, 0);
+            await expectZoomControl(search);
+            await expect(search).toHaveValue('访谈草稿');
+            expect(
+              await page.evaluate(() => document.documentElement.scrollWidth),
+            ).toBe(await page.evaluate(() => innerWidth));
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`topic-zoom-${factor}.png`),
+            );
+          }
+          await openTopicManagement(page);
+          await page
+            .getByRole('button', {
+              name: language === 'zh' ? '修改关注内容' : 'Edit interests',
+              exact: true,
             })
-          : route.fulfill({
-              json: {
-                items: [
-                  {
-                    id: flowId,
-                    name: '定期整理与发布已保存的研究消息',
-                    lastRun: { status: 'failed' },
-                  },
-                ],
-              },
-            }),
+            .click();
+          const name = page.locator('.topic-editor input[name="name"]');
+          await name.fill('保留专题编辑草稿');
+          for (const factor of [2, 4, 1]) {
+            expect(await zoom(factor)).toBeCloseTo(factor, 6);
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`topic-editor-before-${factor}.png`),
+            );
+            await expectZoomControl(name);
+            await expect(name).toHaveValue('保留专题编辑草稿');
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`topic-editor-zoom-${factor}.png`),
+            );
+          }
+        },
       );
-      await page.goto('/#topic/' + newsId);
-      const warning = page.locator('.topic-workflow-warning');
-      const summary = warning.locator(':scope > summary');
-      const content = warning.locator(':scope > div');
-      const reading = page.getByText('独立的研究消息', { exact: true });
-      await expect(reading).toBeVisible();
-      const before = await reading.elementHandle();
-      await summary.click();
-      await expect(content).toBeVisible();
-      for (const theme of ['light', 'dark'] as const) {
-        await page.emulateMedia({ colorScheme: theme });
-        const bounds = await content.boundingBox();
-        expect(bounds!.x).toBeGreaterThanOrEqual(8);
-        expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width - 8);
-        expect(bounds!.height).toBeLessThanOrEqual(540 * 0.6 + 1);
-      }
-      if (kind === 'failed' && width === 390)
-        await auditAcrossThemes(page, info, 'topic-content-run-failure');
-      await summary.press('Tab');
-      await page.keyboard.press('Escape');
-      await expect(warning).not.toHaveAttribute('open');
-      await expect(summary).toBeFocused();
-      await summary.press('Enter');
-      await expect(content).toBeVisible();
-      await page
-        .getByRole('heading', { name: '研究动态', exact: true })
-        .click();
-      await expect(warning).not.toHaveAttribute('open');
-      expect(
-        await reading.evaluate((e, original) => e === original, before),
-      ).toBe(true);
     });
-
-test('a long failed-workflow reminder keeps the last action reachable on a short phone screen', async ({
-  page,
-}) => {
-  await fixture(page);
-  await page.setViewportSize({ width: 390, height: 540 });
-  const workflows = Array.from({ length: 12 }, (_, i) => ({
-    id: `88888888-8888-4888-8888-${String(i).padStart(12, '0')}`,
-    name: `研究消息的整理与发布工作流 ${i + 1}`,
-    lastRun: { status: 'failed' },
-  }));
-  await page.route('**/api/topics/' + newsId, (route) =>
-    route.fulfill({
-      json: { topic: { ...news, taskIds: workflows.map((w) => w.id) } },
-    }),
-  );
-  await page.route('**/api/tasks', (route) =>
-    route.fulfill({ json: { items: workflows } }),
-  );
-  await page.goto('/#topic/' + newsId);
-  const summary = page.locator('.topic-workflow-warning > summary');
-  const content = page.locator('.topic-workflow-warning > div');
-  await summary.click();
-  expect(await content.evaluate((e) => e.scrollHeight > e.clientHeight)).toBe(
-    true,
-  );
-  for (let i = 0; i < workflows.length; i++) await page.keyboard.press('Tab');
-  const last = page.getByRole('button', {
-    name: '研究消息的整理与发布工作流 12 · 查看记录 →',
-    exact: true,
-  });
-  await expect(last).toBeFocused();
-  const button = (await last.boundingBox())!,
-    panel = (await content.boundingBox())!;
-  expect(button.y).toBeGreaterThanOrEqual(panel.y);
-  expect(button.y + button.height).toBeLessThanOrEqual(panel.y + panel.height);
-  expect(button.y + button.height).toBeLessThanOrEqual(540);
-  expect(
-    await last.evaluate((e) => {
-      const b = e.getBoundingClientRect();
-      return e.contains(
-        document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2),
-      );
-    }),
-  ).toBe(true);
-  await page.keyboard.press('Escape');
-  await expect(summary).toBeFocused();
-  await expect(content).toBeHidden();
-});

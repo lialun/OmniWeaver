@@ -9,11 +9,17 @@ export default async function cookieImport(
       state: {},
       interaction: {
         title: '导入 Cookie',
-        blocks: [{ type: 'text', text: '导入已有会话，仅保存到当前账号；保存后仍需验证。' }],
+        // Replace this fictional official entry with the researched site and
+        // allow its help-link origin in the installation's externalOrigins.
+        blocks: [
+          { type: 'text', text: '1. 打开官网，在浏览器中登录要使用的账号。\n2. 在同一标签页打开开发者工具 → 网络（Network），刷新并选择该网站自己的请求。\n3. 在请求标头（Request Headers）中复制 Cookie 的值，返回本页粘贴。\n\n导入仅保存到当前账号；保存后仍需验证。' },
+          { type: 'link', href: 'https://example.com/login', label: '打开官网并登录', purpose: 'help' },
+        ],
         fields: [
           {
             name: 'cookies',
             label: 'Cookie',
+            help: '粘贴该站点 Cookie 请求头的值，或浏览器 Cookie JSON 数组，不包含其他请求标头。',
             control: 'textarea',
             sensitive: true,
             required: true,

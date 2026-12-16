@@ -76,7 +76,7 @@ async function fixture(page: Page, failTables = false) {
     requests.push(req.method() + ' ' + path);
     const json = (v: unknown) => route.fulfill({ json: v });
     if (path === '/api/settings') return json({ language: 'zh' });
-    if (path === '/api/overview')
+    if (path === '/api/overview' || path === '/api/sources/catalog')
       return json({ sources: [], serverTime: '2026-11-29T08:00:00Z' });
     if (path === '/api/tasks') return json({ items: currentTasks });
     const task = currentTasks.find((t) => path === '/api/tasks/' + t.id);
@@ -165,6 +165,254 @@ async function openOverview(page: Page) {
     3,
   );
 }
+
+for (const [width, height] of [
+  [320, 650],
+  [390, 844],
+  [768, 1024],
+  [1024, 768],
+  [1440, 900],
+  [2112, 1567],
+  [3840, 2160],
+])
+  test(`the global graph fills the available workspace at ${width}x${height}`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width, height });
+    await fixture(page);
+    await page.goto('/#tasks');
+    const map = page.locator('[data-workspace-map]');
+    await expect(map.locator('[data-canvas-fit]')).toBeEnabled();
+    const bottomGap = () =>
+      map.evaluate((el) => {
+        const content = el.closest('.content')!;
+        return Math.abs(
+          innerHeight -
+            parseFloat(getComputedStyle(content).paddingBottom) -
+            el.getBoundingClientRect().bottom,
+        );
+      });
+    await expect.poll(bottomGap).toBeLessThan(2);
+    const viewport = map.locator('.flow-viewport');
+    const before = (await viewport.boundingBox())!;
+    expect(before.width).toBeGreaterThan(
+      width < 901 ? width - 45 : width - 225,
+    );
+    expect(before.height).toBeGreaterThanOrEqual(260);
+    const legend = (await map.locator('.workflow-map-legend').boundingBox())!;
+    expect(before.y + before.height).toBeCloseTo(legend.y, 0);
+    if (height > 1200) expect(before.height).toBeGreaterThan(1000);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+    if (width === 2112)
+      await page.screenshot({
+        path: info.outputPath('full-height-global-map.png'),
+      });
+    await map.locator(`[data-flow-node="task:${a}"]`).click();
+    await expect(map.locator('[data-map-inspector]')).toBeVisible();
+    if (width >= 1024) {
+      await expect.poll(bottomGap).toBeLessThan(2);
+      expect((await viewport.boundingBox())!.height).toBeCloseTo(
+        before.height,
+        0,
+      );
+    }
+    await map.locator('[data-map-clear]').click();
+    await expect.poll(bottomGap).toBeLessThan(2);
+  });
+
+test('resizing a tall graph keeps its camera and short-screen controls usable', async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.setViewportSize({ width: 2112, height: 1567 });
+  await page.goto('/#tasks');
+  const map = page.locator('[data-workspace-map]');
+  await expect(map.locator('[data-canvas-fit]')).toBeEnabled();
+  const viewport = map.locator('.flow-viewport');
+  const before = (await viewport.boundingBox())!.height;
+  await viewport.focus();
+  await viewport.press('ArrowRight');
+  const camera = map.locator('.react-flow__viewport');
+  const position = await camera.getAttribute('style');
+  await page.setViewportSize({ width: 2112, height: 1800 });
+  await expect
+    .poll(async () => (await viewport.boundingBox())!.height)
+    .toBeGreaterThan(before + 200);
+  await expect(camera).toHaveAttribute('style', position!);
+  await page.setViewportSize({ width: 390, height: 450 });
+  for (const control of [
+    '[data-canvas-fit]',
+    '[data-canvas-in]',
+    '[data-map-relations]',
+  ]) {
+    const button = map.locator(control);
+    await button.scrollIntoViewIfNeeded();
+    const bounds = (await button.boundingBox())!;
+    expect(bounds.y).toBeGreaterThanOrEqual(56);
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(451);
+    await button.click();
+  }
+});
+
+for (const touch of [false, true])
+  test.describe(`${touch ? 'touch' : 'pointer'} initial map`, () => {
+    test.use({ hasTouch: touch });
+    for (const width of [320, 390, 1512])
+      test(`initial workflow map exposes readable processing and retains its camera on return at ${width}px`, async ({
+        page,
+      }, info) => {
+        await page.setViewportSize({ width, height: 900 });
+        const state = await fixture(page);
+        await page.goto('/#tasks');
+        const map = page.locator('[data-workspace-map]');
+        const first = map.locator(`[data-flow-node="task:${a}"]`);
+        await expect(first).toBeVisible();
+        await expect
+          .poll(() =>
+            first.evaluate((node) => {
+              const rect = node.getBoundingClientRect(),
+                frame = node.closest('.flow-viewport')!.getBoundingClientRect();
+              const x = rect.x + rect.width / 2,
+                y = rect.y + rect.height / 2;
+              const nav = node
+                .closest('[data-map-canvas]')!
+                .querySelector('[data-flow-toolbar]')
+                ?.getBoundingClientRect();
+              const controls = node
+                .closest('[data-map-canvas]')!
+                .querySelector('.flow-canvas-controls')!
+                .getBoundingClientRect();
+              return (
+                rect.width >= 180 &&
+                rect.top >= Math.max(56, frame.top, nav?.bottom ?? 0) &&
+                rect.bottom <= Math.min(innerHeight, controls.top) &&
+                x >= frame.left &&
+                x <= frame.right &&
+                node.contains(document.elementFromPoint(x, y))
+              );
+            }),
+          )
+          .toBe(true);
+        await expect(map.locator('[data-map-inspector]')).toBeHidden();
+        await expect(
+          map.locator('[aria-pressed=true][data-flow-node]'),
+        ).toHaveCount(0);
+        await page.screenshot({
+          path: info.outputPath(`initial-processing-${width}.png`),
+        });
+        await first.click();
+        await expect(first).toHaveAttribute('aria-pressed', 'true');
+        const viewport = map.locator('.react-flow__viewport');
+        const camera = await viewport.getAttribute('style');
+        await map
+          .getByRole('button', { name: '进入工作流', exact: true })
+          .click();
+        await expect(page.locator('[data-task-flow] .task-node')).toHaveCount(
+          3,
+        );
+        await page.locator('[data-workspace-mode=map]').click();
+        await expect(first).toHaveAttribute('aria-pressed', 'true');
+        await expect(viewport).toHaveAttribute('style', camera!);
+        expect(state.errors).toEqual([]);
+        expect(
+          state.requests.every((request) => request.startsWith('GET ')),
+        ).toBe(true);
+      });
+  });
+for (const width of [390, 1512])
+  test(`explicit workflow context wins over initial chain positioning at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const state = await fixture(page);
+    await page.goto('/#tasks');
+    const map = page.locator('[data-workspace-map]');
+    const selected = map.locator(`[data-flow-node="task:${c}"]`);
+    await selected.press('Enter');
+    await map.getByRole('button', { name: '进入工作流', exact: true }).click();
+    await page.locator('[data-task-flow] [data-action=relations]').click();
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await expect(map.locator(`[data-flow-node="task:${a}"]`)).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    await expect
+      .poll(() =>
+        selected.evaluate((node) => {
+          const rect = node.getBoundingClientRect();
+          return (
+            rect.width >= 180 &&
+            node.contains(
+              document.elementFromPoint(
+                rect.x + rect.width / 2,
+                rect.y + rect.height / 2,
+              ),
+            )
+          );
+        }),
+      )
+      .toBe(true);
+    expect(state.requests.every((request) => request.startsWith('GET '))).toBe(
+      true,
+    );
+    expect(state.errors).toEqual([]);
+  });
+
+test('late workflow declarations preserve an explicit camera choice', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  const state = await fixture(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/tasks/' + a, async (route) => {
+    await gate;
+    await route.fallback();
+  });
+  await page.goto('/#tasks');
+  const map = page.locator('[data-workspace-map]');
+  const first = map.locator(`[data-flow-node="task:${a}"]`);
+  await expect
+    .poll(() =>
+      first.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        return node.contains(
+          document.elementFromPoint(
+            rect.x + rect.width / 2,
+            rect.y + rect.height / 2,
+          ),
+        );
+      }),
+    )
+    .toBe(true);
+  await map.getByRole('button', { name: '原始比例', exact: true }).click();
+  await expect(map.locator('[data-canvas-scale]')).toHaveText('100%');
+  const viewport = map.locator('.react-flow__viewport');
+  const camera = await viewport.getAttribute('style');
+  const response = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === '/api/tasks/' + a,
+  );
+  release();
+  await (await response).finished();
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await expect(viewport).toHaveAttribute('style', camera!);
+  await expect(map.locator('[data-canvas-scale]')).toHaveText('100%');
+  await expect(map.locator('[data-map-inspector]')).toBeHidden();
+  expect(state.requests.every((request) => request.startsWith('GET '))).toBe(
+    true,
+  );
+  expect(state.errors).toEqual([]);
+});
+
 async function openMap(page: Page) {
   await openOverview(page);
   await page
@@ -391,22 +639,17 @@ for (const [width, height] of [
         root.querySelector(selector)!.getBoundingClientRect();
       const canvas = bounds('.flow-viewport');
       const toolbar = bounds('.workflow-map-tools');
-      const chains = root
-        .querySelector('.flow-chain-nav')
-        ?.getBoundingClientRect();
+      // The toolbar belongs to the canvas, above its navigable graph area.
+      const area = bounds('.workflow-map-canvas-area');
       const controls = bounds('.flow-canvas-controls');
       const inspector = bounds('[data-map-inspector]');
       const minimap = bounds('.react-flow__minimap');
       return {
-        toolbarInCanvas:
+        toolbarInMap:
+          toolbar.top >= area.top &&
+          toolbar.right <= area.right &&
           toolbar.top >= canvas.top &&
-          toolbar.right <= canvas.right &&
           toolbar.bottom <= canvas.bottom,
-        chainsClear:
-          !chains ||
-          chains.bottom <= toolbar.top ||
-          chains.top >= toolbar.bottom ||
-          chains.right <= toolbar.left,
         controlsFit:
           controls.left >= canvas.left && controls.right <= canvas.right,
         inspectorSeparate:
@@ -419,8 +662,7 @@ for (const [width, height] of [
       };
     });
     expect(layout).toEqual({
-      toolbarInCanvas: true,
-      chainsClear: true,
+      toolbarInMap: true,
       controlsFit: true,
       inspectorSeparate: true,
       minimapClear: true,
@@ -726,6 +968,100 @@ test('the canvas pans in both directions, nodes drag with attached edges and the
   expect(state.errors).toEqual([]);
 });
 
+for (const width of [390, 1024])
+  for (const view of ['overview', 'steps'] as const)
+    test(`remote touch scrolling pans the ${view} canvas without zooming at ${width}px`, async ({
+      page,
+    }) => {
+      // Orca forwards a remote finger swipe as wheel input to a desktop page.
+      // hasTouch alone would not exercise this path.
+      const state = await fixture(page);
+      await page.setViewportSize({ width, height: 900 });
+      await openMap(page);
+      let map = page.locator('[data-workspace-map]');
+      if (view === 'steps') {
+        await findNode(page, '原始内容整理');
+        await map
+          .getByRole('button', { name: '进入工作流', exact: true })
+          .click();
+        map = page.locator('.task-card:visible');
+      }
+      await expect(map.locator('[data-canvas-fit]')).toBeEnabled();
+      const viewport = map.locator('.react-flow__viewport');
+      const camera = () =>
+        viewport.evaluate((el) => {
+          const transform = new DOMMatrixReadOnly(
+            getComputedStyle(el).transform,
+          );
+          return { x: transform.e, y: transform.f, zoom: transform.a };
+        });
+      const pane = map.locator('.react-flow__pane');
+      await pane.scrollIntoViewIfNeeded();
+      const box = (await pane.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      const before = await camera();
+      const pageScroll = await page.evaluate(() => ({
+        x: scrollX,
+        y: scrollY,
+      }));
+      await page.mouse.wheel(160, 100);
+      await expect
+        .poll(async () => (await camera()).x)
+        .toBeLessThan(before.x - 30);
+      await expect
+        .poll(async () => (await camera()).y)
+        .toBeLessThan(before.y - 20);
+      expect((await camera()).zoom).toBeCloseTo(before.zoom);
+      await page.mouse.wheel(-160, -100);
+      await expect
+        .poll(async () => (await camera()).x)
+        .toBeCloseTo(before.x, 0);
+      await expect
+        .poll(async () => (await camera()).y)
+        .toBeCloseTo(before.y, 0);
+      expect((await camera()).zoom).toBeCloseTo(before.zoom);
+      expect(await page.evaluate(() => ({ x: scrollX, y: scrollY }))).toEqual(
+        pageScroll,
+      );
+      expect(state.errors).toEqual([]);
+    });
+
+test('long connection details scroll without moving the canvas', async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.route('**/api/tables', (route) =>
+    route.fulfill({
+      json: {
+        items: tables.map((table) => ({
+          ...table,
+          title: table.title.repeat(40),
+        })),
+      },
+    }),
+  );
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await openMap(page);
+  const map = page.locator('[data-workspace-map]');
+  await expect(map.locator('[data-canvas-fit]')).toBeEnabled();
+  const label = map.locator('.flow-edge-label').first();
+  await label.focus();
+  await label.press('Enter');
+  const details = map.locator('.flow-edge-popover');
+  await expect(details).toBeVisible();
+  expect(
+    await details.evaluate((el) => el.scrollHeight > el.clientHeight),
+  ).toBe(true);
+  const viewport = map.locator('.react-flow__viewport');
+  const camera = await viewport.getAttribute('style');
+  await details.hover();
+  await page.mouse.wheel(0, 100);
+  await expect
+    .poll(() => details.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(0);
+  await expect(viewport).toHaveAttribute('style', camera!);
+});
+
 test('a topic keeps downstream readers in details without widening the diagram', async ({
   page,
 }) => {
@@ -1017,9 +1353,7 @@ test('a saved output names its source-discovery reader and leads to the owning t
   await expect(readers).toContainText('依据反馈寻找来源');
   await expect(readers.getByText('另有 1 个未启用的读取声明')).toBeVisible();
   await readers.getByRole('link').click();
-  await expect(page).toHaveURL(
-    new RegExp(`topic/${topicId}\\?panel=discovery`),
-  );
+  await expect(page).toHaveURL(new RegExp(`topic/${topicId}\\?panel=overview`));
   expect(state.errors).toEqual([]);
 });
 
@@ -1146,7 +1480,11 @@ test('scheduled reads stay in details and real trigger explanations remain avail
     },
   });
   await map.getByRole('button', { name: '刷新关系', exact: true }).click();
-  await map.getByRole('button', { name: /连接详情：.*原文归档/ }).click();
+  const datasetConnection = map.getByRole('button', {
+    name: /连接详情：.*原文归档/,
+  });
+  await datasetConnection.focus();
+  await datasetConnection.press('Enter');
   await expect(map.locator('.flow-edge-popover')).toContainText('变化触发');
   await expect(map.locator('.flow-edge-popover')).toContainText('读取结果集');
   expect(state.errors).toEqual([]);
@@ -1274,10 +1612,14 @@ test('collection entries expose exact selected channel names and preserve shared
       onlyNew: true,
     },
   });
-  await page.route('**/api/overview', (r) =>
+  await page.route('**/api/{overview,sources/catalog}*', (r) =>
     r.fulfill({ json: { sources: channels } }),
   );
-  await page.route('**/api/sources/**', (r) => r.fulfill({ json: [] }));
+  await page.route('**/api/sources/**', (r) =>
+    new URL(r.request().url()).pathname === '/api/sources/catalog'
+      ? r.fallback()
+      : r.fulfill({ json: [] }),
+  );
   await page.goto('/#tasks');
   const map = page.locator('[data-workspace-map]');
   const entry = map.locator('[data-flow-node^="start:"]');
@@ -1328,7 +1670,7 @@ test('all-channel subscriptions and unavailable channel names are distinguished 
       contentKinds: ['document'],
     },
   });
-  await page.route('**/api/overview', (r) =>
+  await page.route('**/api/{overview,sources/catalog}*', (r) =>
     r.fulfill({ status: 503, json: { error: 'UNAVAILABLE' } }),
   );
   await map.getByRole('button', { name: '刷新关系', exact: true }).click();
@@ -1345,7 +1687,7 @@ test('all-channel subscriptions and unavailable channel names are distinguished 
   await expect(map.locator('[data-flow-source-scope]')).toContainText(
     'unknown-channel',
   );
-  await page.route('**/api/overview', (r) =>
+  await page.route('**/api/{overview,sources/catalog}*', (r) =>
     r.fulfill({ json: { sources: [] } }),
   );
   await map.getByRole('button', { name: '刷新关系', exact: true }).click();
@@ -1599,9 +1941,12 @@ test('storage has a cylinder shape, saved actions explain edges and manual work 
     .toBe(true);
   await map.getByRole('button', { name: '适应画布', exact: true }).click();
   await page.screenshot({ path: info.outputPath('typed-data-diagram.png') });
-  await map
-    .getByRole('button', { name: '连接详情：补充摘要与标签', exact: true })
-    .click();
+  const enrichmentConnection = map.getByRole('button', {
+    name: '连接详情：补充摘要与标签',
+    exact: true,
+  });
+  await enrichmentConnection.focus();
+  await enrichmentConnection.press('Enter');
   await expect(map.locator('.flow-edge-popover')).toContainText('逐步保存结果');
   expect(state.errors).toEqual([]);
 });
@@ -1763,6 +2108,26 @@ test('workflow maps, relation inspection and step editing expose accessible name
     map.getByRole('button', { name: '进入工作流', exact: true }),
   ).toBeVisible();
   await auditAcrossThemes(page, info, 'workflow-relation-inspector');
+  const primary = map.getByRole('button', {
+    name: '进入工作流',
+    exact: true,
+  });
+  // Canvas nodes may extend underneath the independently scrolling inspector.
+  // Check its whole action surface, not only the center or the ARIA scan.
+  const actionIsReachable = (button: Element) => {
+    const rect = button.getBoundingClientRect();
+    return [0.1, 0.5, 0.9].every((x) =>
+      [0.1, 0.5, 0.9].every((y) =>
+        button.contains(
+          document.elementFromPoint(
+            rect.left + rect.width * x,
+            rect.top + rect.height * y,
+          ),
+        ),
+      ),
+    );
+  };
+  expect(await primary.evaluate(actionIsReachable)).toBe(true);
   await map.getByRole('button', { name: '进入工作流', exact: true }).click();
   const card = page.locator('[data-task-flow]');
   await expect(card.locator('.task-node')).toHaveCount(3);
@@ -1778,10 +2143,192 @@ test('workflow maps, relation inspection and step editing expose accessible name
     .evaluateAll((elements) => elements.map((element) => element.id));
   expect(new Set(minimapIds).size).toBe(minimapIds.length);
   await auditAcrossThemes(page, info, 'workflow-step-inspector');
+  const relations = card.locator('[data-action="relations"]');
+  await relations.scrollIntoViewIfNeeded();
+  expect(await relations.evaluate(actionIsReachable)).toBe(true);
+  await relations.click();
+  await expect(map).toBeVisible();
+  await expect(
+    map.locator('[data-flow-node="task:' + a + '"]'),
+  ).toHaveAttribute('aria-pressed', 'true');
 });
+
+for (const touch of [false, true])
+  test.describe(`${touch ? 'touch' : 'pointer'} large map fit`, () => {
+    test.use({ hasTouch: touch });
+    for (const width of [390, 1512])
+      test(`fitting many chains keeps nodes clear of navigation and canvas tools at ${width}px`, async ({
+        page,
+      }, info) => {
+        await page.setViewportSize({ width, height: 900 });
+        const state = await fixture(page);
+        state.tasks.push(
+          ...Array.from({ length: 60 }, (_, index) => ({
+            ...tasks[2],
+            id: `60000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+            name: `Independent archive ${index}`,
+          })),
+        );
+        await page.goto('/#tasks');
+        const map = page.locator('[data-workspace-map]');
+        await map.locator('[data-map-relations]').click();
+        await expect(map.locator('.kind-workflow')).toHaveCount(
+          state.tasks.length,
+        );
+        await map.locator('[data-canvas-fit]').click();
+        await expect
+          .poll(() =>
+            map.evaluate((root) => {
+              const frame = root
+                .querySelector('.flow-viewport')!
+                .getBoundingClientRect();
+              const navigation = root
+                .querySelector('[data-flow-toolbar]')!
+                .getBoundingClientRect();
+              const tools = [
+                ...root.querySelectorAll(
+                  '.flow-canvas-controls, .react-flow__minimap',
+                ),
+              ]
+                .filter((node) => node.checkVisibility())
+                .map((node) => node.getBoundingClientRect());
+              const top = navigation.bottom + 8,
+                bottom = Math.min(...tools.map((rect) => rect.top)) - 8;
+              return [...root.querySelectorAll('[data-flow-node]')].filter(
+                (node) => {
+                  const rect = node.getBoundingClientRect();
+                  return (
+                    rect.top < top ||
+                    rect.bottom > bottom ||
+                    rect.left < frame.left ||
+                    rect.right > frame.right
+                  );
+                },
+              ).length;
+            }),
+          )
+          .toBe(0);
+        const scale = map.locator('[data-canvas-scale]');
+        const fit = Number.parseFloat((await scale.textContent())!);
+        expect(fit).toBeLessThan(10);
+        await page.screenshot({
+          path: info.outputPath(`many-chains-fit-${width}.png`),
+        });
+        await map.locator('[data-canvas-out]').click();
+        await expect
+          .poll(async () => Number.parseFloat((await scale.textContent())!))
+          .toBeLessThanOrEqual(fit);
+        await map.locator('[data-canvas-actual]').click();
+        await expect
+          .poll(async () => Number.parseFloat((await scale.textContent())!))
+          .toBe(100);
+        expect(state.errors).toEqual([]);
+      });
+  });
+
+for (const width of [390, 1512]) {
+  test(`fitted data destinations keep idle captions away from node targets at ${width}px`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    const state = await fixture(page);
+    await openOverview(page);
+    const map = page.locator('[data-workspace-map]');
+    await expect(map.locator('.kind-table').first()).toBeVisible();
+    await map.locator('[data-canvas-fit]').click();
+    const captions = map.locator('.flow-edge-caption');
+    for (const caption of await captions.all())
+      await expect(caption).toHaveCSS('opacity', '0');
+    await expect
+      .poll(async () => {
+        const hits = await map
+          .locator('[data-flow-node]')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => {
+              const bounds = node.getBoundingClientRect();
+              const hit = document.elementFromPoint(
+                bounds.x + bounds.width / 2,
+                bounds.y + bounds.height / 2,
+              );
+              return {
+                id: node.getAttribute('data-flow-node'),
+                reachable: !!hit && node.contains(hit),
+              };
+            }),
+          );
+        return hits.filter((hit) => !hit.reachable).map((hit) => hit.id);
+      })
+      .toEqual([]);
+    await page.screenshot({
+      path: info.outputPath(`destinations-fit-${width}.png`),
+    });
+    const label = map.locator('.flow-edge-label').first();
+    const hovered = map.locator(
+      '.flow-edge-caption:is(.is-emphasized, :hover) .flow-edge-label',
+    );
+    await expect
+      .poll(async () => {
+        if (await hovered.count()) return hovered.count();
+        const point = await map
+          .locator('.flow-edge .react-flow__edge-interaction')
+          .evaluateAll((elements) => {
+            for (const element of elements) {
+              const path = element as SVGPathElement;
+              for (const fraction of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+                const position = path.getPointAtLength(
+                  path.getTotalLength() * fraction,
+                );
+                const screen = new DOMPoint(
+                  position.x,
+                  position.y,
+                ).matrixTransform(path.getScreenCTM()!);
+                // Native pointer coordinates may round; use an interior pixel
+                // that still hits this wire on every side of that rounding.
+                const x = Math.round(screen.x),
+                  y = Math.round(screen.y);
+                const edge = path.closest('.flow-edge');
+                if (
+                  [-1, 0, 1].every((dx) =>
+                    [-1, 0, 1].every(
+                      (dy) =>
+                        document
+                          .elementFromPoint(x + dx, y + dy)
+                          ?.closest('.flow-edge') === edge,
+                    ),
+                  )
+                )
+                  return { x, y };
+              }
+            }
+            return null;
+          });
+        if (point) await page.mouse.move(point.x, point.y);
+        return hovered.count();
+      })
+      .toBe(1);
+    await hovered.click();
+    await expect(map.locator('.flow-edge-popover')).toBeVisible();
+    await hovered.press('Escape');
+    await page.mouse.move(0, 0);
+    await map.locator('[data-canvas-fit]').focus();
+    await expect(label.locator('..')).toHaveCSS('opacity', '0');
+    await label.focus();
+    await expect(label.locator('..')).toHaveCSS('opacity', '1');
+    await label.press('Enter');
+    await expect(map.locator('.flow-edge-popover')).toBeVisible();
+    await label.press('Escape');
+    await map.locator('[data-canvas-fit]').focus();
+    await expect(label.locator('..')).toHaveCSS('opacity', '0');
+    expect(state.errors).toEqual([]);
+    expect(state.requests.every((request) => request.startsWith('GET '))).toBe(
+      true,
+    );
+  });
+}
 
 test('transparent on-demand connection labels do not intercept the canvas and remain reachable by keyboard', async ({
   page,
+  browserName,
 }) => {
   await fixture(page);
   await openMap(page);
@@ -1809,7 +2356,8 @@ test('transparent on-demand connection labels do not intercept the canvas and re
   await expect(
     page.getByRole('region', { name: '连接详情', exact: true }),
   ).toBeVisible();
-  await label.press('Tab');
+  // This WebKit environment uses Alt+Tab to include ordinary buttons.
+  await label.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
   const close = page
     .getByRole('region', { name: '连接详情', exact: true })
     .getByRole('button', { name: '关闭详情', exact: true });
@@ -1821,6 +2369,43 @@ test('transparent on-demand connection labels do not intercept the canvas and re
   await close.press('Enter');
   await expect(label).toHaveAttribute('aria-expanded', 'false');
   await expect(label).toBeFocused();
+});
+
+test('a failed map read restores explicit retry focus and preserves a newer control', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  let failed = true,
+    gate: Promise<void> | undefined;
+  await page.route('**/api/tasks', async (route) => {
+    await gate;
+    return failed
+      ? route.fulfill({ status: 503, json: { error: 'UNAVAILABLE' } })
+      : route.fallback();
+  });
+  await page.goto('/#tasks');
+  const map = page.locator('[data-workspace-map]');
+  const retry = map.locator('[data-map-retry]');
+  await expect(retry).toBeVisible();
+  failed = false;
+  await retry.click();
+  await expect(map.locator('[data-map-refresh]')).toBeFocused();
+  failed = true;
+  await map.locator('[data-map-refresh]').click();
+  await expect(retry).toBeFocused();
+  let release!: () => void;
+  gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  failed = false;
+  await retry.click();
+  await expect(map.locator('.workflow-map-loading')).toBeVisible();
+  const newer = page.locator('#nav-all');
+  await newer.focus();
+  release();
+  await expect(map.locator('.react-flow')).toBeVisible();
+  await expect(newer).toBeFocused();
+  expect(state.errors).toEqual([]);
 });
 
 test('empty map states hide inapplicable tools and release detached canvas observers across scope and refresh', async ({
@@ -2231,4 +2816,208 @@ test('pending workflow recovery is visible and cannot steal focus after leaving 
   ).toBeEnabled();
   await expect(other).toBeFocused();
   expect(state.errors).toEqual([]);
+});
+
+for (const touch of [false, true])
+  test.describe(`${touch ? 'touch' : 'pointer'} map selector affordance`, () => {
+    test.use({ hasTouch: touch });
+    for (const width of [320, 1600])
+      for (const theme of ['light', 'dark'] as const)
+        test(`${theme} scope remains a recognizable native selector at${width}`, async ({
+          page,
+        }, info) => {
+          await page.emulateMedia({ colorScheme: theme });
+          await page.setViewportSize({ width, height: 800 });
+          const f = await fixture(page);
+          await openMap(page);
+          const scope = page.locator('[data-workspace-map] [data-map-scope]');
+          const metrics = await scope.evaluate((el) => {
+            const s = getComputedStyle(el),
+              r = el.getBoundingClientRect();
+            return {
+              appearance: s.appearance,
+              image: s.backgroundImage,
+              padding: Number.parseFloat(s.paddingRight),
+              width: r.width,
+              height: r.height,
+            };
+          });
+          expect
+            .soft(metrics.appearance !== 'none' || metrics.image !== 'none')
+            .toBe(true);
+          if (metrics.appearance === 'none')
+            expect.soft(metrics.padding).toBeGreaterThanOrEqual(23);
+          expect.soft(metrics.height).toBeGreaterThanOrEqual(touch ? 44 : 24);
+          await scope.focus();
+          await expect(scope).toBeFocused();
+          await scope.press('Tab');
+          await expect(
+            page.locator('[data-workspace-map] [data-map-relations]'),
+          ).toBeFocused();
+          await scope.selectOption('example');
+          await expect(scope).toHaveValue('example');
+          await scope.selectOption(topicId);
+          await expect(scope).toHaveValue(topicId);
+          await expect(
+            page.locator('[data-workspace-map] .kind-workflow'),
+          ).toHaveCount(2);
+          if (touch)
+            for (const control of await page
+              .locator('.workflow-map-tools :is(select,button):visible')
+              .all()) {
+              const r = await control.boundingBox();
+              expect(
+                Math.round(r!.height * 1000) / 1000,
+              ).toBeGreaterThanOrEqual(44);
+              expect(
+                await control.evaluate((el) => {
+                  const r = el.getBoundingClientRect();
+                  return el.contains(
+                    document.elementFromPoint(
+                      r.x + r.width / 2,
+                      r.y + r.height / 2,
+                    ),
+                  );
+                }),
+              ).toBe(true);
+            }
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= innerWidth,
+            ),
+          ).toBe(true);
+          expect(
+            f.requests.filter((request) => !request.startsWith('GET ')),
+          ).toEqual([]);
+          await page.screenshot({
+            path: info.outputPath('map-scope-selector.png'),
+          });
+        });
+  });
+
+for (const width of [320, 390, 520, 521, 650, 1600])
+  for (const language of ['zh', 'en'])
+    test(`scope and action labels remain readable in ${language} at${width}`, async ({
+      page,
+    }, info) => {
+      await fixture(page);
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await page.route('**/api/settings', (route) =>
+        route.fulfill({ json: { language } }),
+      );
+      await page.setViewportSize({ width, height: 650 });
+      await page.goto('/#tasks');
+      await expect(
+        page.locator('[data-workspace-map] .kind-workflow'),
+      ).toHaveCount(3);
+      const scope = page.locator('[data-map-scope]');
+      await expect(scope).toHaveValue('all');
+      const metrics = await scope.evaluate((el) => {
+        const s = getComputedStyle(el),
+          canvas = document.createElement('canvas'),
+          ctx = canvas.getContext('2d')!;
+        ctx.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+        return {
+          text: ctx.measureText(
+            (el as HTMLSelectElement).selectedOptions[0].text,
+          ).width,
+          available:
+            el.clientWidth -
+            parseFloat(s.paddingLeft) -
+            parseFloat(s.paddingRight),
+        };
+      });
+      await page.screenshot({ path: info.outputPath('phone-scope-label.png') });
+      expect(metrics.available).toBeGreaterThanOrEqual(metrics.text - 1);
+      for (const button of await page
+        .locator('.workflow-map-tools button:visible')
+        .all())
+        expect(
+          await button.evaluate((el) => el.scrollWidth <= el.clientWidth),
+        ).toBe(true);
+    });
+
+test.describe('touch graph captions', () => {
+  test.use({ hasTouch: true });
+  for (const theme of ['light', 'dark'] as const)
+    test(`${theme} group captions allow panning and shared controls retain touch bounds`, async ({
+      page,
+    }) => {
+      await fixture(page);
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width: 320, height: 650 });
+      await page.goto('/#tasks');
+      await expect(
+        page.locator('[data-workspace-map] .kind-workflow'),
+      ).toHaveCount(3);
+      await expect(
+        page.getByRole('group', { name: '独立链路', exact: true }),
+      ).toHaveCount(0);
+      const frameButtons = page.locator('.flow-chain-frame button');
+      await expect(frameButtons).toHaveCount(0);
+      await expect(page.locator('.flow-chain-caption')).toHaveText([
+        '原始内容整理',
+        '独立的其他工作流',
+      ]);
+      const caption = page.locator('.flow-chain-caption').first();
+      const canvas = page.locator('[data-workspace-map] .flow-viewport');
+      await canvas.focus();
+      // Reach the caption through the public pan controls, independently of
+      // the initial camera position, then exercise dragging across its text.
+      for (let step = 0; step < 20; step++) {
+        const bounds = (await caption.boundingBox())!;
+        const frame = (await canvas.boundingBox())!;
+        const nav = (await page
+          .locator('[data-workspace-map] [data-flow-toolbar]')
+          .boundingBox())!;
+        const tools = (await page
+          .locator('.flow-canvas-controls')
+          .boundingBox())!;
+        const x = bounds.x + bounds.width / 2,
+          y = bounds.y + bounds.height / 2;
+        const direction =
+          x < frame.x + 24
+            ? 'ArrowLeft'
+            : x > frame.x + frame.width - 24
+              ? 'ArrowRight'
+              : y < Math.max(frame.y, nav.y + nav.height) + 20
+                ? 'ArrowUp'
+                : y > Math.min(650, tools.y) - 20
+                  ? 'ArrowDown'
+                  : '';
+        if (!direction) break;
+        await canvas.press(direction);
+      }
+      await expect(caption).toBeInViewport();
+      const titleBounds = (await caption.boundingBox())!;
+      const pan = page.locator('[data-workspace-map] .react-flow__viewport');
+      const beforePan = await pan.getAttribute('style');
+      await page.mouse.move(
+        titleBounds.x + titleBounds.width / 2,
+        titleBounds.y + titleBounds.height / 2,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        titleBounds.x + titleBounds.width / 2 + 45,
+        titleBounds.y + titleBounds.height / 2 + 20,
+        { steps: 5 },
+      );
+      await page.mouse.up();
+      await expect(pan).not.toHaveAttribute('style', beforePan!);
+      for (let step = 0; step < 4; step++)
+        await page.locator('[data-workspace-map] [data-canvas-out]').click();
+      for (const button of await page
+        .locator('[data-workspace-map] .flow-canvas-controls button')
+        .all())
+        expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expect(frameButtons).toHaveCount(0);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
+    });
 });

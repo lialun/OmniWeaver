@@ -1,3 +1,4 @@
+import { createRepairService } from './repair-fixture.ts';
 import { fixtureExecute } from '@omniweaver/runtime/testing';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,10 +18,12 @@ import { createLlmClient } from '../src/ai/llm/client.ts';
 import { createLlmSettings } from '../src/ai/llm/settings.ts';
 import { createSettingsStore } from '../src/persistence/settings.ts';
 import { createSourceService } from '../src/source/service.ts';
-import { createRepairService } from '../src/repair/service.ts';
 import { createRepairStore } from '../src/persistence/repair-store.ts';
 import { createOmniMcpServer } from '../src/ai/mcp/server.ts';
 import { createPlatformBrowserService } from '../src/browser/service.ts';
+import {openApplications} from '../src/applications/catalog.ts';
+import {installedPolicy} from '../src/applications/packages.ts';
+import {createPolicies} from '../src/policies/service.ts';
 import { embeddedDatabase } from './helpers.ts';
 
 test('MCP server exposes the full v2 tool surface and returns structured auth discovery', async () => {
@@ -55,9 +58,13 @@ test('MCP server exposes the full v2 tool surface and returns structured auth di
     locks,
     publicBaseUrl: 'http://127.0.0.1:3000',
   });
-  const sources = createSourceService({ engine, locks, repair });
+  const sources = createSourceService({ engine, locks });
   const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const applications=await openApplications(db);
   const server = createOmniMcpServer({
+    applications,
+    policies:createPolicies(settings,fixtureExecute,key=>installedPolicy(db,key)),
+    operationExecutor:fixtureExecute,
     engine,
     sources,
     auth,
@@ -145,6 +152,42 @@ test('MCP server exposes the full v2 tool surface and returns structured auth di
       (groups.structuredContent as { items: unknown[] }).items,
       [],
     );
+    const pollingSource = await client.callTool({
+      name: 'sources_create',
+      arguments: {
+        name: 'Polling fixture', enabled: false, url: 'https://www.publisher.example/feed', type: 'custom',
+        code: 'export default async function collect() { return []; }',
+      },
+    });
+    assert.equal(pollingSource.isError, undefined);
+    assert.equal((pollingSource.structuredContent as { scheduleGroup: string }).scheduleGroup, 'publisher.example');
+    const sourceId = (pollingSource.structuredContent as { id: string }).id;
+    const first = await engine.runSource(sourceId);
+    const second = await engine.runSource(sourceId);
+    const page = async (offset: number) => {
+      const result = await client.callTool({
+        name: 'runs_list',
+        arguments: { sourceId, limit: 1, offset },
+      });
+      return (result.structuredContent as { items: { id: string }[] }).items.map(r => r.id);
+    };
+    assert.deepEqual(await page(0), [second.id]);
+    assert.deepEqual(await page(1), [first.id]);
+    assert.deepEqual(await page(2), []);
+    const summary=await client.callTool({name:'collection__run_summary',arguments:{sourceId}});
+    assert.ok(!summary.isError);
+    assert.deepEqual(summary.structuredContent,{result:{'成功率':'100.0%','已结束':2,'成功':2,'失败':0,'中断':0,'进行中':0}});
+    for (const catalogOnly of [true, false]) {
+      const reply = await client.callTool({
+        name: 'sources_list',
+        arguments: { query: 'Polling fixture', catalogOnly, limit: 1, offset: 0 },
+      });
+      const {items, ...counts} = reply.structuredContent as {items: {id: string}[]};
+      assert.deepEqual(items.map(item => item.id), [sourceId]);
+      assert.deepEqual(counts, {
+        total: 1, enabled: 0, typeCounts: { custom: 1 }, failing: 0, offset: 0, limit: 1,
+      });
+    }
     const sourceStandard = await client.callTool({
       name: 'skills_read',
       arguments: {

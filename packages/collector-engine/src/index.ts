@@ -1,5 +1,9 @@
 export { createCollectorEngine, sourceAdapterKeys } from './runner.ts';
-export type { AdapterOverride, CollectorEngine, EngineOptions } from './runner.ts';
+export type {
+  AdapterOverride,
+  CollectorEngine,
+  EngineOptions,
+} from './runner.ts';
 export { startScheduler } from './scheduler.ts';
 export { collectorContract } from './development.ts';
 export { CollectionError, sourceInputSchema } from './contracts.ts';
@@ -19,10 +23,16 @@ export type {
   CollectionRun,
   SourceSummary,
 } from './contracts.ts';
-export type { CollectionStore } from './persistence.ts';
+export type {
+  CollectionStore,
+  PlatformAdapter,
+  AdapterPublication,
+} from './persistence.ts';
 
 export {
   parseReport,
   reportParserContract,
   reportFilterContract,
 } from './report.ts';
+
+export type { SourceCatalogEntry, SourceMetrics } from './contracts.ts';

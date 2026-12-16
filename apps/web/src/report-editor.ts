@@ -1,5 +1,6 @@
 import { t } from './i18n';
 import { copyText } from './copy-text';
+import { reportHref } from './report-location';
 
 export type ReportApi = <T>(path: string, options?: RequestInit) => Promise<T>;
 export type Escape = (value: unknown) => string;
@@ -18,6 +19,51 @@ export interface EndpointCatalog {
   items: ReportEndpoint[];
 }
 export type EndpointSave = { endpoint: ReportEndpoint; token?: string };
+
+export const reportSaveRecovery = (reviewHref = '#settings/reports') =>
+  `<a class="report-save-review" data-save-review href="${reviewHref}" target="_blank" rel="noopener" hidden>${t('reports.reviewSaved')}</a><details class="report-advanced report-save-details" data-save-details hidden><summary>${t('repair.technical')}</summary><pre></pre></details>`;
+
+export function clearReportSaveError(form: HTMLFormElement) {
+  form.querySelector<HTMLElement>('[data-error]')!.textContent = '';
+  form.querySelector<HTMLElement>('[data-save-review]')!.hidden = true;
+  const details = form.querySelector<HTMLDetailsElement>(
+    '[data-save-details]',
+  )!;
+  details.hidden = true;
+  details.open = false;
+  details.querySelector('pre')!.textContent = '';
+}
+
+export function showReportSaveError(form: HTMLFormElement, failure: unknown) {
+  const error = form.querySelector<HTMLElement>('[data-error]')!;
+  const message = failure instanceof Error ? failure.message : '';
+  const code =
+    failure instanceof Error &&
+    'code' in failure &&
+    typeof failure.code === 'string'
+      ? failure.code
+      : message === 'INPUT_CONFLICT'
+        ? message
+        : '';
+  error.textContent = t(
+    code === 'INPUT_CONFLICT'
+      ? 'reports.revisionConflict'
+      : 'reports.saveFailed',
+  );
+  form.querySelector<HTMLElement>('[data-save-review]')!.hidden = false;
+  const detail =
+    code && !message.includes(code)
+      ? [code, message].filter(Boolean).join('\n')
+      : message;
+  const details = form.querySelector<HTMLDetailsElement>(
+    '[data-save-details]',
+  )!;
+  details.hidden = !detail || detail === error.textContent;
+  details.querySelector('pre')!.textContent = detail;
+  error.tabIndex = -1;
+  error.scrollIntoView({ block: 'nearest' });
+  error.focus({ preventScroll: true });
+}
 
 export function reportAddress(id: string) {
   return `${import.meta.env.REPORT_INGRESS_ORIGIN || location.origin}/report/${id}`;
@@ -80,7 +126,7 @@ export function openEndpointEditor(
           <label>${t('reports.parserHeaders')}<input name="parserHeaders" aria-label="${t('reports.parserHeaders')}" value="${escape(existing?.parserHeaders.join(', '))}" spellcheck="false"></label>
           <p class="report-muted">${t('reports.parserHeadersHint')}</p>
         </div></details>
-        <p class="report-error" role="alert" data-error></p>
+        <p class="report-error" role="alert" data-error></p>${reportSaveRecovery(reportHref(existing?.id))}
       </div><footer class="report-modal-footer">${existing ? '' : `<span class="report-muted">${t('reports.createHint')}</span>`}<button type="button" class="button secondary" data-close>${t('cancel')}</button><button type="submit" class="button primary">${t(existing ? 'report.saveEndpoint' : 'reports.create')}</button></footer>
     </form>`;
     const form = dialog.querySelector<HTMLFormElement>('form')!;
@@ -155,8 +201,7 @@ export function openEndpointEditor(
         control.disabled = true;
       });
       submit.textContent = t('reports.saving');
-      const error = dialog.querySelector<HTMLElement>('[data-error]')!;
-      error.textContent = '';
+      clearReportSaveError(form);
       try {
         result = await api<EndpointSave>(
           `/report-endpoints${existing ? '/' + existing.id : ''}`,
@@ -178,15 +223,7 @@ export function openEndpointEditor(
         );
         dialog.close();
       } catch (failure) {
-        error.textContent =
-          failure instanceof Error
-            ? failure.message === 'INPUT_CONFLICT'
-              ? t('reports.revisionConflict')
-              : failure.message
-            : t('reports.saveFailed');
-        error.tabIndex = -1;
-        error.scrollIntoView({ block: 'nearest' });
-        error.focus({ preventScroll: true });
+        showReportSaveError(form, failure);
       } finally {
         busy = false;
         controls.forEach(({ control, disabled }) => {

@@ -45,6 +45,7 @@ export {
   authDefinitionSchema,
   authEventSchema,
   authOutputSchema,
+  authRefreshSchema,
   authComputationSchema,
   authInteractionSchema,
 } from './schema.ts';

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLlmClient, type LlmMessage } from '../src/ai/llm/client.ts';
-import { proposeRepair } from '../src/ai/repair.ts';
+import { proposeRepair } from '../applications/repair/host/agent.ts';
 import { createPlatformTools, type PlatformServices } from '../src/ai/tools/index.ts';
 
 const markup = '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="sources_delete"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>';

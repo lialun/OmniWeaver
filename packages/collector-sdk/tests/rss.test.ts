@@ -32,6 +32,78 @@ test('Atom uses its source id and a missing publication date remains absent', as
   );
 });
 
+test('Atom keeps its declared abstract separate from body text without inventing an abstract', async () => {
+  const feed = (fields: string) =>
+    `<feed xmlns="http://www.w3.org/2005/Atom"><title>Fixture</title><id>feed</id><entry><id>entry</id>${fields}</entry></feed>`;
+  const [both] = await parseFeed(
+    feed(
+      '<summary type="html">&lt;p&gt;Source &amp;amp; abstract&lt;/p&gt;</summary><content type="html">&lt;p&gt;Complete body&lt;/p&gt;</content>',
+    ),
+    'https://fixture.example/feed',
+  );
+  assert.equal(both.summary, 'Source & abstract');
+  assert.equal(both.content, 'Complete body');
+  const [body] = await parseFeed(
+    feed('<content type="text">Body only</content>'),
+    'https://fixture.example/feed',
+  );
+  assert.equal(body.summary, undefined);
+  assert.equal(body.content, 'Body only');
+  const [abstract] = await parseFeed(
+    feed('<summary type="text">Abstract only</summary>'),
+    'https://fixture.example/feed',
+  );
+  assert.equal(abstract.summary, 'Abstract only');
+  assert.equal(abstract.content, undefined);
+});
+
+for (const field of ['summary', 'content'] as const) {
+  test(`RSS ${field} at the item bound is complete and oversize rejects rather than truncates`, async () => {
+    const limit = field === 'summary' ? 100_000 : 500_000;
+    const feed = (value: string) =>
+      `<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Fixture</title><item><guid>entry</guid><title>Entry</title>${field === 'summary' ? '<description>' : '<content:encoded>'}<![CDATA[${value}]]>${field === 'summary' ? '</description>' : '</content:encoded>'}</item></channel></rss>`;
+    // Preserve a complete astral code point at the boundary too.
+    const exact = 'x'.repeat(limit - 2) + '😀';
+    assert.equal(
+      (await parseFeed(feed(exact), 'https://fixture.example/feed'))[0][field],
+      exact,
+    );
+    await assert.rejects(
+      parseFeed(feed(exact + 'z'), 'https://fixture.example/feed'),
+      /RSS_ITEM_LIMIT/,
+    );
+    const capabilities = createCollectorCapabilities({
+      requestText: async () => feed(exact + 'z'),
+    });
+    await assert.rejects(
+      capabilities['rss.read'](
+        ['https://fixture.example/feed'],
+        new AbortController().signal,
+      ),
+      /RSS_ITEM_LIMIT/,
+    );
+  });
+}
+
+test('RSS markup inside CDATA cannot turn a description into an Atom body', async () => {
+  const xml = rss.replace(
+    '<p>Hello world</p>',
+    '<p>A literal <feed>example</feed></p>',
+  );
+  const [item] = await parseFeed(xml, 'https://fixture.example/feed');
+  assert.equal(item.content, undefined);
+  assert.match(item.summary ?? '', /literal.*example/);
+});
+
+test('invalid mapped feed fields remain a source parse failure rather than a generic SDK host failure', async () => {
+  const xml = rss.replace('A &amp; B', 'x'.repeat(4097));
+  const capabilities = createCollectorCapabilities({ requestText: async () => xml });
+  await assert.rejects(
+    capabilities['rss.read'](['https://fixture.example/feed'], new AbortController().signal),
+    error => error instanceof Error && error.message === 'RSS_ITEM_INVALID',
+  );
+});
+
 test('RSS authors accept plain text and Atom-style names without leaking structured metadata into the SDK', async () => {
   for (const [markup, expected] of [
     ['<author>Alex Writer</author>', 'Alex Writer'],
@@ -102,10 +174,13 @@ test('history capabilities bound and validate input, deduplicate IDs, and return
   )) as unknown as Array<Record<string, unknown>>;
   assert.deepEqual(lookupArgs, ['a', 'b']);
   assert.equal(lookup[0].externalId, 'a');
-  assert.deepEqual(await capabilities['history.excluded'](
-    [['a', 'b', 'b']],
-    new AbortController().signal,
-  ), ['b']);
+  assert.deepEqual(
+    await capabilities['history.excluded'](
+      [['a', 'b', 'b']],
+      new AbortController().signal,
+    ),
+    ['b'],
+  );
   assert.equal('id' in lookup[0], false);
   assert.equal('sourceId' in lookup[0], false);
   await capabilities['history.recent'](
@@ -204,6 +279,24 @@ test('a bounded RSS window keeps publisher order and permits declaration example
     ['0', '1'],
   );
   assert.match(entries[0].summary ?? '', /The HTML starts with/);
+});
+
+test('oversized publisher IDs get stable hashes without discarding the feed', async () => {
+  const prefix = 'x'.repeat(1024);
+  const ids = [prefix, prefix + '-first', prefix + '-second'];
+  const xml = `<rss version="2.0"><channel><title>Source</title>${ids
+    .map(
+      (id, index) =>
+        `<item><guid>${id}</guid><title>Article ${index}</title></item>`,
+    )
+    .join('')}</channel></rss>`;
+  const url = 'https://example.com/feed';
+  const entries = await parseFeed(xml, url);
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].externalId, prefix);
+  assert.match(entries[1].externalId, /^rss:sha256:[a-f0-9]{64}$/);
+  assert.notEqual(entries[1].externalId, entries[2].externalId);
+  assert.deepEqual(await parseFeed(xml, url), entries);
 });
 
 test('collection output cannot forge storage fields; structured records need no fake title or URL', () => {

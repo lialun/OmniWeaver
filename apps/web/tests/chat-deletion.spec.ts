@@ -30,7 +30,7 @@ for (const kind of ['internal_chat', 'auto_repair'] as const)
         deleted = true;
         return route.fulfill({ json: { deleted: true } });
       }
-      return route.fulfill({ json: url.pathname === '/api/overview' ? { sources: [], serverTime: new Date().toISOString() } : url.pathname === '/api/agent/conversations' ? { items: !deleted && url.searchParams.get('kind') === kind ? [summary] : [] } : url.pathname === `/api/agent/conversations/${id}` ? { ...summary, messages: [{ id: 'message', role: 'assistant', content: { uiMessage: { id: 'message', role: 'assistant', parts: [{ type: 'text', text: '待删除的完整会话内容' }] } } }] } : {} });
+      return route.fulfill({ json: (url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog') ? { sources: [], serverTime: new Date().toISOString() } : url.pathname === '/api/agent/conversations' ? { items: !deleted && url.searchParams.get('kind') === kind ? [summary] : [] } : url.pathname === `/api/agent/conversations/${id}` ? { ...summary, messages: [{ id: 'message', role: 'assistant', content: { uiMessage: { id: 'message', role: 'assistant', parts: [{ type: 'text', text: '待删除的完整会话内容' }] } } }] } : {} });
     });
     await page.goto('/'); await openNavigation(page); await page.locator('#nav-chat').click();
     await expect(page.locator('#chat-messages')).toContainText('待删除的完整会话内容');
@@ -87,8 +87,8 @@ for (const width of [1280, 390]) test(`history and repair modes have room to bro
       return route.fulfill({ json: { items: items.slice(offset, offset + limit) } });
     }
     const selected = rows.find(r => url.pathname === `/api/agent/conversations/${r.id}`);
-    if (selected) return route.fulfill({ json: { ...selected, messages: [{ role: 'assistant', content: { text: '可核对的修复正文' } }] } });
-    return route.fulfill({ json: url.pathname === '/api/overview' ? { sources: [], serverTime: now } : {} });
+    if (selected) return route.fulfill({ json: { ...selected, messages: [{ role: 'user', content: { text: '原始修复请求' } }, { role: 'assistant', content: { text: '可核对的修复正文' } }] } });
+    return route.fulfill({ json: (url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog') ? { sources: [], serverTime: now } : {} });
   });
   await page.goto('/#chat');
   if (width === 390) await expect(page.locator('#chat-history-panel')).toBeHidden();
@@ -144,7 +144,7 @@ test('deleting an inactive conversation preserves the selected transcript and dr
     const url = new URL(route.request().url());
     const summary = (id: string) => ({ id, kind: 'internal_chat', title: id === current ? '保留会话' : '删除会话', status: 'completed', updatedAt: new Date().toISOString(), messageCount: 1 });
     if (route.request().method() === 'DELETE') { deleted = true; return route.fulfill({ json: { deleted: true } }); }
-    return route.fulfill({ json: url.pathname === '/api/overview' ? { sources: [], serverTime: new Date().toISOString() } : url.pathname === '/api/agent/conversations' ? { items: url.searchParams.get('kind') === 'internal_chat' ? [summary(current), ...(!deleted ? [summary(other)] : [])] : [] } : url.pathname === `/api/agent/conversations/${current}` ? { ...summary(current), messages: [{ role: 'assistant', content: { text: '保留的正文' } }] } : {} });
+    return route.fulfill({ json: (url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog') ? { sources: [], serverTime: new Date().toISOString() } : url.pathname === '/api/agent/conversations' ? { items: url.searchParams.get('kind') === 'internal_chat' ? [summary(current), ...(!deleted ? [summary(other)] : [])] : [] } : url.pathname === `/api/agent/conversations/${current}` ? { ...summary(current), messages: [{ role: 'assistant', content: { text: '保留的正文' } }] } : {} });
   });
   await page.goto('/'); await openNavigation(page); await page.locator('#nav-chat').click();
   await expect(page.locator('#chat-messages')).toContainText('保留的正文');
@@ -170,7 +170,7 @@ test('a list response started before deletion cannot restore a removed conversat
       if (hold && url.searchParams.get('kind') === 'internal_chat') { requested = true; await gate; }
       return route.fulfill({ json: { items } });
     }
-    return route.fulfill({ json: url.pathname === '/api/overview' ? { sources: [], serverTime: new Date().toISOString() } : {} });
+    return route.fulfill({ json: (url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog') ? { sources: [], serverTime: new Date().toISOString() } : {} });
   });
   await page.goto('/'); await openNavigation(page); await page.locator('#nav-chat').click();
   await expect(page.locator(`[data-conversation="${id}"]`)).toBeVisible();

@@ -131,6 +131,10 @@ async function fixture(page: Page, running = false, capped = false) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
+    if(path==='/api/applications')return route.fulfill({json:{revision:1,items:[
+      {id:'research',state:'enabled',views:['research.list'],requires:[]},
+      {id:'collection',state:'enabled',views:['source.list'],requires:[]}
+    ],chatResults:{research_tasks_run:'discoveryRun',research_tasks_get:'discoveryTask'}}});
     if (path === '/api/research/runs/' + runId + '/cancel') {
       run.status = 'partial';
       run.errorCode = 'RESEARCH_CANCELLED';
@@ -138,7 +142,7 @@ async function fixture(page: Page, running = false, capped = false) {
     }
     if (path === '/api/settings')
       return route.fulfill({ json: { language: 'zh' } });
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return route.fulfill({ json: { sources: [], serverTime: now } });
     if (path === '/api/agent/conversations')
       return route.fulfill({
@@ -164,6 +168,7 @@ async function fixture(page: Page, running = false, capped = false) {
           purpose: 'topic',
           kind: 'internal_chat',
           status: 'completed',
+          messageCount: messages.length,
           messages,
         },
       });
@@ -458,7 +463,8 @@ test('model preflight rejection resubmits feedback in its existing conversation 
   await expect(page.locator('#chat-messages')).toContainText('规则尚未应用');
   expect(requests).toHaveLength(2);
   expect(requests[1].conversationId).toBe(conversationId);
-  expect(requests[1].retry).toBeUndefined();
+  expect(requests[1].retry).toBe(true);
+  expect(requests[1].turnId).toBe(requests[0].turnId);
   expect(requests[1].message).toBe(requests[0].message);
   expect(requests[1].researchContext).toEqual(requests[0].researchContext);
   expect(requests[1].researchContext).toMatchObject({

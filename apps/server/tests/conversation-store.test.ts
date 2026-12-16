@@ -150,12 +150,13 @@ test('repair outcome filtering uses persisted results before pagination', async 
     name: 'Repair filtering fixture', type: 'custom', url: 'https://example.com/feed', code: 'export default async () => []',
   });
   const ids = new Map<string, string>();
-  for (const status of ['needs_user', 'succeeded', 'failed', 'maintenance'] as const) {
-    const chat = await conversations.create({kind: 'auto_repair', title: status, sourceId: source.id});
-    const outcome = status === 'failed' ? 'verification_failed' : status;
+  for (const outcome of ['needs_user', 'succeeded', 'verification_failed', 'maintenance', 'model_unavailable'] as const) {
+    const status = outcome === 'verification_failed' || outcome === 'model_unavailable' ? 'failed' : outcome;
+    const chat = await conversations.create({kind: 'auto_repair', title: outcome, sourceId: source.id});
     await repairs.finish({
       id: randomUUID(), sourceId: source.id, conversationId: chat.id,
-      status, failureCode: null, failureMessage: null, diagnosis: null, model: null, committed: status === 'failed',
+      status, failureCode: null, failureMessage: null, model: null, committed: outcome === 'verification_failed',
+      diagnosis: outcome === 'model_unavailable' ? '修复失败：LLM_NOT_CONFIGURED: 请先配置 AI 模型' : null,
     });
     await conversations.finish(chat.id, status === 'failed' ? 'failed' : 'completed');
     ids.set(outcome, chat.id);

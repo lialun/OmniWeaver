@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { openNavigation } from './navigation';
+import { openNavigation, openTopicManagement } from './navigation';
 
 const first = '11111111-1111-4111-8111-111111111111';
 const second = '22222222-2222-4222-8222-222222222222';
@@ -72,7 +72,7 @@ async function fixture(
     const path = new URL(route.request().url()).pathname;
     const json = (value: unknown) => route.fulfill({ json: value });
     if (path === '/api/settings') return json({ language: 'zh' });
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return json({ sources: [], serverTime: '2026-11-29T08:00:00Z' });
     if (path === '/api/topics')
       return failed
@@ -111,11 +111,9 @@ test('opening the product goes directly into topic content without an overview o
     page.locator('[data-topic-views], #home-page, #nav-overview'),
   ).toHaveCount(0);
   await expect(
-    page.getByRole('button', { name: '编辑专题', exact: true }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole('tablist', { name: '专题导航' }).getByRole('tab'),
-  ).toHaveCount(6);
+    page.getByRole('button', { name: '修改关注内容', exact: true }),
+  ).toBeHidden();
+  await expect(page.locator('#topics-page [role="tablist"]')).toHaveCount(0);
   const list = await page.locator('#platform-topics').boundingBox();
   const tools = await page.locator('#nav-all').boundingBox();
   expect(tools!.y).toBeGreaterThan(list!.y + list!.height);
@@ -177,20 +175,22 @@ test('topic management has a clear return to content and retains the chosen view
 }) => {
   await fixture(page);
   await page.goto('/#topic/' + first + '?view=all');
-  await page.getByRole('tab', { name: '工作流', exact: true }).click();
-  await expect(page.getByRole('tablist', { name: '专题导航' })).toBeVisible();
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
+  await openTopicManagement(page);
+  await expect(
+    page.getByRole('heading', { name: '关注内容', exact: true }),
+  ).toBeVisible();
+  await expect(page.locator('#topic-management [role=tablist]')).toHaveCount(1);
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容', exact: true }).click();
   await expect(page.getByLabel('专题名称')).toHaveValue('技术观察');
   await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.getByRole('tab', { name: '内容', exact: true }).click();
+  await page.getByRole('button', { name: '返回内容', exact: true }).click();
   await expect(page.locator('.reader-card')).toHaveCount(4);
   await expect(page.locator('[data-result-view="all"]')).toHaveAttribute(
     'aria-pressed',
     'true',
   );
-  await expect(
-    page.getByRole('tab', { name: '内容', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('#topic-management')).toBeHidden();
 });
 
 test('quick find prioritizes topics and returns to the original page through browser history', async ({
@@ -261,8 +261,11 @@ for (const width of [320, 390, 768, 1440]) {
       '产品设计',
     );
     await expect(page.locator('.platform-navigation-drawer')).not.toBeVisible();
-    await page.getByRole('tab', { name: '概览', exact: true }).click();
-    await page.getByRole('tab', { name: '内容', exact: true }).click();
+    await openTopicManagement(page);
+    await expect(
+      page.getByRole('heading', { name: '关注内容', exact: true }),
+    ).toBeVisible();
+    await page.getByRole('button', { name: '返回内容', exact: true }).click();
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -272,10 +275,12 @@ for (const width of [320, 390, 768, 1440]) {
     await expect(
       page.getByRole('link', { name: '稍后阅读', exact: true }),
     ).toHaveCount(0);
-    if (width === 1440)
+    if (width === 1440) {
+      await page.locator('.topic-workspace-heading h1').click();
       await page.screenshot({
         path: testInfo.outputPath('topic-reading-desktop.png'),
         fullPage: true,
       });
+    }
   });
 }

@@ -1,6 +1,9 @@
 import { t, activeLanguage } from './i18n';
+import { workspaceHref } from './workspace-location';
+import { reportHref, reportLocation, type ReportTab } from './report-location';
 import type {
   Source,
+  SourceCatalogEntry,
   SourceSummary,
 } from '@omniweaver/collector-engine/contracts';
 import {
@@ -11,6 +14,9 @@ import {
   copyReportAddress,
   confirmReportAction,
   tokenMarkup,
+  reportSaveRecovery,
+  clearReportSaveError,
+  showReportSaveError,
 } from './report-editor';
 import type {
   ReportApi,
@@ -29,13 +35,24 @@ const status = (enabled: boolean) =>
   `<span class="report-badge ${enabled ? 'is-active' : ''}"><i></i>${t(enabled ? 'reports.active' : 'reports.paused')}</span>`;
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : t('reports.loadFailed');
+const parserConfiguration = (item: ReportEndpoint) =>
+  JSON.stringify([item.code, item.mode, item.parserHeaders]);
+interface ParserSample {
+  configuration: string;
+  shape: string;
+  intro: Element;
+  form: HTMLFormElement;
+  fields: Map<string, string | boolean>;
+  headers: Map<string, string>;
+  request?: AbortController;
+}
 interface Receipt {
   id: string;
   status: string;
   attempts: number;
   error: string | null;
   retry_scheduled: boolean;
-  next_attempt_at: string;
+  next_attempt_at: string | null;
   received_at: string;
   delivered: number | string;
   parsed_count: number | null;
@@ -75,7 +92,7 @@ function receiptRow(receipt: Receipt, e: Escape) {
     <td><span class="report-receipt-status is-${e(receipt.status)}">${t('reports.status.' + receipt.status)}</span>
       <small>${e(receipt.parsed_count == null ? t('reports.countUnknown') : t('reports.parsedCount', { count: receipt.parsed_count }))}</small>
       ${receipt.error ? `<small>${e(receipt.error)}</small>` : ''}
-      ${receipt.retry_scheduled ? `<small>${e(t('reports.nextRetry', { time: formatTime(receipt.next_attempt_at) }))}</small>` : ''}</td>
+      ${receipt.retry_scheduled && receipt.next_attempt_at ? `<small>${e(t('reports.nextRetry', { time: formatTime(receipt.next_attempt_at) }))}</small>` : ''}</td>
     <td>${e(receipt.delivered)} ${t('reports.sourcesUnit')}${deliveries}</td>
     <td>${receipt.status === 'failed' ? `<button class="button secondary" data-retry="${e(receipt.id)}">${t('report.retry')}</button>` : ''}
       ${['failed', 'succeeded'].includes(receipt.status) ? `<button class="button secondary" data-reprocess="${e(receipt.id)}" title="${t('reports.reprocessHint')}">${t('reports.reprocess')}</button>` : ''}</td>
@@ -84,50 +101,185 @@ function receiptRow(receipt: Receipt, e: Escape) {
 
 export class ReportWorkspace {
   private catalog: EndpointCatalog = { items: [] };
-  private sources: SourceSummary[] = [];
+  private sources: Pick<SourceSummary, 'id' | 'name' | 'enabled' | 'report'>[] =
+    [];
   private selected?: string;
-  private tab: 'overview' | 'receipts' | 'test' = 'overview';
+  private renderedRevision?: number;
+  private tab: ReportTab = 'overview';
   private loaded = false;
+  private loading?: Promise<void>;
+  private sourceReturnFocus?: HTMLAnchorElement;
   private generation = 0;
-  private samples = new Map<
-    string,
-    {
-      revision: number;
-      intro: Element;
-      form: HTMLFormElement;
-    }
-  >();
+  private samples = new Map<string, ParserSample>();
   constructor(
     private root: HTMLElement,
     private api: ReportApi,
     private reload: () => Promise<unknown>,
     private escape: Escape,
-  ) {}
+  ) {
+    root.addEventListener('click', (event) => {
+      if (
+        !(event.target instanceof Element) ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.altKey
+      )
+        return;
+      const link = event.target.closest<HTMLAnchorElement>(
+        '.report-linked-list a',
+      );
+      if (!link) return;
+      link.focus({ preventScroll: true });
+      this.sourceReturnFocus = link;
+    });
+  }
 
   async show() {
-    if (this.loaded) return;
+    if (!this.loaded) {
+      this.loading ??= this.load().finally(() => {
+        this.loading = undefined;
+      });
+      await this.loading;
+    }
+    if (this.loaded) {
+      this.route();
+      const active = document.activeElement;
+      if (
+        this.sourceReturnFocus?.isConnected &&
+        (active === document.body ||
+          active === this.root.closest('main') ||
+          (active instanceof HTMLElement && !active.checkVisibility()))
+      )
+        this.focus(this.sourceReturnFocus);
+      this.sourceReturnFocus = undefined;
+    }
+  }
+  rememberSource(id: string) {
+    if (!this.root.checkVisibility()) return;
+    this.sourceReturnFocus = [
+      ...this.root.querySelectorAll<HTMLAnchorElement>('.report-linked-list a'),
+    ].find((link) => link.hash === workspaceHref('sources', id));
+  }
+  private async load() {
     this.root.innerHTML = `<p class="report-empty" role="status">${t('data.loading')}</p>`;
     try {
       const [catalog, sources] = await Promise.all([
         this.api<EndpointCatalog>('/report-endpoints'),
-        this.api<SourceSummary[]>('/sources'),
+        this.api<{ sources: SourceCatalogEntry[] }>('/sources/catalog'),
       ]);
-      if (!Array.isArray(catalog.items) || !Array.isArray(sources))
+      if (!Array.isArray(catalog.items) || !Array.isArray(sources.sources))
         throw new Error(t('reports.loadFailed'));
       this.catalog = catalog;
       for (const id of this.samples.keys())
         if (!catalog.items.some((item) => item.id === id))
-          this.samples.delete(id);
-      this.sources = sources;
+          this.removeSample(id);
+      for (const item of catalog.items) this.updateSample(item);
+      this.sources = sources.sources;
       this.loaded = true;
-      this.list();
     } catch (failure) {
       this.loaded = false;
-      this.root.innerHTML = `<div class="report-empty"><p role="alert">${this.escape(errorText(failure))}</p><button class="button secondary" data-reload>${t('reports.refresh')}</button></div>`;
+      const code = failure instanceof Error && 'code' in failure
+        ? String(failure.code)
+        : errorText(failure);
+      const diagnostic = /^[A-Z][A-Z0-9_]{1,79}$/.test(code)
+        ? `<details><summary>${t('reports.errorDetails')}</summary><code>${this.escape(code)}</code></details>`
+        : '';
+      this.root.innerHTML = `<div class="report-empty"><div role="alert"><p>${t('reports.loadFailed')}</p><p>${t('reports.loadRecovery')}</p>${diagnostic}</div><button class="button secondary" data-reload>${t('reports.refresh')}</button></div>`;
       this.root
         .querySelector('[data-reload]')!
         .addEventListener('click', () => void this.show());
     }
+  }
+  private address(id?: string, tab: ReportTab = 'overview', replace = false) {
+    const href = reportHref(id, tab);
+    if (location.hash !== href)
+      history[replace ? 'replaceState' : 'pushState'](null, '', href);
+  }
+  private owns(id?: string) {
+    const target = reportLocation();
+    return (
+      target &&
+      target.endpointId === id &&
+      this.selected === id &&
+      this.root.checkVisibility()
+    );
+  }
+  private route() {
+    const target = reportLocation();
+    if (!target) return;
+    const item = this.catalog.items.find(
+      (item) => item.id === target.endpointId,
+    );
+    if (!target.endpointId) {
+      if (this.selected || !this.root.querySelector('[data-reload-list]'))
+        this.list(false);
+    } else if (!item) {
+      this.selected = target.endpointId;
+      this.generation++;
+      this.root.innerHTML = `<div class="report-empty"><h2>${t('reports.unavailableTitle')}</h2><p role="alert">${t('reports.unavailableHint')}</p><button class="button secondary" data-reload>${t('reports.refresh')}</button><button class="button secondary" data-back>${t('reports.allEndpoints')}</button></div>`;
+      this.root
+        .querySelector('[data-reload]')!
+        .addEventListener('click', () => {
+          this.loaded = false;
+          void this.show();
+        });
+      this.root
+        .querySelector('[data-back]')!
+        .addEventListener('click', () => this.list());
+      this.focus(this.root.querySelector<HTMLElement>('h2')!);
+    } else if (
+      this.selected !== target.endpointId ||
+      !this.root.querySelector('[data-tab]') ||
+      this.renderedRevision !== item.revision
+    ) {
+      this.detail(target.endpointId, undefined, false, false, target.tab);
+    } else if (this.tab !== target.tab) {
+      const tab = this.root.querySelector<HTMLButtonElement>(
+        `[data-tab=${target.tab}]`,
+      )!;
+      const ownsFocus =
+        document.activeElement === document.body ||
+        this.root.contains(document.activeElement);
+      tab.click();
+      if (ownsFocus) this.focus(tab);
+    }
+  }
+  private focus(target: HTMLElement) {
+    const active = document.activeElement;
+    if (
+      !this.root.checkVisibility() ||
+      (active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== this.root.closest('main') &&
+        active.checkVisibility() &&
+        !this.root.contains(active))
+    )
+      return;
+    if (target.matches('h2')) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'nearest' });
+  }
+  private removeSample(id: string) {
+    this.samples.get(id)?.request?.abort();
+    this.samples.delete(id);
+  }
+  private updateSample(item: ReportEndpoint) {
+    const sample = this.samples.get(item.id);
+    const configuration = parserConfiguration(item);
+    if (sample && sample.configuration !== configuration) {
+      sample.request?.abort();
+      sample.configuration = configuration;
+      sample.form.querySelector<HTMLElement>('pre')!.hidden = true;
+      sample.form.querySelector('pre')!.textContent = '';
+      sample.form.querySelector('[data-test-error]')!.textContent = '';
+      const status = sample.form.querySelector<HTMLElement>(
+        '[data-sample-status]',
+      )!;
+      status.textContent = t('reports.parserChanged');
+      status.hidden = false;
+    }
+    return sample;
   }
   private bound(id: string) {
     return this.sources.filter((s) => s.report?.endpointId === id);
@@ -143,19 +295,23 @@ export class ReportWorkspace {
     try {
       await run();
     } catch (failure) {
-      this.notice(errorText(failure));
+      if (button.isConnected && this.root.checkVisibility())
+        this.notice(errorText(failure));
     } finally {
       button.disabled = false;
     }
   }
-  private list() {
+  private list(updateAddress = true, replace = false) {
+    const previous = this.selected;
+    if (updateAddress) this.address(undefined, 'overview', replace);
     this.selected = undefined;
     this.generation++;
     const e = this.escape;
+    const flow = `<div class="report-flow"><span><b>1</b>${t('reports.flowCreate')}</span><span aria-hidden="true">→</span><span><b>2</b>${t('reports.flowConnect')}</span><span aria-hidden="true">→</span><span><b>3</b>${t('reports.flowSource')}</span></div>`;
     this.root.innerHTML = `<header class="report-page-head"><div><h2>${t('report.endpoints')}</h2><p>${t('reports.pageHint')}</p></div><div class="report-header-actions"><button class="report-icon-button" data-reload-list aria-label="${t('reports.refresh')}" title="${t('reports.refresh')}">${reportIcon('<path d="M20 7v5h-5M4 17v-5h5M6 6a8 8 0 0 1 14 5M4 13a8 8 0 0 0 14 5"/>')}</button>${this.catalog.items.length ? `<button class="button primary" data-create>${plus()}${t('reports.create')}</button>` : ''}</div></header>
       <p class="report-error" role="alert" data-notice></p>
-      ${this.catalog.items.length ? `<div class="report-list">${this.catalog.items.map((item) => `<article class="report-list-row"><div class="report-list-icon">${ingressIcon()}</div><div class="report-list-main"><button class="report-name" data-open="${item.id}">${e(item.name)}</button><p>${e(item.description || t('reports.noDescription'))}</p><span class="report-muted">${t('reports.boundCount', { count: this.bound(item.id).length })} <span aria-hidden="true">·</span> ${e(this.authLabel(item))}</span><div class="report-list-url"><span>${item.mode === 'dynamic' ? 'HTTP' : 'POST'}</span><code>${e(reportAddress(item.id))}</code></div></div>${status(item.enabled)}<button class="button secondary" data-list-copy="${item.id}">${copy()}${t('reports.copyAddress')}</button><button class="report-icon-button" data-open="${item.id}" aria-label="${e(t('reports.openNamed', { name: item.name }))}">${reportIcon('<path d="m9 5 7 7-7 7"/>')}</button></article>`).join('')}</div>` : `<div class="report-empty"><div class="report-empty-icon">${ingressIcon()}</div><h3>${t('reports.emptyTitle')}</h3><p>${t('reports.emptyHint')}</p><button class="button primary" data-create>${plus()}${t('reports.create')}</button></div>`}
-      <div class="report-flow"><span><b>1</b>${t('reports.flowCreate')}</span><span>→</span><span><b>2</b>${t('reports.flowConnect')}</span><span>→</span><span><b>3</b>${t('reports.flowSource')}</span></div>`;
+      ${this.catalog.items.length ? `<div class="report-list">${this.catalog.items.map((item) => `<article class="report-list-row"><div class="report-list-icon">${ingressIcon()}</div><div class="report-list-main"><button class="report-name" data-open="${item.id}">${e(item.name)}</button><p>${e(item.description || t('reports.noDescription'))}</p><span class="report-muted">${t('reports.boundCount', { count: this.bound(item.id).length })} <span aria-hidden="true">·</span> ${e(this.authLabel(item))}</span><div class="report-list-url"><span>${item.mode === 'dynamic' ? 'HTTP' : 'POST'}</span><code>${e(reportAddress(item.id))}</code></div></div>${status(item.enabled)}<button class="button secondary" data-list-copy="${item.id}">${copy()}${t('reports.copyAddress')}</button></article>`).join('')}</div>` : `<div class="report-empty"><div class="report-empty-icon">${ingressIcon()}</div><h3>${t('reports.emptyTitle')}</h3><p>${t('reports.emptyHint')}</p><button class="button primary" data-create>${plus()}${t('reports.create')}</button></div>`}
+      ${this.catalog.items.length ? `<details class="report-setup-guide"><summary>${t('reports.setupGuide')}</summary>${flow}</details>` : flow}`;
     this.root
       .querySelector('[data-reload-list]')!
       .addEventListener('click', () => {
@@ -176,7 +332,9 @@ export class ReportWorkspace {
               );
               if (!saved) return;
               this.catalog.items.push(saved.endpoint);
-              this.detail(saved.endpoint.id, saved.token, true);
+              if (this.owns())
+                this.detail(saved.endpoint.id, saved.token, true);
+              else this.loaded = false;
             }),
         ),
       );
@@ -194,9 +352,16 @@ export class ReportWorkspace {
     this.root
       .querySelectorAll<HTMLButtonElement>('[data-open]')
       .forEach((button) =>
-        button.addEventListener('click', () =>
-          this.detail(button.dataset.open!),
-        ),
+        button.addEventListener('click', () => {
+          button.focus({ preventScroll: true });
+          this.detail(button.dataset.open!);
+        }),
+      );
+    if (previous)
+      this.focus(
+        [...this.root.querySelectorAll<HTMLButtonElement>('[data-open]')].find(
+          (button) => button.dataset.open === previous,
+        ) ?? this.root.querySelector<HTMLElement>('h2')!,
       );
   }
   private authLabel(item: ReportEndpoint) {
@@ -206,10 +371,22 @@ export class ReportWorkspace {
         ? 'HMAC-SHA1'
         : 'Bearer Token';
   }
-  private detail(id: string, token?: string, created = false) {
+  private detail(
+    id: string,
+    token?: string,
+    created = false,
+    updateAddress = true,
+    tab: ReportTab = 'overview',
+  ) {
+    const active =
+      this.selected === id && this.root.contains(document.activeElement)
+        ? (document.activeElement as HTMLElement)
+        : undefined;
     const item = this.catalog.items.find((item) => item.id === id)!;
+    this.renderedRevision = item.revision;
     this.selected = id;
-    this.tab = 'overview';
+    this.tab = tab;
+    if (updateAddress) this.address(id, tab);
     this.generation++;
     const e = this.escape;
     this.root.innerHTML = `<button class="report-back" data-back>${back()}${t('reports.allEndpoints')}</button>
@@ -217,6 +394,7 @@ export class ReportWorkspace {
       ${created ? `<p class="report-success" role="status">${t('reports.createdHint')}</p>` : ''}
       ${tokenMarkup(token, e)}
       <p class="report-error" role="alert" data-notice></p>
+      <p class="report-success" role="status" data-source-saved hidden></p>
       <nav class="report-tabs" role="tablist" aria-label="${t('reports.endpointSections')}">${(['overview', 'receipts', 'test'] as const).map((tab) => `<button role="tab" id="report-tab-${tab}" aria-controls="report-content" aria-selected="${tab === 'overview'}" tabindex="${tab === 'overview' ? 0 : -1}" data-tab="${tab}">${t('reports.tab.' + tab)}</button>`).join('')}</nav><section id="report-content" role="tabpanel" aria-labelledby="report-tab-overview"></section>`;
     this.root
       .querySelector('[data-back]')!
@@ -233,8 +411,8 @@ export class ReportWorkspace {
           );
           if (saved) {
             Object.assign(item, saved.endpoint);
-            this.samples.delete(id);
-            this.detail(id, saved.token);
+            if (this.owns(id))
+              this.detail(id, saved.token, false, true, this.tab);
           }
         }),
     );
@@ -250,11 +428,12 @@ export class ReportWorkspace {
                 `/report-endpoints/${id}`,
                 {
                   method: 'PATCH',
-                  body: JSON.stringify({ enabled: !item.enabled }),
+                  body: JSON.stringify({ enabled: !item.enabled,expectedRevision:item.revision }),
                 },
               );
               Object.assign(item, endpoint);
-              this.detail(id);
+              if (this.owns(id))
+                this.detail(id, undefined, false, true, this.tab);
             },
           ),
       );
@@ -263,6 +442,7 @@ export class ReportWorkspace {
     ];
     const selectTab = (button: HTMLButtonElement) => {
       this.tab = button.dataset.tab as typeof this.tab;
+      this.address(id, this.tab);
       tabs.forEach((tab) => {
         tab.setAttribute('aria-selected', String(tab === button));
         tab.tabIndex = tab === button ? 0 : -1;
@@ -291,17 +471,27 @@ export class ReportWorkspace {
         selectTab(tabs[next]);
       });
     });
-    this.content(item);
+    if (tab !== 'overview')
+      selectTab(
+        this.root.querySelector<HTMLButtonElement>(`[data-tab=${tab}]`)!,
+      );
+    else this.content(item);
+    this.focus(
+      active?.isConnected
+        ? active
+        : this.root.querySelector<HTMLElement>('h2')!,
+    );
   }
   private content(item: ReportEndpoint) {
     const generation = ++this.generation;
+    const cached = this.updateSample(item);
     const area = this.root.querySelector<HTMLElement>('#report-content')!;
     const e = this.escape;
     if (this.tab === 'overview') {
       const sources = this.bound(item.id);
       area.innerHTML = `<div class="report-address-card"><div class="report-section-title"><div><span class="report-eyebrow">${t('reports.senderSetup')}</span><h3>${t('reports.reportAddress')}</h3></div><button class="button primary" data-copy>${copy()}${t('reports.copyAddress')}</button></div><div class="report-url"><span>${item.mode === 'dynamic' ? 'HTTP' : 'POST'}</span><code>${e(reportAddress(item.id))}</code></div><p class="report-muted">${t(item.mode === 'dynamic' ? 'reports.modeDynamic' : 'reports.modeAsync')}</p><p class="report-muted">${t(item.authMode === 'none' ? 'reports.senderHint' : item.authMode === 'hmac-sha1' ? 'reports.senderHmac' : 'reports.senderBearer')}</p></div>
         <section class="report-source-section"><div class="report-section-title"><div><h3>${t('reports.linkedSources')} <span class="report-count">${sources.length}</span></h3><p>${t('reports.sourcesHint')}</p></div><button class="button secondary" data-add-source>${plus()}${t('reports.addSource')}</button></div>
-        ${sources.length ? `<div class="report-linked-list">${sources.map((source) => `<div><span>${e(source.name)}</span><span class="report-muted">${t(source.enabled ? 'reports.deliveryOn' : 'reports.deliveryOff')}</span></div>`).join('')}</div>` : `<div class="report-source-empty"><strong>${t('reports.noSources')}</strong><p>${t('reports.noSourcesHint')}</p></div>`}</section>
+        ${sources.length ? `<div class="report-linked-list">${sources.map((source) => `<div><a href="${workspaceHref('sources', source.id)}">${e(source.name)}</a><span class="report-muted">${t(source.enabled ? 'reports.deliveryOn' : 'reports.deliveryOff')}</span></div>`).join('')}</div>` : `<div class="report-source-empty"><strong>${t('reports.noSources')}</strong><p>${t('reports.noSourcesHint')}</p></div>`}</section>
         <details class="report-danger"><summary>${t('reports.moreActions')}</summary><div><p>${t('reports.deleteHint')}</p><button class="button danger-outline" data-delete>${t('report.deleteEndpoint')}</button>${item.authMode !== 'none' ? `<button class="button secondary" data-rotate>${t('report.rotateToken')}</button>` : ''}</div></details>`;
       const copyButton = area.querySelector<HTMLButtonElement>('[data-copy]')!;
       copyButton.addEventListener(
@@ -334,12 +524,18 @@ export class ReportWorkspace {
                 return;
               await this.api(`/report-endpoints/${item.id}`, {
                 method: 'DELETE',
+                body:JSON.stringify({expectedRevision:item.revision}),
               });
               this.catalog.items = this.catalog.items.filter(
                 (endpoint) => endpoint.id !== item.id,
               );
-              this.samples.delete(item.id);
-              this.list();
+              this.removeSample(item.id);
+              if (this.owns(item.id)) this.list(true, true);
+              else {
+                this.loaded = false;
+                const target = reportLocation();
+                if (target && !target.endpointId) void this.show();
+              }
             },
           ),
       );
@@ -358,11 +554,13 @@ export class ReportWorkspace {
                 ))
               )
                 return;
-              const saved = await this.api<{ token: string }>(
+              const saved = await this.api<{ token: string; revision:number }>(
                 `/report-endpoints/${item.id}/token`,
-                { method: 'POST' },
+                { method: 'POST',body:JSON.stringify({expectedRevision:item.revision}) },
               );
-              this.detail(item.id, saved.token);
+              item.revision=saved.revision;
+              if (this.owns(item.id))
+                this.detail(item.id, saved.token, false, true, this.tab);
             },
           ),
       );
@@ -419,23 +617,73 @@ export class ReportWorkspace {
         if (generation === this.generation) this.notice(errorText(error));
       });
     } else {
-      const cached = this.samples.get(item.id);
-      if (cached?.revision === item.revision) {
+      const configuration = parserConfiguration(item);
+      const shape = JSON.stringify([item.mode, item.parserHeaders]);
+      if (cached?.shape === shape) {
         area.replaceChildren(cached.intro, cached.form);
         return;
       }
+      const fields = cached?.fields ?? new Map<string, string | boolean>();
+      const headers = cached?.headers ?? new Map<string, string>();
+      cached?.form
+        .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+          'input[name],textarea[name]',
+        )
+        .forEach((control) => {
+          fields.set(
+            control.name,
+            control instanceof HTMLInputElement && control.type === 'checkbox'
+              ? control.checked
+              : control.value,
+          );
+        });
+      cached?.form
+        .querySelectorAll<HTMLInputElement>('[data-sample-header]')
+        .forEach((control) => {
+          headers.set(
+            control.dataset.sampleHeader!.toLowerCase(),
+            control.value,
+          );
+        });
       area.innerHTML = `<div class="report-test-intro"><h3>${t('reports.tab.test')}</h3><p>${t('reports.testHint')}</p></div><form class="report-test-form report-form">
+        <p class="report-muted" role="status" data-sample-status ${cached ? '' : 'hidden'}>${cached ? t('reports.parserChanged') : ''}</p>
         ${item.mode === 'dynamic' ? `<label>${t('reports.method')}<input name="method" value="POST" maxlength="24" spellcheck="false"></label><label>${t('reports.query')}<input name="queryString" maxlength="8192" spellcheck="false"></label><label>Content-Encoding<input name="contentEncoding" maxlength="256" spellcheck="false"></label><label class="report-check"><input type="checkbox" name="binary">${t('reports.sampleBase64')}</label>` : ''}
         <label>Content-Type<input name="contentType" value="application/json" maxlength="256" spellcheck="false"></label>
         ${item.parserHeaders.map((name) => `<label>${e(name)}<input data-sample-header="${e(name)}" maxlength="1024" spellcheck="false"></label>`).join('')}
         <label>${t('report.sample')}<textarea class="report-code" name="sample" rows="9" spellcheck="false" placeholder="${e('{"id":"event-1","message":"Build complete"}')}"></textarea></label>
         <div><button class="button primary" type="submit">${t('reports.runTest')}</button></div><p role="alert" class="report-error" data-test-error></p><pre class="report-test-result" aria-live="polite" hidden></pre></form>`;
       const form = area.querySelector<HTMLFormElement>('form')!;
-      this.samples.set(item.id, {
-        revision: item.revision,
+      form
+        .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+          'input[name],textarea[name]',
+        )
+        .forEach((control) => {
+          const value = fields.get(control.name);
+          if (
+            control instanceof HTMLInputElement &&
+            control.type === 'checkbox' &&
+            typeof value === 'boolean'
+          )
+            control.checked = value;
+          else if (typeof value === 'string') control.value = value;
+        });
+      form
+        .querySelectorAll<HTMLInputElement>('[data-sample-header]')
+        .forEach((control) => {
+          const value = headers.get(
+            control.dataset.sampleHeader!.toLowerCase(),
+          );
+          if (value !== undefined) control.value = value;
+        });
+      const sample: ParserSample = {
+        configuration,
+        shape,
         intro: area.firstElementChild!,
         form,
-      });
+        fields,
+        headers,
+      };
+      this.samples.set(item.id, sample);
       form.addEventListener('input', () => {
         form.querySelector<HTMLElement>('pre')!.hidden = true;
         form.querySelector('[data-test-error]')!.textContent = '';
@@ -444,8 +692,20 @@ export class ReportWorkspace {
         event.preventDefault();
         const button = form.querySelector<HTMLButtonElement>('[type=submit]')!;
         void this.action(button, async () => {
+          const request = new AbortController();
+          sample.request = request;
+          const configuration = sample.configuration;
+          const ownsResult = () =>
+            !request.signal.aborted &&
+            this.samples.get(item.id) === sample &&
+            sample.configuration === configuration;
           const error = form.querySelector<HTMLElement>('[data-test-error]')!;
           const output = form.querySelector<HTMLElement>('pre')!;
+          const status = form.querySelector<HTMLElement>(
+            '[data-sample-status]',
+          )!;
+          status.hidden = true;
+          status.textContent = '';
           error.textContent = '';
           output.hidden = true;
           const controls = [
@@ -473,6 +733,7 @@ export class ReportWorkspace {
               `/report-endpoints/${item.id}/sample?input=request`,
               {
                 method: 'POST',
+                signal: request.signal,
                 body: JSON.stringify({
                   ...(fields.has('binary')
                     ? { bodyBase64: fields.get('sample') }
@@ -494,14 +755,17 @@ export class ReportWorkspace {
                 }),
               },
             );
+            if (!ownsResult()) return;
             output.textContent = JSON.stringify(parsed, null, 2);
             output.hidden = false;
           } catch (failure) {
+            if (!ownsResult()) return;
             error.textContent =
               errorText(failure) === 'INVALID_JSON'
                 ? t('reports.invalidJson')
                 : errorText(failure);
           } finally {
+            if (sample.request === request) sample.request = undefined;
             controls.forEach(
               (control, index) => (control.disabled = disabled[index]),
             );
@@ -513,19 +777,30 @@ export class ReportWorkspace {
     }
   }
   private async addSource(item: ReportEndpoint) {
+    let saved: Source | undefined;
     try {
-      const saved = await openReportDialog(
-        this.api,
-        this.reload,
-        this.escape,
-        undefined,
-        item.id,
-      );
+      saved = await openReportDialog(this.api, this.escape, undefined, item.id);
       if (!saved) return;
-      this.sources = await this.api<SourceSummary[]>('/sources');
-      if (this.selected === item.id) this.detail(item.id);
+      this.sources = [
+        ...this.sources.filter((source) => source.id !== saved!.id),
+        saved,
+      ];
+      if (this.owns(item.id)) {
+        this.detail(item.id, undefined, false, true, this.tab);
+        const message = this.root.querySelector<HTMLElement>(
+          '[data-source-saved]',
+        )!;
+        message.textContent = t('reports.sourceSaved', { name: saved.name });
+        message.hidden = false;
+      }
+      await this.reload();
     } catch (failure) {
-      this.notice(errorText(failure));
+      if (this.owns(item.id))
+        this.notice(
+          saved
+            ? t('reports.sourceSavedRefreshFailed', { name: saved.name })
+            : errorText(failure),
+        );
     }
   }
 }
@@ -533,18 +808,17 @@ export class ReportWorkspace {
 // Source creation handles source identity and filtering; endpoint editing has its own compact dialog.
 export function openReportDialog(
   api: ReportApi,
-  reload: () => Promise<unknown>,
   escape: Escape,
   sourceId?: string,
   endpointId?: string,
-): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
+): Promise<Source | undefined> {
+  return new Promise<Source | undefined>((resolve) => {
     const dialog = document.createElement('dialog');
     dialog.className = 'report-modal report-source-editor';
     dialog.setAttribute('aria-labelledby', 'report-source-heading');
     const trigger = document.activeElement as HTMLElement | null;
     const reads = new AbortController();
-    let saved = false;
+    let saved: Source | undefined;
     let closeDialog = async () => dialog.close();
     dialog.addEventListener('click', (event) => {
       if ((event.target as Element).closest('[data-close]')) void closeDialog();
@@ -558,9 +832,11 @@ export function openReportDialog(
       () => {
         reads.abort();
         dialog.querySelector('form')?.reset();
+        const ownsFocus =
+          document.activeElement === document.body ||
+          dialog.contains(document.activeElement);
         dialog.remove();
-        if (trigger?.isConnected) trigger.focus();
-        if (saved) void reload();
+        if (ownsFocus && trigger?.isConnected) trigger.focus();
         resolve(saved);
       },
       { once: true },
@@ -576,7 +852,7 @@ export function openReportDialog(
       <div data-endpoint-summary class="report-muted"></div>
       <div class="report-source-address" data-source-address hidden><div class="report-section-title"><strong>${t('reports.reportAddress')}</strong><button class="button secondary" type="button" data-copy-source>${copy()}${t('reports.copyAddress')}</button></div><code data-source-url></code></div><div data-token></div>
       <details class="report-advanced" ${source?.report?.filterCode ? 'open' : ''}><summary>${t('reports.sourceFilter')}</summary><div><p class="report-muted">${t('reports.sourceFilterHint')}</p><label>${t('reports.filterCode')}<textarea aria-label="${t('reports.filterCode')}" class="report-code" name="filterCode" rows="5" spellcheck="false" placeholder="export default (item: any) => item.extra?.environment === 'production';">${escape(source?.report?.filterCode)}</textarea></label></div></details>
-      <label class="report-check"><input name="enabled" type="checkbox" ${source?.enabled === false ? '' : 'checked'}>${t('report.enabled')}</label><p class="report-error" role="alert" data-error></p>
+      <label class="report-check"><input name="enabled" type="checkbox" ${source?.enabled === false ? '' : 'checked'}>${t('report.enabled')}</label><p class="report-error" role="alert" data-error></p>${reportSaveRecovery(workspaceHref('sources', source?.id))}
       ${!source ? `<details class="report-advanced"><summary>${t('retention.period')}</summary><select name="retention" aria-label="${t('retention.period')}"><option value="inherit">${t('retention.inheritDefault')}</option><option value="0">${t('retention.forever')}</option><option value="30">${t('retention.days', { days: 30 })}</option><option value="90">${t('retention.days', { days: 90 })}</option><option value="180">${t('retention.days', { days: 180 })}</option><option value="365">${t('retention.days', { days: 365 })}</option></select></details>` : ''}
       </div><footer class="report-modal-footer"><button type="button" class="button secondary" data-close>${t('cancel')}</button><button class="button primary" type="submit">${t('report.saveSource')}</button></footer></form>`;
       const form = dialog.querySelector<HTMLFormElement>('form')!;
@@ -731,10 +1007,20 @@ export function openReportDialog(
         } finally {
           catalogLoading = false;
           syncControls();
-          if (restoreFocus && catalogLoaded && dialog.open) select.focus();
+          if (
+            restoreFocus &&
+            catalogLoaded &&
+            dialog.open &&
+            (document.activeElement === retry ||
+              document.activeElement === document.body)
+          )
+            select.focus();
         }
       };
-      retry.addEventListener('click', () => void loadCatalog());
+      retry.addEventListener('click', () => {
+        retry.focus({ preventScroll: true });
+        void loadCatalog();
+      });
       dialog
         .querySelector<HTMLButtonElement>('[data-new-endpoint]')!
         .addEventListener('click', async (event) => {
@@ -773,39 +1059,38 @@ export function openReportDialog(
           control.disabled = true;
         });
         button.textContent = t('reports.saving');
-        const error = dialog.querySelector<HTMLElement>('[data-error]')!;
-        error.textContent = '';
+        clearReportSaveError(form);
         try {
-          await api(`/sources${source ? '/' + source.id : ''}`, {
-            method: source ? 'PUT' : 'POST',
-            body: JSON.stringify({
-              name: field('name').value,
-              description: field('description').value,
-              contentKind: field('contentKind').value,
-              type: 'report',
-              enabled: field('enabled').checked,
-              ...(!source
-                ? {
-                    retentionDays:
-                      field('retention').value === 'inherit'
-                        ? null
-                        : Number(field('retention').value),
-                  }
-                : {}),
-              report: {
-                endpointId: select.value,
-                filterCode: field('filterCode').value,
-              },
-            }),
-          });
-          saved = true;
+          saved = await api<Source>(
+            `/sources${source ? '/' + source.id : ''}`,
+            {
+              method: source ? 'PUT' : 'POST',
+              ...(source && { headers: { 'if-match': JSON.stringify(source.updatedAt) } }),
+              body: JSON.stringify({
+                name: field('name').value,
+                description: field('description').value,
+                contentKind: field('contentKind').value,
+                type: 'report',
+                enabled: field('enabled').checked,
+                ...(!source
+                  ? {
+                      retentionDays:
+                        field('retention').value === 'inherit'
+                          ? null
+                          : Number(field('retention').value),
+                    }
+                  : {}),
+                report: {
+                  endpointId: select.value,
+                  filterCode: field('filterCode').value,
+                },
+              }),
+            },
+          );
           baseline = snapshot();
           dialog.close();
         } catch (failure) {
-          error.textContent = errorText(failure);
-          error.tabIndex = -1;
-          error.scrollIntoView({ block: 'nearest' });
-          error.focus({ preventScroll: true });
+          showReportSaveError(form, failure);
         } finally {
           busy = false;
           controls.forEach(({ control, disabled }) => {

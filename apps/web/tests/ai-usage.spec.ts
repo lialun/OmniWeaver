@@ -1,5 +1,10 @@
 import { auditAcrossThemes } from './accessibility-check';
 import { test, expect, type Page } from '@playwright/test';
+import {
+  zoomTest,
+  expectZoomControl,
+  nativeZoomScreenshot,
+} from './browser-zoom';
 const stamp = '2026-11-29T04:00:00.000Z';
 const metrics = (
   input: number,
@@ -93,7 +98,11 @@ const totals = {
   unmetered_failed_requests: 2,
   unmetered_rate_limited_requests: 2,
 };
-async function mock(page: Page, empty = false) {
+async function mock(page: Page, empty = false, language = 'zh') {
+  await page.addInitScript(
+    (lang) => localStorage.setItem('ui_language', lang),
+    language,
+  );
   const queries: URL[] = [];
   const state = {
     failed: false,
@@ -104,11 +113,14 @@ async function mock(page: Page, empty = false) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     let json: unknown = {};
-    if (url.pathname === '/api/overview')
+    if (
+      url.pathname === '/api/overview' ||
+      url.pathname === '/api/sources/catalog'
+    )
       json = { sources: [], serverTime: stamp };
     if (url.pathname === '/api/settings')
       json = {
-        language: { value: 'zh', configured: true },
+        language,
         llm: { enabled: false, profiles: [] },
       };
     if (url.pathname === '/api/ai/usage/summary') {
@@ -257,6 +269,62 @@ async function openAll(page: Page) {
     .click();
 }
 
+for (const language of ['zh', 'en']) {
+  for (const touch of [false, true]) {
+    test.describe(`${language} single usage entry with ${touch ? 'touch' : 'pointer'}`, () => {
+      test.use({ hasTouch: touch });
+      test('ranking rows have one expansion action and preserve keyboard return', async ({
+        page,
+        browserName,
+      }) => {
+        await mock(page, false, language);
+        await page.goto('/#settings/ai-usage');
+        const first = page.locator('.au-name[data-usage-group="task-fixture"]');
+        const second = page.locator('.au-name[data-usage-group="second-task"]');
+        await expect(first).toBeVisible();
+        for (const width of [320, 768, 1512, 2560]) {
+          await page.setViewportSize({ width, height: 900 });
+          const rows = page.locator(
+            '.au-breakdown > .au-table-scroll > table > tbody > tr:not(.au-inline-row)',
+          );
+          await expect(rows).toHaveCount(2);
+          for (const row of await rows.all())
+            await expect(row.getByRole('button')).toHaveCount(1);
+          await expect(
+            page.locator('.au-breakdown > .au-table-scroll > table > thead th'),
+          ).toHaveCount(4);
+          await first.focus();
+          // This WebKit environment includes ordinary buttons with Option+Tab.
+          await first.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
+          await expect(second).toBeFocused();
+          if (touch) {
+            expect(
+              await page.evaluate(
+                () => matchMedia('(pointer: coarse)').matches,
+              ),
+            ).toBe(true);
+            expect((await first.boundingBox())!.height).toBeGreaterThanOrEqual(
+              43.99,
+            );
+            await first.tap();
+          } else await first.press('Enter');
+          await expect(first).toHaveAttribute('aria-expanded', 'true');
+          await expect(page.locator('#au-inline-0 .au-name')).toHaveCount(1);
+          await expect(page.locator('#au-inline-0 .au-name')).toContainText(
+            '正文翻译',
+          );
+          await page.locator('[data-usage-collapse="0"]').click();
+          await expect(first).toBeFocused();
+          await expect(first).toHaveAttribute('aria-expanded', 'false');
+          expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+          ).toBe(width);
+        }
+      });
+    });
+  }
+}
+
 test('opens named task rankings immediately and defers request details', async ({
   page,
 }) => {
@@ -266,7 +334,10 @@ test('opens named task rankings immediately and defers request details', async (
     page.getByRole('heading', { name: '任务消耗排名' }),
   ).toBeVisible();
   await expect(
-    page.getByRole('button', { name: '新闻翻译', exact: true }),
+    page.getByRole('button', {
+      name: '展开 · 查看节点：新闻翻译',
+      exact: true,
+    }),
   ).toBeVisible();
   await expect(page.locator('.au-breakdown-table')).toContainText('80%');
   await expect(page.locator('.au-overview > div')).toHaveCount(3);
@@ -595,7 +666,7 @@ for (const width of [1440, 390])
     await expect(first).toBeFocused();
     await expect(
       page.getByRole('button', {
-        name: '日报汇总与跨来源观点分析',
+        name: '展开 · 查看节点：日报汇总与跨来源观点分析',
         exact: true,
       }),
     ).toBeVisible();
@@ -627,9 +698,56 @@ test('usage rankings and expanded request records remain accessible', async ({
   await mock(page);
   await page.goto('/#settings/ai-usage');
   await expect(
-    page.getByRole('button', { name: '新闻翻译', exact: true }),
+    page.getByRole('button', {
+      name: '展开 · 查看节点：新闻翻译',
+      exact: true,
+    }),
   ).toBeVisible();
   await auditAcrossThemes(page, info, 'usage-ranking');
-  await page.getByRole('button', { name: '新闻翻译', exact: true }).click();
+  await page
+    .getByRole('button', { name: '展开 · 查看节点：新闻翻译', exact: true })
+    .click();
   await auditAcrossThemes(page, info, 'usage-expanded');
 });
+
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    zoomTest.describe(`${language} ${theme} native usage zoom`, () => {
+      zoomTest.use({ colorScheme: theme });
+      zoomTest(
+        'ranking expansion and return remain reachable at native zoom',
+        async ({ page, zoom }, info) => {
+          await mock(page, false, language);
+          await page.goto('/#settings/ai-usage');
+          const first = page.locator(
+            '.au-name[data-usage-group="task-fixture"]',
+          );
+          await expect(first).toBeVisible();
+          await first.focus();
+          for (const factor of [2, 4, 1]) {
+            expect(await zoom(factor)).toBeCloseTo(factor, 6);
+            await expectZoomControl(first);
+            if (factor === 4) {
+              await first.press('Enter');
+              const node = page.locator(
+                '#au-inline-0 .au-name[data-usage-group="translate"]',
+              );
+              await expect(node).toBeVisible();
+              await node.focus();
+              await expectZoomControl(node);
+              await node.press('Enter');
+              await expect(page.locator('.au-request-table')).toBeVisible();
+              await page.locator('[data-usage-collapse="0"]').click();
+              await expectZoomControl(first);
+            }
+            expect(
+              await page.evaluate(() => document.documentElement.scrollWidth),
+            ).toBe(await page.evaluate(() => innerWidth));
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`usage-zoom-${factor}.png`),
+            );
+          }
+        },
+      );
+    });

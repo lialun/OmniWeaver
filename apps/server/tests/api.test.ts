@@ -7,24 +7,74 @@ import { setup } from './helpers.ts';
 import { createConversationStore } from '../src/persistence/conversation-store.ts';
 import { rssTemplate } from '@omniweaver/collector-sdk/guest';
 
+test('HTTP shutdown aborts a stream and waits for its durable terminal work', {timeout:10000}, async () => {
+  const app = await setup();
+  const entered = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const client = new AbortController();
+  let persisted = false;
+  const token = 'fixture-only-token-not-for-production';
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    dependencies: {
+      agent: {
+        stream: async (_input, response, signal) => {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.write(': fixture\n\n');
+          signal.addEventListener('abort', () => aborted.resolve(), {
+            once: true,
+          });
+          entered.resolve();
+          await aborted.promise;
+          await release.promise;
+          persisted = true;
+          response.end();
+        },
+      },
+    } as ApiDependencies,
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  let stopping: Promise<void> | undefined;
+  try {
+    await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/agent/chat/stream`, {method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:'{}',signal:client.signal});
+    await entered.promise;
+    let stopped = false;
+    const upgraded = server as typeof server & {shutdown?:()=>Promise<void>};
+    stopping = (upgraded.shutdown ? upgraded.shutdown() : new Promise<void>(resolve => server.close(() => resolve()))).then(() => { stopped = true; });
+    const observed = await Promise.race([aborted.promise.then(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), 250))]);
+    assert.equal(observed, true, 'closing the listener alone does not cancel active requests');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(stopped, false, 'socket closure cannot stand in for persisted terminal evidence');
+    release.resolve();
+    await stopping;
+    assert.equal(persisted, true);
+  } finally {
+    client.abort(); release.resolve();
+    server.closeAllConnections(); await stopping;
+    await new Promise<void>(resolve => server.close(() => resolve())); await app.db.close();
+  }
+});
+
 test('API authenticates, creates/previews/runs a source, lists data and rejects invalid edits', async () => {
   const app = await setup();
   const token = 'test-only-token-not-for-real-deployment';
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    app.secretStore,
-    app.settingsStore,
-  );
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    secretStore: app.secretStore,
+    settingsStore: app.settingsStore,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let revision: string | undefined;
   const request = (path: string, method = 'GET', value?: unknown) =>
     fetch(origin + path, {
       method,
       headers: {
+        ...(revision && ['DELETE','PUT'].includes(method) && /^\/api\/sources\/[^/]+$/.test(path) ? {'if-match':JSON.stringify(revision)} : {}),
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
@@ -61,17 +111,25 @@ test('API authenticates, creates/previews/runs a source, lists data and rejects 
     const source = await created.json();
     assert.equal(source.url, input.url);
     assert.equal(source.browserProvider, null);
+    assert.equal(source.scheduleGroup, 'example.com');
     const sourcePath = `/api/sources/${source.id}`;
+    assert.equal((await request(sourcePath,'DELETE')).status,428);
+    revision=source.updatedAt;
     const chrome = await request(sourcePath, 'PUT', {
       browserProvider: 'chrome',
     });
-    assert.equal((await chrome.json()).browserProvider, 'chrome');
+    const first=await chrome.json();
+    assert.equal(first.browserProvider,'chrome');
+    assert.equal((await request(sourcePath,'DELETE')).status,409);
+    revision=first.updatedAt;
     assert.equal(
       (await request(sourcePath, 'PUT', { browserProvider: 'edge' })).status,
       400,
     );
     const updated = await request(sourcePath, 'PUT', { name: 'Renamed feed' });
-    assert.equal((await updated.json()).browserProvider, 'chrome');
+    const renamed=await updated.json();
+    revision=renamed.updatedAt;
+    assert.equal(renamed.browserProvider,'chrome');
     const ran = await request(`/api/sources/${source.id}/run`, 'POST');
     assert.equal((await ran.json()).status, 'succeeded');
     const overview = await (await request('/api/overview')).json();
@@ -137,7 +195,9 @@ test('API authenticates, creates/previews/runs a source, lists data and rejects 
       runsBefore,
     );
     const cleared = await request(sourcePath, 'PUT', { browserProvider: null });
-    assert.equal((await cleared.json()).browserProvider, null);
+    const reset=await cleared.json();
+    revision=reset.updatedAt;
+    assert.equal(reset.browserProvider,null);
     assert.equal(
       (await (await request(`/api/sources/${source.id}/items`)).json()).length,
       2,
@@ -145,6 +205,14 @@ test('API authenticates, creates/previews/runs a source, lists data and rejects 
     assert.equal(
       (await (await request(`/api/sources/${source.id}/runs`)).json()).length,
       1,
+    );
+    assert.deepEqual(
+      await (await request(`/api/sources/${source.id}/runs?limit=1&offset=1`)).json(),
+      [],
+    );
+    assert.equal(
+      (await request(`/api/sources/${source.id}/runs?offset=-1`)).status,
+      400,
     );
     assert.equal(
       (await request(`/api/sources/${source.id}/items?limit=-1`)).status,
@@ -314,6 +382,7 @@ test('API authenticates, creates/previews/runs a source, lists data and rejects 
       ).json(),
       { names: [] },
     );
+    revision=detail.updatedAt;
     const removed = await request(`/api/sources/${source.id}`, 'DELETE');
     assert.equal(removed.status, 200);
     assert.deepEqual(await removed.json(), { deleted: true });
@@ -328,11 +397,11 @@ test('conversation history searches literal titles and source names with status 
   const app = await setup();
   const token = 'test-only-token-not-for-real-deployment';
   const conversations = createConversationStore(app.db);
-  const server = createApiServer(
-    app.engine, token, undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, undefined,
-    { conversations } as ApiDependencies,
-  );
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    dependencies: { conversations } as ApiDependencies,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {

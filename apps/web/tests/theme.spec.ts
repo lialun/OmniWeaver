@@ -46,7 +46,7 @@ async function fixture(page: Page, language = 'zh') {
     const path = new URL(route.request().url()).pathname;
     let result: unknown = { items: [] };
     if (path === '/api/settings') result = { language };
-    else if (path === '/api/overview')
+    else if ((path === '/api/overview' || path === '/api/sources/catalog'))
       result = { sources: [source], serverTime: now };
     else if (path === '/api/topics') result = { items: [topic] };
     else if (path === '/api/topics/' + topicId) result = { topic };

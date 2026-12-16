@@ -1,5 +1,5 @@
+import { textPrefix } from '@omniweaver/runtime';
 import { load } from 'cheerio';
-import { detect } from 'tinyld/heavy';
 import { z } from 'zod';
 import { CollectionError } from '@omniweaver/collector-engine';
 import type { ItemTranslation, StoredItem } from '@omniweaver/collector-engine';
@@ -9,13 +9,14 @@ import {
   getPlatformLanguage,
   type SettingsStore,
 } from '../persistence/settings.ts';
-import type { ProcessingTask } from '../tasks/contracts.ts';
+import type { ProcessingTask,TaskToolRun } from '../tasks/contracts.ts';
+import {datasetName,dataKey} from '../tasks/data.ts';
 
-export const translationInputTool = 'task_article_translation_input';
-export const translationSaveTool = 'task_article_translation_save';
-export const translationStatusTool = 'items_translation_status';
-export const translationStatusesTool = 'items_translation_statuses';
+import { translationInputTool,translationSaveTool } from '../applications/workflow-tools.ts';
+export { translationInputTool,translationSaveTool,translationStatusTool,translationStatusesTool } from '../applications/workflow-tools.ts';
 const translationVersion = z.strictObject({
+  // A read-only batch echoes the submitted reference for correlation; its
+  // lookup below canonicalizes identity without rewriting the request value.
   itemId: z.uuid(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/),
 });
@@ -32,19 +33,24 @@ export const translationStatus = z.enum([
 
 export const translationSettingsInput = z.strictObject({
   enabled: z.boolean(),
-  taskId: z.uuid().nullable().optional(),
+  taskId: z.uuid().toLowerCase().nullable().optional(),
 });
 export const translationSettingsView = z.object({
   enabled: z.boolean(),
-  taskId: z.uuid().nullable(),
+  taskId: z.uuid().toLowerCase().nullable(),
 });
 const bindingSchema = z.object({
-  taskId: z.uuid().nullable(),
+  taskId: z.uuid().toLowerCase().nullable(),
   since: z.iso.datetime().nullable(),
 });
 const bindingKey = 'article_translation_binding';
+const translationField=z.enum(['title','content','summary']);
+const defaultOrder=['title','content','summary'] as const;
 export const translationInputOptions = z.strictObject({
+  fieldOrder:z.array(translationField).length(3).refine(fields=>new Set(fields).size===3).optional()
+    .describe('Priority when fitting the excerpt. Include title, content and summary exactly once. Defaults to title, content, summary.'),
   maxCharacters: z.number().int().min(1).max(200_000).default(120_000),
+  replaceCompleted:z.boolean().optional(),
 });
 const truncation = z
   .strictObject({
@@ -64,6 +70,7 @@ export const translationDetails = z.object({
 export function translationExcerpt(
   original: { title: string; summary: string; content: string },
   maxCharacters: number,
+  fieldOrder: readonly z.infer<typeof translationField>[] = defaultOrder,
 ) {
   const sourceCharacters = Object.values(original).reduce(
     (sum, value) => sum + Array.from(value).length,
@@ -73,8 +80,7 @@ export function translationExcerpt(
   for (;;) {
     let remaining = limit;
     const text = { title: '', summary: '', content: '' };
-    // Preserve the article body ahead of an unusually long summary.
-    for (const field of ['title', 'content', 'summary'] as const) {
+    for (const field of fieldOrder) {
       const characters = Array.from(original[field]);
       let selected = characters.slice(0, remaining).join('');
       if (characters.length > remaining && selected) {
@@ -108,22 +114,50 @@ export function translationExcerpt(
 const translatedFields = z
   .strictObject({
     title: z.string().trim().min(1).max(12_000).optional(),
-    summary: z.string().trim().min(1).max(160_000).optional(),
-    content: z.string().trim().min(1).max(240_000).optional(),
+    summary: z.string().trim().min(1).max(400_000).optional(),
+    content: z.string().trim().min(1).max(2_000_000).optional(),
     truncation: truncation.optional(),
   })
   .refine((text) => Boolean(text.title || text.summary || text.content));
+const translationParts = z
+  .object({
+    title: z
+      .array(z.object({ dataset: datasetName, key: dataKey }).strict())
+      .min(1)
+      .max(256)
+      .optional(),
+    summary: z
+      .array(z.object({ dataset: datasetName, key: dataKey }).strict())
+      .min(1)
+      .max(256)
+      .optional(),
+    content: z
+      .array(z.object({ dataset: datasetName, key: dataKey }).strict())
+      .min(1)
+      .max(256)
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (parts) =>
+      Object.values(parts).flat().length > 0 &&
+      Object.values(parts).flat().length <= 256,
+  );
 const resultIdentity = {
-  itemId: z.uuid(),
+  replaceCompleted: z.boolean().optional(),
+  itemId: z.uuid().toLowerCase(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/),
   language: z.enum(['zh', 'en']),
 };
 export const translationResult = z.discriminatedUnion('status', [
-  z.strictObject({
-    ...resultIdentity,
-    status: z.literal('translated'),
-    translation: translatedFields,
-  }),
+  z
+    .strictObject({
+      ...resultIdentity,
+      status: z.literal('translated'),
+      translation: translatedFields.optional(),
+      parts: translationParts.optional(),
+    })
+    .refine((value) => Boolean(value.translation) !== Boolean(value.parts)),
   z.strictObject({
     ...resultIdentity,
     status: z.literal('skipped'),
@@ -158,19 +192,11 @@ export const translationInputView = z.discriminatedUnion('state', [
     }),
   }),
 ]);
-export type TranslationRun = {
-  id: string;
-  taskId: string;
-  itemIds: string[];
-  replayAcknowledged?: boolean;
-  manualSelection?: boolean;
-};
-
 function hasTool(task: ProcessingTask, name: string) {
   return task.definition.nodes.some((node) => node.tools.includes(name));
 }
 
-function bodyText(html: string): string {
+export function collectedBodyText(html: string): string {
   const $ = load(html, {}, false);
   $('script, style, template, noscript, iframe, svg').remove();
   $('br, hr').replaceWith('\n');
@@ -187,12 +213,12 @@ const eligibleDocument = (since = 2, sources = 3) => `
     AND COALESCE(i.content_kind, s.content_kind, 'document') = 'document'
     AND (cardinality($${sources}::uuid[]) = 0 OR i.source_id = ANY($${sources}::uuid[]))
 `;
-const candidateFrom = (retryFailed = false) => `
+const candidateFrom = (retryFailed = false, replaceCompleted = false) => `
     FROM collected_items i JOIN sources s ON s.id = i.source_id
     LEFT JOIN item_translations t
       ON t.item_id = i.id AND t.target_language = $1 AND t.content_hash = i.content_hash
     WHERE ${eligibleDocument()}
-      AND (t.item_id IS NULL${retryFailed ? " OR t.status = 'failed'" : ''})
+      ${replaceCompleted ? '' : `AND (t.item_id IS NULL${retryFailed ? " OR t.status = 'failed'" : ''})`}
 `;
 
 export function createArticleTranslations(options: {
@@ -230,7 +256,7 @@ export function createArticleTranslations(options: {
       if (enabled && !taskId)
         throw new CollectionError(
           'TRANSLATION_TASK_REQUIRED',
-          '请先选择新闻翻译任务。',
+          '请先选择处理文档的翻译工作流。',
         );
       if (taskId && (enabled || taskId !== current.taskId)) {
         const task = await getTask(taskId);
@@ -246,14 +272,22 @@ export function createArticleTranslations(options: {
         if (enabled && !task.definition.enabled)
           throw new CollectionError(
             'TRANSLATION_TASK_PAUSED',
-            '请先在任务管理中启用该翻译任务。',
+            '请先在工作流中启用该翻译任务。',
           );
+      }
+      // first_seen_at and collection changes are timestamped by PostgreSQL.
+      // Host clock skew can otherwise skip the first new document or include old ones.
+      let since=enabled?current.since:null;
+      if(enabled && !since){
+        const [row]=(await db.query(`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS activated_at`)).rows;
+        since=z.iso.datetime().parse(row.activated_at);
       }
       await settings.set(
         bindingKey,
         JSON.stringify({
           taskId,
-          since: enabled ? (current.since ?? new Date().toISOString()) : null,
+          since,
         }),
       );
       return { enabled, taskId };
@@ -286,7 +320,7 @@ export function createArticleTranslations(options: {
     return cutoff && Date.parse(cutoff) > Date.parse(since) ? cutoff : since;
   }
 
-  async function runPreferences(itemId: string, run?: TranslationRun) {
+  async function runPreferences(itemId: string, run?: TaskToolRun) {
     if (!run) throw new CollectionError('TASK_RESOURCE_DENIED');
     if (!run.itemIds.includes(itemId)) return undefined;
     const task = await getTask(run.taskId);
@@ -311,15 +345,22 @@ export function createArticleTranslations(options: {
   ) {
     const versions = translationVersions.parse(input);
     if (includeDetails && versions.length > 20)
-      throw new CollectionError('INVALID_ARGUMENT', '每次最多读取 20 篇文章的译文详情。');
+      throw new CollectionError(
+        'INVALID_ARGUMENT',
+        '每次最多读取 20 篇文章的译文详情。',
+      );
     const state = await binding();
     const task = state.taskId ? await getTask(state.taskId) : undefined;
     const config = task ? await taskPreferences(task) : undefined;
     const { rows } = await db.query(
       `SELECT i.id, i.content_hash, (${eligibleDocument()}) AS eligible, t.status
-       ${includeDetails ? `, t.reason, left(t.translation->>'title', 400) AS translated_title,
+       ${
+         includeDetails
+           ? `, t.reason, left(t.translation->>'title', 400) AS translated_title,
          left(coalesce(t.translation->>'content', t.translation->>'summary'), 4000) AS translated_excerpt,
-         t.translation->'truncation' AS truncation` : ''}
+         t.translation->'truncation' AS truncation`
+           : ''
+       }
        FROM collected_items i JOIN sources s ON s.id = i.source_id
        LEFT JOIN item_translations t ON t.item_id = i.id
          AND t.target_language = $1 AND t.content_hash = i.content_hash
@@ -350,7 +391,9 @@ export function createArticleTranslations(options: {
             ? 'pending'
             : 'failed';
       const details =
-        includeDetails && config && (status === 'translated' || status === 'skipped')
+        includeDetails &&
+        config &&
+        (status === 'translated' || status === 'skipped')
           ? translationDetails.parse({
               language: config.language,
               reason: item?.reason ?? null,
@@ -366,6 +409,20 @@ export function createArticleTranslations(options: {
   return {
     getSettings,
     configure,
+    /** Host-owned deletion keeps the existing binding lock until removal ends. */
+    async guardTaskDeletion(taskId: string, remove: () => Promise<void>) {
+      const lock = locks.acquire('article-translation', 'delete-task');
+      try {
+        if ((await binding()).taskId?.toLowerCase() === taskId.toLowerCase())
+          throw new CollectionError(
+            'TASK_WORKFLOW_IN_USE',
+            '此工作流仍绑定内容翻译，请先到「应用 → 已安装 → 内容翻译」解除绑定。',
+          );
+        await remove();
+      } finally {
+        lock.release();
+      }
+    },
     statuses,
     async canSchedule(task: ProcessingTask) {
       if (
@@ -389,7 +446,7 @@ export function createArticleTranslations(options: {
         const selected = z
           .object({
             itemIds: z
-              .array(z.uuid())
+              .array(z.uuid().toLowerCase())
               .min(1)
               .max(20)
               .refine((ids) => new Set(ids).size === ids.length),
@@ -401,8 +458,11 @@ export function createArticleTranslations(options: {
           if (itemIds.length <= task.definition.onCollection!.batchSize) {
             const { rows } = await db.query(
               `SELECT i.id FROM collected_items i JOIN sources s ON s.id=i.source_id
-               WHERE ${eligibleDocument(1, 2)} AND i.id=ANY($3::uuid[])`,
-              [manualSince(task, config.since), config.sourceIds, itemIds],
+               WHERE i.first_seen_at >= $1::timestamptz
+                 AND (cardinality($2::uuid[])=0 OR i.source_id=ANY($2::uuid[]))
+                 AND COALESCE(i.content_kind,s.content_kind,'document')=ANY($4::text[])
+                 AND i.id=ANY($3::uuid[])`,
+              [manualSince(task, config.since), config.sourceIds, itemIds, task.definition.onCollection!.contentKinds],
             );
             if (rows.length === itemIds.length)
               return { since: config.since, manualItemIds: itemIds };
@@ -419,7 +479,7 @@ export function createArticleTranslations(options: {
     },
     async input(
       itemId: string,
-      run?: TranslationRun,
+      run?: TaskToolRun,
       excerptOptions: z.input<typeof translationInputOptions> = {},
     ): Promise<z.infer<typeof translationInputView>> {
       const config = await runPreferences(itemId, run);
@@ -428,7 +488,7 @@ export function createArticleTranslations(options: {
         rows: [row],
       } = await db.query(
         `SELECT i.content_hash, i.title, i.summary, i.content, i.content_html
-         ${candidateFrom(config.retryFailed)} AND i.id = $4`,
+         ${candidateFrom(config.retryFailed, excerptOptions.replaceCompleted)} AND i.id = $4`,
         [config.language, config.since, config.sourceIds, itemId],
       );
       if (!row) return { state: 'unavailable' };
@@ -437,15 +497,14 @@ export function createArticleTranslations(options: {
         summary: String(row.summary ?? '').trim(),
         content:
           String(row.content ?? '').trim() ||
-          bodyText(String(row.content_html ?? '')),
+          collectedBodyText(String(row.content_html ?? '')),
       };
-      const excerpt = translationExcerpt(
-        text,
-        translationInputOptions.parse(excerptOptions).maxCharacters,
-      );
+      const {maxCharacters,fieldOrder}=translationInputOptions.parse(excerptOptions);
+      const excerpt = translationExcerpt(text,maxCharacters,fieldOrder);
       const sample = Object.values(text)
-        .map((value) => value.slice(0, 1_500))
+        .map((value) => textPrefix(value, 1_500))
         .join('\n');
+      const { detect } = await import('tinyld');
       return {
         state: 'ready',
         itemId,
@@ -456,27 +515,112 @@ export function createArticleTranslations(options: {
         ...excerpt,
       };
     },
-    async save(input: z.infer<typeof translationResult>, run?: TranslationRun) {
+    async save(input: z.infer<typeof translationResult>, run?: TaskToolRun) {
       const config = await runPreferences(input.itemId, run);
-      if (!config || config.language !== input.language)
-        return { saved: false };
+      if (!config || config.language !== input.language) return { saved: false };
+      let fields = input.status === 'translated' ? input.translation : undefined;
+      if (input.status === 'translated' && input.parts) {
+        const eligible = await db.query(
+          `SELECT i.id ${candidateFrom(config.retryFailed, input.replaceCompleted)}
+             AND i.id=$4 AND i.content_hash=$5`,
+          [
+            config.language,
+            config.since,
+            config.sourceIds,
+            input.itemId,
+            input.contentHash,
+          ],
+        );
+        if (!eligible.rows.length) return { saved: false };
+        const references = Object.entries(input.parts).flatMap(([field, parts]) =>
+          parts.map((reference) => ({ ...reference, field })),
+        );
+        const { rows } = await db.query(
+          `WITH requested AS MATERIALIZED (
+               SELECT dataset,key,field,count(*)::bigint AS copies
+               FROM jsonb_to_recordset($2::jsonb) refs(dataset text,key text,field text)
+               GROUP BY dataset,key,field
+             ), unique_refs AS MATERIALIZED (
+               SELECT DISTINCT dataset,key FROM requested
+             ), chunks AS MATERIALIZED (
+               SELECT refs.dataset,refs.key,
+                 CASE WHEN jsonb_typeof(d.value->'text')='string' THEN d.value->>'text' END AS text
+               FROM unique_refs refs LEFT JOIN processing_data d
+                 ON d.task_id=$1 AND d.dataset=refs.dataset AND d.key=refs.key
+             ), sizes AS MATERIALIZED (
+               SELECT dataset,key,text,
+                 length(text)+length(regexp_replace(text COLLATE "C",
+                   U&'[^\\+010000-\\+10FFFF]','','g')) AS units
+               FROM chunks
+             ), fields AS MATERIALIZED (
+               SELECT r.field,
+                 sum(s.units*r.copies)+greatest(sum(r.copies)-1,0) AS units,
+                 bool_and(s.text IS NOT NULL AND s.units>0) AS valid
+               FROM requested r JOIN sizes s USING(dataset,key) GROUP BY r.field
+             ), budget AS MATERIALIZED (
+               SELECT coalesce(bool_and(valid AND units<=CASE field
+                 WHEN 'title' THEN 12000 WHEN 'summary' THEN 400000 ELSE 2000000 END)
+                 AND sum(units)<=2400000,false) AS allowed FROM fields
+             )
+             SELECT s.dataset,s.key,CASE WHEN budget.allowed THEN s.text END AS text,budget.allowed
+             FROM budget CROSS JOIN sizes s`,
+          [run!.taskId, JSON.stringify(references)],
+        );
+        if (!rows.length || !rows[0].allowed)
+          throw new CollectionError(
+            'INVALID_ARGUMENT',
+            '译文分段缺失或超过完整保存容量。',
+          );
+        const pieces = new Map(
+          rows.map((row) => [JSON.stringify([row.dataset, row.key]), row.text]),
+        );
+        const assembled: Record<string, string> = {};
+        let total = 0;
+        for (const [field, parts] of Object.entries(input.parts)) {
+          const text = [];
+          for (const reference of parts) {
+            const piece = pieces.get(
+              JSON.stringify([reference.dataset, reference.key]),
+            );
+            if (typeof piece !== 'string' || !piece.trim())
+              throw new CollectionError(
+                'INVALID_ARGUMENT',
+                '译文分段缺失或无效。',
+              );
+            total += piece.length;
+            if (total > 2_400_000)
+              throw new CollectionError(
+                'INVALID_ARGUMENT',
+                '译文超过完整保存容量。',
+              );
+            text.push(piece);
+          }
+          assembled[field] = text.join('\n');
+        }
+        fields = translatedFields.parse(assembled);
+      }
       const value =
         input.status === 'translated'
-          ? JSON.stringify({ language: input.language, ...input.translation })
+          ? JSON.stringify({ language: input.language, ...fields })
           : null;
       const reason = input.status === 'translated' ? null : input.reason;
+      // Lock the source version through this statement, then recheck terminal
+      // eligibility against the actual conflicting row, not its earlier snapshot.
       const { rows } = await db.query(
         `INSERT INTO item_translations
-           (item_id, target_language, content_hash, translation, status, reason, attempts, retry_at, task_run_id)
-         SELECT i.id, $1, i.content_hash, $5::jsonb, $6, $7,
-                CASE WHEN $6 = 'failed' THEN 1 ELSE 0 END, NULL,
-                $8
-         ${candidateFrom(config.retryFailed)} AND i.id = $4 AND i.content_hash = $9
-         ON CONFLICT (item_id, target_language) DO UPDATE SET
-           content_hash = excluded.content_hash, translation = excluded.translation,
-           status = excluded.status, reason = excluded.reason, attempts = excluded.attempts,
-           retry_at = excluded.retry_at, task_run_id = excluded.task_run_id
-         RETURNING item_id`,
+             (item_id, target_language, content_hash, translation, status, reason, attempts, retry_at, task_run_id)
+           SELECT i.id, $1, i.content_hash, $5::jsonb, $6, $7,
+                  CASE WHEN $6 = 'failed' THEN 1 ELSE 0 END, NULL,
+                  $8
+           ${candidateFrom(config.retryFailed, input.replaceCompleted)} AND i.id = $4 AND i.content_hash = $9
+           FOR SHARE OF i
+           ON CONFLICT (item_id, target_language) DO UPDATE SET
+             content_hash = excluded.content_hash, translation = excluded.translation,
+             status = excluded.status, reason = excluded.reason, attempts = excluded.attempts,
+             retry_at = excluded.retry_at, task_run_id = excluded.task_run_id
+           WHERE item_translations.content_hash <> excluded.content_hash
+             OR $10::boolean OR ($11::boolean AND item_translations.status = 'failed')
+           RETURNING item_id`,
         [
           config.language,
           config.since,
@@ -487,6 +631,8 @@ export function createArticleTranslations(options: {
           reason,
           config.runId,
           input.contentHash,
+          input.replaceCompleted === true,
+          config.retryFailed,
         ],
       );
       return { saved: rows.length > 0 };

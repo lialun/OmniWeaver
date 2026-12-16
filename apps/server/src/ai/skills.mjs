@@ -93,8 +93,9 @@ export function readSkillFile(root, id, path = 'SKILL.md') {
   };
 }
 
-export function skillCatalog(root) {
+export function skillCatalog(root, include = () => true) {
   return readdirSync(root)
+    .filter((id) => include(id))
     .sort()
     .map((id) => {
       const dir = resolve(root, id);

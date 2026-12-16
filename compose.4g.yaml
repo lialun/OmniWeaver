@@ -1,0 +1,34 @@
+# Standard HTTP and remote-model workload. Budget excludes the host and image builds.
+x-support: &support
+  cpus: 0.15
+  mem_limit: 384m
+  memswap_limit: 384m
+services:
+  db:
+    cpus: 0.55
+    mem_limit: 768m
+    memswap_limit: 768m
+  server:
+    build:
+      args:
+        INSTALL_CHROME: 'false'
+        INSTALL_OBSCURA: 'false'
+    environment:
+      LOW_MEMORY_MODE: 'false'
+    cpus: 1.15
+    mem_limit: 1408m
+    memswap_limit: 1408m
+  web:
+    cpus: 0.20
+    mem_limit: 128m
+    memswap_limit: 128m
+  executor:
+    cpus: 1
+    mem_limit: 512m
+    memswap_limit: 512m
+  executor-workflow:
+    cpus: 0.80
+    mem_limit: 512m
+    memswap_limit: 512m
+  executor-auxiliary: *support
+  executor-computation: *support

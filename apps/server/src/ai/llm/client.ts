@@ -1,16 +1,22 @@
+import { textPrefix } from '@omniweaver/runtime';
 import { CollectionError } from '@omniweaver/collector-engine';
 import { APICallError } from 'ai';
 import { randomUUID } from 'node:crypto';
 import { isSerializedToolCall } from './tool-protocol.ts';
-import { modelFetch, type ModelNetworkSettings } from './transport.ts';
 import {
-  channelHeaders,
+  modelFetch,
+  limitModelResponse,
+  type ModelNetworkSettings,
+} from './transport.ts';
+import {
+  modelRequestHeaders,
   modelEndpointBase,
   type LlmProtocol,
 } from './provider.ts';
 import { callResponses } from './responses.ts';
 import { usageScope } from '../usage.ts';
 import { completionReason, type LlmFinishReason } from './completion.ts';
+import { redact } from '../redaction.ts';
 
 export interface LlmToolDefinition {
   type: 'function';
@@ -147,7 +153,7 @@ export function completionsUrl(endpoint: string): string {
   return `${modelEndpointBase(endpoint)}/chat/completions`;
 }
 
-function providerMessage(text: string, apiKey?: string): string | undefined {
+function providerMessage(text: string, secrets: string[]): string | undefined {
   if (!text || text.length > 64 * 1024) return undefined;
   let value: unknown;
   try {
@@ -170,49 +176,26 @@ function providerMessage(text: string, apiKey?: string): string | undefined {
         ? record.message
         : undefined;
   if (!message) return undefined;
-  let safe = message;
-  if (apiKey) safe = safe.split(apiKey).join('[redacted]');
-  safe = safe.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
-  return safe.slice(0, 400);
+  return textPrefix(String(redact(message, secrets)), 400);
 }
 
-function httpError(status: number, body: string, apiKey?: string): LlmError {
-  const detail = providerMessage(body, apiKey);
+function httpError(
+  status: number,
+  body: string,
+  input: LlmChatRequest,
+): LlmError {
+  const detail = providerMessage(body, [
+    input.apiKey ?? '',
+    ...Object.values(requestHeaders(input)),
+  ]);
   return new LlmError(
     `LLM_HTTP_${status}`,
     `LLM endpoint returned HTTP ${status}${detail ? `: ${detail}` : ''}`,
   );
 }
 
-/**
- * Headers for raw (non-AI-SDK) calls: the same host-derived channel headers as
- * sessionModel, plus the admin escape hatch from settings. Repair and the
- * connection probe hit the same requirements as chat.
- */
-function requestHeaders(input: {
-  endpoint: string;
-  model: string;
-  apiKey?: string;
-  headers?: string;
-  sessionId?: string;
-}): Record<string, string> {
-  const sessionId = input.sessionId ?? randomUUID();
-  const result = channelHeaders(
-    input.endpoint,
-    input.model,
-    input.apiKey,
-    sessionId,
-  );
-  if (!input.headers?.trim()) return result;
-  try {
-    const parsed = JSON.parse(input.headers) as Record<string, unknown>;
-    for (const [name, headerValue] of Object.entries(parsed))
-      if (typeof headerValue === 'string')
-        result[name] = headerValue.replace(/\{conversationId\}/g, sessionId);
-    return result;
-  } catch {
-    return result;
-  }
+function requestHeaders(input: LlmChatRequest) {
+  return modelRequestHeaders(input, input.sessionId ?? randomUUID());
 }
 
 function completionMessages(messages: LlmMessage[]) {
@@ -238,6 +221,8 @@ export function createLlmClient(
   options: { fetch?: typeof fetch; timeoutMs?: number } = {},
 ): LlmClient {
   const fetcher = options.fetch ?? fetch;
+  const boundedFetch: typeof fetch = async (input, init) =>
+    limitModelResponse(await fetcher(input, init), MAX_RESPONSE_BYTES);
   const defaultTimeoutMs = options.timeoutMs ?? 90_000;
   const client: LlmClient = {
     async chat(input) {
@@ -254,7 +239,7 @@ export function createLlmClient(
         if (input.protocol === 'responses')
           return await callResponses(input, fetcher, controller.signal);
         const url = completionsUrl(input.endpoint);
-        const response = await modelFetch(input, fetcher)(url, {
+        const response = await modelFetch(input, boundedFetch)(url, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -265,11 +250,15 @@ export function createLlmClient(
               : {}),
           },
           body: JSON.stringify({
-            ...(input.reasoningEffort && input.reasoningEffort !== 'auto' ? { reasoning_effort: input.reasoningEffort } : {}),
+            ...(input.reasoningEffort && input.reasoningEffort !== 'auto'
+              ? { reasoning_effort: input.reasoningEffort }
+              : {}),
             model: input.model,
             messages: completionMessages(input.messages),
             temperature: input.temperature ?? 0,
-            ...(input.maxTokens !== undefined ? {max_tokens: input.maxTokens} : {}),
+            ...(input.maxTokens !== undefined
+              ? { max_tokens: input.maxTokens }
+              : {}),
             ...(input.responseFormat
               ? { response_format: { type: input.responseFormat } }
               : {}),
@@ -283,7 +272,7 @@ export function createLlmClient(
         const text = await response.text();
         if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES)
           throw new LlmError('LLM_RESPONSE_TOO_LARGE');
-        if (!response.ok) throw httpError(response.status, text, input.apiKey);
+        if (!response.ok) throw httpError(response.status, text, input);
         let value: unknown;
         try {
           value = JSON.parse(text);
@@ -355,25 +344,27 @@ export function createLlmClient(
           },
         };
       } catch (error) {
+        const cause = APICallError.isInstance(error) ? error.cause : undefined;
+        if (cause instanceof LlmError || cause instanceof CollectionError)
+          error = cause;
         if (error instanceof LlmError || error instanceof CollectionError)
           throw error;
         if (controller.signal.aborted)
           throw new LlmError('LLM_TIMEOUT', 'LLM request timed out');
         if (APICallError.isInstance(error) && error.statusCode)
-          throw httpError(
-            error.statusCode,
-            error.responseBody ?? '',
-            input.apiKey,
-          );
+          throw httpError(error.statusCode, error.responseBody ?? '', input);
         throw networkFailure(error);
       } finally {
+        controller.abort();
         clearTimeout(timer);
         input.signal?.removeEventListener('abort', abort);
       }
     },
 
     async stream(input, onEvent) {
+      input = { ...input, sessionId: input.sessionId ?? randomUUID() };
       const controller = new AbortController();
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       const timer = setTimeout(
         () => controller.abort(),
         input.timeoutMs ?? defaultTimeoutMs,
@@ -391,7 +382,7 @@ export function createLlmClient(
             onEvent,
           );
         const url = completionsUrl(input.endpoint);
-        const response = await modelFetch(input, fetcher)(url, {
+        const response = await modelFetch(input, boundedFetch)(url, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
@@ -403,11 +394,15 @@ export function createLlmClient(
               : {}),
           },
           body: JSON.stringify({
-            ...(input.reasoningEffort && input.reasoningEffort !== 'auto' ? { reasoning_effort: input.reasoningEffort } : {}),
+            ...(input.reasoningEffort && input.reasoningEffort !== 'auto'
+              ? { reasoning_effort: input.reasoningEffort }
+              : {}),
             model: input.model,
             messages: completionMessages(input.messages),
             temperature: input.temperature ?? 0,
-            ...(input.maxTokens !== undefined ? {max_tokens: input.maxTokens} : {}),
+            ...(input.maxTokens !== undefined
+              ? { max_tokens: input.maxTokens }
+              : {}),
             stream: true,
             stream_options: { include_usage: true },
             ...(input.tools?.length ? { tools: input.tools } : {}),
@@ -421,10 +416,10 @@ export function createLlmClient(
           throw httpError(
             response.status,
             await response.text().catch(() => ''),
-            input.apiKey,
+            input,
           );
         if (!response.body) throw new LlmError('LLM_INVALID_RESPONSE');
-        const reader = response.body.getReader();
+        reader = response.body.getReader();
         const decoder = new TextDecoder();
         const tokenCount = (count: unknown): number | null =>
           typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
@@ -543,18 +538,20 @@ export function createLlmClient(
           usage: usage ?? { inputTokens: null, outputTokens: null },
         };
       } catch (error) {
+        const cause = APICallError.isInstance(error) ? error.cause : undefined;
+        if (cause instanceof LlmError || cause instanceof CollectionError)
+          error = cause;
         if (error instanceof LlmError || error instanceof CollectionError)
           throw error;
         if (controller.signal.aborted)
           throw new LlmError('LLM_TIMEOUT', 'LLM request timed out');
         if (APICallError.isInstance(error) && error.statusCode)
-          throw httpError(
-            error.statusCode,
-            error.responseBody ?? '',
-            input.apiKey,
-          );
+          throw httpError(error.statusCode, error.responseBody ?? '', input);
         throw networkFailure(error);
       } finally {
+        controller.abort();
+        await reader?.cancel().catch(() => {});
+        reader?.releaseLock();
         clearTimeout(timer);
         input.signal?.removeEventListener('abort', abort);
       }
@@ -587,7 +584,11 @@ export function createLlmClient(
       const remaining =
         (input.timeoutMs ?? defaultTimeoutMs) - (Date.now() - started);
       if (remaining <= 0) throw new LlmError('LLM_TIMEOUT');
-      return once({ ...input, ...usageScope(input, { reason: 'network_retry' }), timeoutMs: remaining });
+      return once({
+        ...input,
+        ...usageScope(input, { reason: 'network_retry' }),
+        timeoutMs: remaining,
+      });
     }
   };
   client.chat = async (input) => {

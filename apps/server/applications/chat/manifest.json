@@ -1,0 +1,53 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "chat",
+  "version": "1.0.2",
+  "title": "AI 对话",
+  "englishTitle": "AI chat",
+  "description": "使用 AI 对话管理平台、创建应用和处理数据。",
+  "requires": [
+    "models"
+  ],
+  "views": [
+    "chat.workspace"
+  ],
+  "policies": [],
+  "prompts": [
+    "chat"
+  ],
+  "methods": [],
+  "operations": [
+    {
+      "name": "conversations_list",
+      "title": "List conversations",
+      "description": "List redacted internal platform conversations. External Agent conversations are never stored.",
+      "group": "records",
+      "handler": {
+        "kind": "binding",
+        "key": "conversations_list",
+        "defaultLimit": 50
+      }
+    },
+    {
+      "name": "conversations_get",
+      "title": "Get conversation",
+      "description": "Read one internal conversation with paginated messages. Sensitive input values are not stored.",
+      "group": "records",
+      "handler": {
+        "kind": "binding",
+        "key": "conversations_get",
+        "defaultLimit": 100
+      }
+    },
+    {
+      "name": "conversations_delete",
+      "title": "Delete conversation",
+      "description": "Permanently delete a finished conversation, all messages, tool traces and compaction. Running conversations must stop first. Independent business results and numeric usage statistics remain.",
+      "group": "records",
+      "handler": {
+        "kind": "binding",
+        "key": "conversations_delete"
+      }
+    }
+  ]
+}

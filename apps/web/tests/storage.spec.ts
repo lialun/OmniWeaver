@@ -1,6 +1,368 @@
 import { auditAcrossThemes } from './accessibility-check';
 import { expect, test } from '@playwright/test';
 
+for (const language of ['zh', 'en']) {
+  for (const width of [320, 1512]) {
+    test(`${language} empty storage hides unavailable browsing but preserves recovery at ${width}px`, async ({
+      page,
+    }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      const at = '2026-12-04T00:00:00Z';
+      const storage = { dataBytes: 1024, mediaBytes: 0, measuredAt: at };
+      const available = ['Archive A', 'Archive B'].map((name, index) => ({
+        id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+        name,
+        itemCount: index + 1,
+        retentionDays: null,
+        storage,
+      }));
+      let sources: typeof available = [];
+      let failOverview = false;
+      const writes: string[] = [];
+      await page.route('**/api/**', (route) => {
+        const request = route.request(),
+          path = new URL(request.url()).pathname;
+        if (request.method() !== 'GET') writes.push(path);
+        let json: unknown = { items: [] };
+        if (path === '/api/settings') json = { language };
+        if ((path === '/api/overview' || path === '/api/sources/catalog')) json = { sources: [], serverTime: at };
+        if (path === '/api/storage/overview') {
+          if (failOverview)
+            return route.fulfill({
+              status: 503,
+              json: { error: 'UNAVAILABLE' },
+            });
+          json = { sources, volume: null };
+        }
+        if (path === '/api/storage/retention')
+          json = {
+            days: 0,
+            defaultDays: 0,
+            effectiveDays: 0,
+            revision: 1,
+            lastDeleted: 0,
+          };
+        if (path.startsWith('/api/storage/sources/'))
+          json = { storage, files: [] };
+        return route.fulfill({ json });
+      });
+      await page.goto('/#settings/storage');
+      const empty = page
+        .locator('.storage-body')
+        .getByText(
+          language === 'zh' ? '还没有数据源' : 'No linked sources yet',
+          { exact: true },
+        );
+      const search = page.locator('#storage-search');
+      const sort = page.locator('#storage-sort');
+      const refresh = page.locator('#storage-refresh');
+      await expect(empty).toBeVisible();
+      await expect(search).toHaveCount(0);
+      await expect(sort).toHaveCount(0);
+      await expect(page.locator('.storage-source-hint')).toHaveCount(0);
+      await expect(page.locator('#retention-mode')).toBeVisible();
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
+      await page.screenshot({
+        path: info.outputPath(`storage-empty-${language}-${width}.png`),
+      });
+
+      sources = available;
+      await refresh.click();
+      await expect(page.locator('[data-storage-row]')).toHaveCount(2);
+      await sort.selectOption('count');
+      await search.fill('no matching archive');
+      await expect(page.locator('[data-storage-row]:visible')).toHaveCount(0);
+      await expect(page.locator('[data-storage-no-match]')).toBeVisible();
+      await expect(search).toBeVisible();
+      await expect(sort).toBeVisible();
+
+      failOverview = true;
+      await refresh.click();
+      await expect(page.locator('.storage-body .settings-error')).toBeVisible();
+      await expect(search).toHaveValue('no matching archive');
+      await expect(sort).toHaveValue('count');
+      await expect(page.locator('[data-storage-no-match]')).toBeVisible();
+      failOverview = false;
+
+      sources = [];
+      await refresh.click();
+      await expect(empty).toBeVisible();
+      await expect(search).toHaveCount(0);
+      await expect(sort).toHaveCount(0);
+      await expect(page.locator('[data-storage-no-match]')).not.toBeVisible();
+      await expect(refresh).toBeFocused();
+
+      sources = available;
+      await refresh.click();
+      await expect(search).toHaveValue('');
+      await expect(sort).toHaveValue('count');
+      await expect(page.locator('[data-storage-row]:visible')).toHaveCount(2);
+      await page.locator('[data-storage-source]').first().click();
+      await expect(page.locator('#storage-back')).toBeVisible();
+      sources = [];
+      await refresh.click();
+      await expect(empty).toBeVisible();
+      await expect(page.locator('#storage-back')).toHaveCount(0);
+      await expect(refresh).toBeFocused();
+      expect(writes).toEqual([]);
+    });
+  }
+}
+
+for (const width of [390, 1512]) {
+  test(`long storage inventories retain column context and source return at ${width}px`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    const at = '2026-12-04T00:00:00Z';
+    const storage = { dataBytes: 1024, mediaBytes: 2048, measuredAt: at };
+    const sources = Array.from({ length: 400 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+      name: `Archive ${String(index).padStart(3, '0')}`,
+      itemCount: 400 - index,
+      retentionDays: null,
+      storage,
+    }));
+    const writes: string[] = [];
+    await page.route('**/api/**', (route) => {
+      const request = route.request(),
+        path = new URL(request.url()).pathname;
+      if (request.method() !== 'GET') writes.push(path);
+      let json: unknown = { items: [] };
+      if ((path === '/api/overview' || path === '/api/sources/catalog')) json = { sources: [], serverTime: at };
+      if (path === '/api/settings') json = { language: 'zh' };
+      if (path === '/api/storage/overview') json = { sources, volume: null };
+      if (path === '/api/storage/retention')
+        json = {
+          days: 0,
+          defaultDays: 0,
+          effectiveDays: 0,
+          revision: 1,
+          lastDeleted: 0,
+        };
+      if (path.startsWith('/api/storage/sources/'))
+        json = { storage, files: [] };
+      return route.fulfill({ json });
+    });
+    await page.goto('/#settings/storage');
+    const wrap = page.locator('.storage-table-wrap');
+    const rows = page.locator('[data-storage-source]');
+    await expect(rows).toHaveCount(400);
+    expect((await wrap.boundingBox())!.height).toBeLessThanOrEqual(900 * 0.7);
+    const last = rows.last();
+    await last.focus();
+    await expect
+      .poll(() => wrap.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+    const header = wrap.locator('thead');
+    const headerBounds = (await header.boundingBox())!;
+    const rowBounds = (await last.boundingBox())!;
+    expect(headerBounds.y).toBeGreaterThanOrEqual(width <= 900 ? 56 : 0);
+    expect(headerBounds.y + headerBounds.height).toBeLessThanOrEqual(
+      rowBounds.y,
+    );
+    await page.screenshot({
+      path: info.outputPath(`storage-long-${width}.png`),
+    });
+    await last.press('Enter');
+    await expect(page.locator('.storage-breakdown')).toBeVisible();
+    await page.locator('#storage-back').click();
+    await expect(last).toBeFocused();
+    await expect
+      .poll(() => wrap.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+    await rows.first().focus();
+    await expect
+      .poll(async () => {
+        const row = (await rows.first().boundingBox())!;
+        const head = (await header.boundingBox())!;
+        return row.y >= head.y + head.height;
+      })
+      .toBe(true);
+    await page.locator('#storage-search').fill('Archive 399');
+    await expect(page.locator('[data-storage-row]:visible')).toHaveCount(1);
+    await expect(rows.last()).toBeVisible();
+    expect((await wrap.boundingBox())!.height).toBeLessThan(200);
+    expect(writes).toEqual([]);
+  });
+}
+
+for (const language of ['zh', 'en'])
+  for (const width of [320, 390, 900, 1512]) {
+    test(`${language} storage source names, search and retention controls remain readable and reachable at ${width}px`, async ({
+      page,
+    }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      const at = '2026-12-04T00:00:00Z';
+      const id = '00000000-0000-4000-8000-000000000091';
+      const name = '中文归档 · 长期关注的行业研究与原始资料';
+      const storage = { dataBytes: 1024, mediaBytes: 1024, measuredAt: at };
+      const sources = [
+        { id, name, itemCount: 6682, retentionDays: null, storage },
+        {
+          id: '00000000-0000-4000-8000-000000000092',
+          name: 'briefs/' + 'long-id-'.repeat(20),
+          itemCount: 12,
+          retentionDays: 30,
+          storage,
+        },
+      ];
+      const writes: string[] = [];
+      await page.route('**/api/**', async (route) => {
+        const request = route.request(),
+          path = new URL(request.url()).pathname;
+        if (request.method() !== 'GET') writes.push(path);
+        let json: unknown = { items: [] };
+        if ((path === '/api/overview' || path === '/api/sources/catalog')) json = { sources: [], serverTime: at };
+        if (path === '/api/settings') json = { language };
+        if (path === '/api/storage/overview') json = { sources, volume: null };
+        if (path === '/api/storage/retention')
+          json = {
+            days: new URL(request.url()).searchParams.has('sourceId')
+              ? null
+              : 0,
+            defaultDays: 0,
+            effectiveDays: 0,
+            revision: 1,
+            lastRunAt: null,
+            lastDeleted: 0,
+          };
+        if (path.startsWith('/api/storage/sources/'))
+          json = { storage, files: [] };
+        await route.fulfill({ json });
+      });
+      await page.goto('/#settings/storage');
+      const source = page.locator(`[data-storage-source="${id}"]`);
+      await expect(source).toHaveText(name);
+      await expect(source).toBeVisible();
+      const wrap = page.locator('.storage-table-wrap');
+      const frame = await page.locator('.storage-body').boundingBox();
+      const bounds = (await wrap.boundingBox())!;
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(
+        frame!.x + frame!.width + 1,
+      );
+      const field = page.locator('#storage-search');
+      const search = (await field.boundingBox())!;
+      expect(search.x + search.width).toBeLessThanOrEqual(
+        frame!.x + frame!.width + 1,
+      );
+      expect((await source.boundingBox())!.width).toBeGreaterThan(120);
+      await expect(wrap).toHaveAttribute('role', 'region');
+      await expect(wrap).toHaveAttribute(
+        'aria-labelledby',
+        'storage-sources-title',
+      );
+      await expect(field).toHaveAttribute(
+        'placeholder',
+        language === 'zh' ? '搜索数据源名称' : 'Search source names',
+      );
+      await wrap.focus();
+      await page.keyboard.down('ArrowRight');
+      await page.waitForTimeout(200);
+      await page.keyboard.up('ArrowRight');
+      if (width < 900)
+        expect(await wrap.evaluate((e) => e.scrollLeft)).toBeGreaterThan(0);
+      await source.focus();
+      await source.press('Enter');
+      const policy = page.locator('#retention-mode');
+      await expect(policy).toBeEnabled();
+      await policy.focus();
+      expect(
+        await policy.evaluate((e) => {
+          const r = e.getBoundingClientRect();
+          return (
+            r.left >= 0 &&
+            r.right <= innerWidth &&
+            e.contains(
+              document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
+            )
+          );
+        }),
+      ).toBe(true);
+      await page.locator('#storage-back').click();
+      await expect(source).toBeVisible();
+      await source.focus();
+      await expect
+        .poll(() =>
+          source.evaluate((e) => {
+            const r = e.getBoundingClientRect();
+            const hit = document.elementFromPoint(
+              r.x + r.width / 2,
+              r.y + r.height / 2,
+            );
+            return e.contains(hit)
+              ? null
+              : {
+                  x: r.x,
+                  y: r.y,
+                  width: r.width,
+                  height: r.height,
+                  hit: hit?.tagName,
+                };
+          }),
+        )
+        .toBeNull();
+      await field.fill('中文归档');
+      await expect(page.locator('[data-storage-row]:visible')).toHaveCount(1);
+      await page.screenshot({
+        path: info.outputPath(`storage-${language}-${width}.png`),
+      });
+      if (language === 'zh' && width === 390)
+        await auditAcrossThemes(page, info, 'storage-table-navigation');
+      expect(writes).toEqual([]);
+    });
+  }
+
+test('returning from source storage retains the source focus after the refreshed list arrives', async ({
+  page,
+}) => {
+  const id = '00000000-0000-4000-8000-000000000091';
+  const at = '2026-12-04T00:00:00Z';
+  const storage = { dataBytes: 1, mediaBytes: 2, measuredAt: at };
+  const source = { id, name: '行业归档', itemCount: 2, storage };
+  let reads = 0,
+    release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let json: unknown = { items: [] };
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) json = { sources: [], serverTime: at };
+    if (path === '/api/settings') json = { language: 'zh' };
+    if (path === '/api/storage/overview') {
+      if (++reads === 3) await gate;
+      json = { sources: [source], volume: null };
+    }
+    if (path === `/api/storage/sources/${id}`)
+      json = { storage, files: [{ title: '原始资料', bytes: 2 }] };
+    await route.fulfill({ json });
+  });
+  await page.goto('/#settings/storage');
+  const button = page.locator(`[data-storage-source="${id}"]`);
+  await button.click();
+  await expect(page.locator('.storage-files')).toBeVisible();
+  await page.locator('#storage-back').click();
+  await expect(button).toBeFocused();
+  const retained = await button.elementHandle();
+  await expect.poll(() => reads).toBe(3);
+  release();
+  await expect.poll(() => retained!.evaluate((e) => e.isConnected)).toBe(false);
+  await expect(button).toBeFocused();
+});
+
 test('storage reflects server protection and previews a shared file before deleting', async ({
   page,
 }, info) => {
@@ -37,7 +399,7 @@ test('storage reflects server protection and previews a shared file before delet
     const url = new URL(route.request().url());
     const path = url.pathname;
     let json: unknown = {};
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       json = {
         sources: [
           {
@@ -79,6 +441,7 @@ test('storage reflects server protection and previews a shared file before delet
     if (path === '/api/storage/retention/preview')
       json = {
         token: '00000000-0000-4000-8000-000000000010',
+        effectiveDays: route.request().postDataJSON().days ?? retentionDays,
         sourceCount: 2,
         itemCount: 1,
         protectedCount: 0,
@@ -175,7 +538,9 @@ test('storage reflects server protection and previews a shared file before delet
   await panel.getByLabel('存储排序').selectOption('count');
   await expect(panel.getByRole('row').nth(1)).toContainText('行业快报');
   await panel.getByRole('button', { name: '视频归档', exact: true }).click();
-  await expect(panel.getByLabel('数据保留期限')).toHaveCount(0);
+  await expect(
+    panel.getByRole('combobox', { name: '数据保留期限', exact: true }),
+  ).toBeEnabled();
   await panel.getByRole('button', { name: /预览清理.*共享回放/ }).click();
   const confirmation = page.getByRole('dialog', { name: '删除这条内容？' });
   await expect(confirmation.getByText('预计释放媒体空间 0 B')).toBeVisible();
@@ -200,177 +565,9 @@ test('storage reflects server protection and previews a shared file before delet
   await page.locator('#nav-all').click();
   const sourceCard = page
     .locator('#source-list')
-    .getByRole('button', { name: /视频归档/ });
+    .getByRole('option', { name: /视频归档/ });
   await expect(sourceCard).toBeVisible();
-  await expect(sourceCard).toContainText(/0\s*条/);
+  await expect(page.locator('#item-count')).toHaveText('0');
   await expect(sourceCard).not.toContainText('MiB');
   await expect(page.locator('#source-detail')).not.toContainText('MiB');
-});
-
-test('source retention can be adjusted independently and restored to the current default', async ({
-  page,
-}) => {
-  const sources = [
-    {
-      id: '00000000-0000-4000-8000-000000000001',
-      name: '来源甲',
-      retentionDays: null as number | null,
-    },
-    {
-      id: '00000000-0000-4000-8000-000000000002',
-      name: '来源乙',
-      retentionDays: null as number | null,
-    },
-    {
-      id: '00000000-0000-4000-8000-000000000003',
-      name: '来源丙',
-      retentionDays: null as number | null,
-    },
-  ];
-  let defaultDays = 0;
-  let revision = 1;
-  let acceptChange = true;
-  let failNextSave = false;
-  let sourceDetailsRead = 0;
-  page.on('dialog', async (dialog) => {
-    expect(dialog.message()).toContain('永久删除');
-    if (acceptChange) await dialog.accept();
-    else await dialog.dismiss();
-  });
-  let preview: { sourceId?: string; days: number | null } | undefined;
-  const settings = (sourceId?: string | null) => {
-    const days = sourceId
-      ? sources.find((source) => source.id === sourceId)!.retentionDays
-      : defaultDays;
-    return {
-      days,
-      defaultDays,
-      effectiveDays: days ?? defaultDays,
-      revision,
-      lastRunAt: null,
-      lastDeleted: 0,
-      pendingMediaCount: 0,
-    };
-  };
-  await page.route('**/api/**', async (route) => {
-    const url = new URL(route.request().url());
-    const path = url.pathname;
-    let json: unknown = {};
-    if (path === '/api/settings')
-      json = { language: { value: 'zh', configured: true } };
-    if (path === '/api/overview')
-      json = { sources: [], serverTime: new Date().toISOString() };
-    if (path === '/api/storage/status') json = { volume: null };
-    if (path === '/api/storage/overview')
-      json = {
-        volume: null,
-        sources: sources.map((source) => ({
-          ...source,
-          itemCount: 0,
-          storage: null,
-        })),
-      };
-    if (path.startsWith('/api/storage/sources/')) {
-      sourceDetailsRead++;
-      json = { storage: null, files: [] };
-    }
-    if (path === '/api/storage/retention/preview') {
-      preview = route.request().postDataJSON();
-      json = {
-        token: 'preview-token',
-        sourceCount: preview?.sourceId
-          ? 1
-          : sources.filter((source) => source.retentionDays === null).length,
-        itemCount: 0,
-        protectedCount: 0,
-        mediaBytes: 0,
-      };
-    }
-    if (path === '/api/storage/retention') {
-      if (route.request().method() === 'PUT') {
-        if (failNextSave) {
-          failNextSave = false;
-          await route.fulfill({
-            status: 409,
-            json: { error: 'STORAGE_PREVIEW_CHANGED' },
-          });
-          return;
-        }
-        expect(route.request().postDataJSON()).toEqual({
-          token: 'preview-token',
-        });
-        if (preview!.sourceId)
-          sources.find(
-            (source) => source.id === preview!.sourceId,
-          )!.retentionDays = preview!.days;
-        else defaultDays = preview!.days!;
-        revision++;
-        json = settings(preview!.sourceId);
-      } else json = settings(url.searchParams.get('sourceId'));
-    }
-    await route.fulfill({ json });
-  });
-  await page.goto('/#settings/storage');
-  const panel = page.getByRole('tabpanel', { name: '存储管理' });
-  const retention = panel.getByLabel('数据保留期限');
-  const edit = (name: string) =>
-    panel.getByRole('combobox', {
-      name: `调整「${name}」的保留期限`,
-      exact: true,
-    });
-  const confirm = async () => {
-    await panel.getByRole('button', { name: '预览变更' }).click();
-    await panel.getByRole('button', { name: '确认保存' }).click();
-    await expect(retention).toBeEnabled();
-  };
-  await expect(edit('来源甲')).toHaveValue('inherit');
-  await expect(edit('来源甲').locator('option:checked')).toHaveText(
-    '继承默认（保留全部）',
-  );
-  acceptChange = false;
-  await edit('来源甲').selectOption('30');
-  await expect(edit('来源甲')).toBeEnabled();
-  await expect(edit('来源甲')).toHaveValue('inherit');
-  expect(sources[0].retentionDays).toBe(null);
-  acceptChange = true;
-  for (const [index, days] of [30, 90].entries()) {
-    await edit(sources[index].name).selectOption(String(days));
-    await expect(edit(sources[index].name)).toBeEnabled();
-    expect(preview).toEqual({ sourceId: sources[index].id, days });
-    expect(defaultDays).toBe(0);
-    await expect(edit(sources[index].name)).toHaveValue(String(days));
-    await expect(
-      panel.getByRole('heading', { name: '默认保留期限' }),
-    ).toBeVisible();
-  }
-  expect(sourceDetailsRead).toBe(0);
-  await expect(edit('来源丙').locator('option:checked')).toHaveText(
-    '继承默认（保留全部）',
-  );
-  await retention.selectOption('days');
-  await panel.getByLabel('保留天数').fill('180');
-  await confirm();
-  await expect(edit('来源甲')).toHaveValue('30');
-  await expect(edit('来源乙')).toHaveValue('90');
-  await expect(edit('来源丙').locator('option:checked')).toHaveText(
-    '继承默认（保留 180 天）',
-  );
-  failNextSave = true;
-  await edit('来源乙').selectOption('365');
-  await expect(edit('来源乙')).toBeEnabled();
-  await expect(edit('来源乙')).toHaveValue('90');
-  await expect(panel.getByRole('alert')).toBeVisible();
-  await edit('来源甲').selectOption('inherit');
-  await expect(edit('来源甲')).toBeEnabled();
-  await expect(edit('来源甲').locator('option:checked')).toHaveText(
-    '继承默认（保留 180 天）',
-  );
-  await edit('来源乙').selectOption('0');
-  await expect(edit('来源乙')).toBeEnabled();
-  await expect(edit('来源乙')).toHaveValue('0');
-  await page.reload();
-  await expect(edit('来源甲').locator('option:checked')).toHaveText(
-    '继承默认（保留 180 天）',
-  );
-  await expect(edit('来源乙')).toHaveValue('0');
 });

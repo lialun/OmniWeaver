@@ -9,6 +9,13 @@ import type { Database } from './database.ts';
 import { createSecretBox } from './secrets.ts';
 
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
+async function checkDriverRevision(tx: import('./database.ts').SqlSession,key:string,expected?:string|null){
+  // One key can be created concurrently even when no row exists to lock.
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext('auth-driver'),hashtext($1))",[key]);
+  const [row]=(await tx.query('SELECT updated_at FROM auth_drivers WHERE key=$1 FOR UPDATE',[key])).rows;
+  if(expected!==undefined && expected!==(row?iso(row.updated_at):null))
+    throw new CollectionError('AUTH_DRIVER_CHANGED','登录驱动已变更，请读取当前定义再操作。');
+}
 const optionalIso = (value: unknown) => (value == null ? null : iso(value));
 const columns =
   'id,driver_key,label,config,account_key,account_name,auth_context_key,last_completed_method,verified_at,last_checked_at,last_error,created_at,updated_at';
@@ -58,7 +65,7 @@ export function authContextKey(config: ConnectionConfig): string {
   } = connectionConfig(config);
   return createHash('sha256').update(canonical(authorization)).digest('hex');
 }
-/** Adding read-only checks at already authorized credential origins does not replace an account. */
+/** Display links and read-only checks at authorized credential origins do not replace an account. */
 export function retainsCredentials(
   previous: ConnectionConfig,
   next: ConnectionConfig,
@@ -68,7 +75,7 @@ export function retainsCredentials(
     credentialTargets: [],
     defaultMethod: null,
     useProxy: false,
-    policy: { ...config.policy, network: [] },
+    policy: { ...config.policy, network: [], externalOrigins: [] },
   });
   if (
     canonical(strip(previous)) !== canonical(strip(next)) ||
@@ -177,7 +184,7 @@ export function connectionConfig(
 }
 export function createAuthStore(
   db: Database,
-  options: { apiToken: string; secretKey?: string },
+  options: { apiToken: string; secretKey?: string; hasSources?: boolean },
 ) {
   const box = createSecretBox(options);
   function encode(bundle: CredentialBundle) {
@@ -200,6 +207,7 @@ export function createAuthStore(
   }
   const store = {
     async unboundSourceCount(driverKey: string) {
+      if (options.hasSources === false) return 0;
       return Number(
         (
           await db.query(
@@ -240,46 +248,30 @@ export function createAuthStore(
           }
         : undefined;
     },
-    async saveDriver(input: Omit<LoginDriverRecord, 'updatedAt'>) {
-      await db.query(
-        `INSERT INTO auth_drivers(key,name,description,definition,code,computations,code_hash)
-        VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7) ON CONFLICT(key) DO UPDATE SET
-        name=EXCLUDED.name,description=EXCLUDED.description,definition=EXCLUDED.definition,code=EXCLUDED.code,
-        computations=EXCLUDED.computations,code_hash=EXCLUDED.code_hash,updated_at=clock_timestamp()`,
-        [
-          input.key,
-          input.name,
-          input.description,
-          JSON.stringify(input.definition),
-          input.code,
-          JSON.stringify(input.computations),
-          input.codeHash,
-        ],
-      );
-      return (await store.getDriver(input.key))!;
+    async saveDriver(input: Omit<LoginDriverRecord, 'updatedAt'>, expectedUpdatedAt?: string | null) {
+      return db.transaction(async tx => {
+        await checkDriverRevision(tx,input.key,expectedUpdatedAt);
+        const [row]=(await tx.query(
+          `INSERT INTO auth_drivers(key,name,description,definition,code,computations,code_hash)
+          VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7) ON CONFLICT(key) DO UPDATE SET
+          name=EXCLUDED.name,description=EXCLUDED.description,definition=EXCLUDED.definition,code=EXCLUDED.code,
+          computations=EXCLUDED.computations,code_hash=EXCLUDED.code_hash,
+          updated_at=GREATEST(clock_timestamp(),auth_drivers.updated_at+interval '1 millisecond') RETURNING updated_at`,
+          [input.key,input.name,input.description,JSON.stringify(input.definition),input.code,JSON.stringify(input.computations),input.codeHash],
+        )).rows;
+        return {...input, updatedAt:iso(row.updated_at)};
+      });
     },
-    async deleteDriver(key: string) {
-      if (
-        (
-          await db.query(
-            'SELECT id FROM auth_connections WHERE driver_key=$1 LIMIT 1',
-            [key],
-          )
-        ).rows.length
-      )
-        throw new CollectionError('AUTH_DRIVER_IN_USE');
+    async deleteDriver(key: string, expectedUpdatedAt?: string) {
       return db.transaction(async (tx) => {
-        await tx.query('DELETE FROM app_settings WHERE starts_with(key,$1)', [
+        await checkDriverRevision(tx,key,expectedUpdatedAt);
+        if ((await tx.query('SELECT id FROM auth_connections WHERE driver_key=$1 LIMIT 1',[key])).rows.length)
+          throw new CollectionError('AUTH_DRIVER_IN_USE');
+        const removed=(await tx.query('DELETE FROM auth_drivers WHERE key=$1 RETURNING key',[key])).rows.length>0;
+        if (removed) await tx.query('DELETE FROM app_settings WHERE starts_with(key,$1)', [
           `auth:${key}:app:`,
         ]);
-        return (
-          (
-            await tx.query(
-              'DELETE FROM auth_drivers WHERE key=$1 RETURNING key',
-              [key],
-            )
-          ).rows.length > 0
-        );
+        return removed;
       });
     },
     async siteTemplate(
@@ -409,6 +401,7 @@ export function createAuthStore(
       });
     },
     async members(id: string) {
+      if (options.hasSources === false) return [];
       return (
         await db.query(
           'SELECT id,name,url,use_proxy FROM sources WHERE auth_connection_id=$1 ORDER BY created_at,id',

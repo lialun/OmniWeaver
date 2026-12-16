@@ -21,4 +21,4 @@ export function readSkillFile(
   contentType: string;
   bytes: number;
 };
-export function skillCatalog(root: string): SkillEntry[];
+export function skillCatalog(root: string, include?: (id: string) => boolean): SkillEntry[];

@@ -54,7 +54,8 @@ if (!env.DATABASE_URL || !env.API_TOKEN || env.API_TOKEN.length < 24) {
       {
         cwd: root,
         stdio: 'inherit',
-        env: { ...env, DEV_DATABASE_URL: database.href },
+        // --no-deps reuses the configured database; this value only resolves the unused db service.
+        env: { ...env, POSTGRES_PASSWORD: env.POSTGRES_PASSWORD || 'unused-dev-database', DEV_DATABASE_URL: database.href },
       },
     );
     const interrupt = () => child.kill('SIGINT'),

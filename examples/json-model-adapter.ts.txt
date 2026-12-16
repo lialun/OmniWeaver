@@ -1,0 +1,36 @@
+import type { Context, Output } from '@omniweaver/model';
+
+// For chat-completions endpoints that sometimes wrap an entire JSON object in
+// one Markdown code block. Do not reinterpret text as a tool invocation.
+export default async function adapt(ctx: Context): Promise<Output> {
+  if (ctx.phase === 'stream') {
+    for (;;) {
+      const chunk = await ctx.read();
+      if (chunk === null) break;
+      await ctx.emit(chunk);
+    }
+    return null;
+  }
+  const { body } = ctx;
+  if (ctx.phase === 'response' && ctx.protocol === 'chat-completions' &&
+      ctx.operation === 'generate' && ctx.jsonObject && body &&
+      typeof body === 'object' && !Array.isArray(body) && Array.isArray(body.choices)) {
+    for (const choice of body.choices) {
+      if (!choice || typeof choice !== 'object' || Array.isArray(choice) || choice.finish_reason !== 'stop') continue;
+      const message = choice.message;
+      if (!message || typeof message !== 'object' || Array.isArray(message) ||
+          message.tool_calls || message.refusal || typeof message.content !== 'string') continue;
+      const match = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(message.content.trim());
+      if (!match) continue;
+      try {
+        const text = match[1].trim();
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+          message.content = text;
+      } catch {
+        // Leave malformed content for the caller's strict validator.
+      }
+    }
+  }
+  return { body };
+}

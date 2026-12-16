@@ -1,3 +1,4 @@
+import { textPrefix } from '@omniweaver/runtime';
 import { createHash, randomUUID } from 'node:crypto';
 import { CollectionError } from '@omniweaver/collector-engine';
 import type { AiUsageBinding, UsageTokens, UsageFinish } from '../usage.ts';
@@ -78,6 +79,7 @@ export function usageFetch(
   fetcher: typeof fetch,
   binding: AiUsageBinding,
   protocol: string,
+  maxResponseBytes: number,
 ): typeof fetch {
   let attempt = 0;
   let previousCallId = '';
@@ -111,7 +113,7 @@ export function usageFetch(
       reason: reason ?? (currentAttempt > 1 ? 'sdk_retry' : 'initial'),
     };
     const handle = await binding.service.start(context, {
-      model: typeof body.model === 'string' ? body.model.slice(0, 200) : '',
+      model: typeof body.model === 'string' ? textPrefix(body.model, 200) : '',
       protocol,
       logicalCallId,
       attempt: currentAttempt,
@@ -184,7 +186,19 @@ export function usageFetch(
       const choice = object(
         Array.isArray(v.choices) ? v.choices[0] : undefined,
       );
-      const reason = safeId(choice.finish_reason ?? response.status);
+      const responseStatus =
+        protocol === 'responses'
+          ? safeId(response.status ?? v.status)
+          : undefined;
+      const incompleteReason =
+        protocol === 'responses'
+          ? safeId(
+              object(response.incomplete_details ?? v.incomplete_details)
+                .reason,
+            )
+          : undefined;
+      const reason =
+        safeId(choice.finish_reason) ?? incompleteReason ?? responseStatus;
       if (reason) finishReason = reason;
       if (
         choice.finish_reason != null ||
@@ -198,7 +212,7 @@ export function usageFetch(
       if (
         v.type === 'error' ||
         v.type === 'response.failed' ||
-        v.type === 'response.incomplete'
+        responseStatus === 'failed'
       )
         upstreamFailed = true;
       const delta = object(choice.delta);
@@ -240,21 +254,24 @@ export function usageFetch(
       body.stream === true &&
       !response.headers.get('content-type')?.includes('application/json');
     let buffer = '';
-    let observedBytes = 0;
     let invalid = false;
+    let pendingCR = false;
     function consume(text: string, final = false) {
-      buffer += text;
-      if (buffer.length > 2 * 1024 * 1024) {
-        invalid = true;
-        buffer = '';
-        return;
-      }
       if (stream) {
-        buffer = buffer.replace(/\r\n/g, '\n');
+        const next = (pendingCR ? '\r' : '') + text;
+        pendingCR = !final && next.endsWith('\r');
+        buffer += (pendingCR ? next.slice(0, -1) : next).replace(
+          /\r\n?/g,
+          '\n',
+        );
         let index: number;
         while ((index = buffer.indexOf('\n\n')) >= 0) {
           const frame = buffer.slice(0, index);
           buffer = buffer.slice(index + 2);
+          if (frame.length > maxResponseBytes) {
+            invalid = true;
+            continue;
+          }
           const data = frame
             .split('\n')
             .filter((line) => line.startsWith('data:'))
@@ -267,18 +284,29 @@ export function usageFetch(
               invalid = true;
             }
         }
+        if (buffer.length > maxResponseBytes) {
+          invalid = true;
+          buffer = '';
+        }
         if (final && buffer.trim()) {
           const tail = buffer;
           buffer = '';
           consume(`${tail}\n\n`);
         }
-      } else if (final && buffer) {
-        try {
-          observe(JSON.parse(buffer));
-        } catch {
+      } else {
+        buffer += text;
+        if (buffer.length > maxResponseBytes) {
           invalid = true;
+          buffer = '';
         }
-        buffer = '';
+        if (final && buffer) {
+          try {
+            observe(JSON.parse(buffer));
+          } catch {
+            invalid = true;
+          }
+          buffer = '';
+        }
       }
     }
     return new Response(
@@ -305,25 +333,42 @@ export function usageFetch(
               reader.releaseLock();
               return;
             }
-            observedBytes += value.byteLength;
-            if (observedBytes <= 8 * 1024 * 1024)
-              consume(decoder.decode(value, { stream: true }));
-            else invalid = true;
+            consume(decoder.decode(value, { stream: true }));
             controller.enqueue(value);
           } catch (error) {
-            await finish(
-              init.signal?.aborted ? 'aborted' : 'failed',
-              init.signal?.aborted ? 'REQUEST_ABORTED' : 'STREAM_FAILED',
-            );
-            controller.error(error);
+            let failure = error;
+            try {
+              await finish(
+                !response.ok
+                  ? 'failed'
+                  : init.signal?.aborted
+                    ? 'aborted'
+                    : 'failed',
+                !response.ok
+                  ? `HTTP_${response.status}`
+                  : init.signal?.aborted
+                    ? 'REQUEST_ABORTED'
+                    : 'STREAM_FAILED',
+              );
+            } catch (accountingError) {
+              failure = accountingError;
+            }
+            reader.releaseLock();
+            controller.error(failure);
           }
         },
         async cancel(reason) {
           try {
             await reader.cancel(reason);
           } finally {
-            await finish('aborted', 'STREAM_CANCELLED');
-            reader.releaseLock();
+            try {
+              await finish(
+                response.ok ? 'aborted' : 'failed',
+                response.ok ? 'STREAM_CANCELLED' : `HTTP_${response.status}`,
+              );
+            } finally {
+              reader.releaseLock();
+            }
           }
         },
       }),

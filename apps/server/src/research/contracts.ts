@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { sourceInputSchema } from '@omniweaver/collector-engine';
 import { tableId } from '../tables/service.ts';
 import { browserProviderSchema } from '@omniweaver/collector-sdk/contracts';
+import { taskMcpToolName } from '../tasks/contracts.ts';
 
 export const researchTaskInput = z
   .object({
@@ -10,9 +11,9 @@ export const researchTaskInput = z
     objective: z.string().trim().min(1).max(12000),
     guidance: z.string().trim().max(6000).default(''),
     mode: z.enum(['find', 'collect']).default('collect'),
-    modelProfileId: z.uuid().nullable().default(null),
+    modelProfileId: z.uuid().toLowerCase().nullable().default(null),
     seedUrls: z.array(z.string().url().max(2048)).max(30).default([]),
-    sourceIds: z.array(z.uuid()).max(100).default([]),
+    sourceIds: z.array(z.uuid().toLowerCase()).max(100).default([]),
     contextTables: z.array(tableId).max(10).default([]),
     enabled: z.boolean().default(false),
     intervalSeconds: z.number().int().min(3600).max(31536000).default(604800),
@@ -52,7 +53,7 @@ export const researchChannelSearchInput = z
   .strict();
 export const researchTopicPlanResult = z
   .object({
-    reuse: z.array(z.uuid()).max(10),
+    reuse: z.array(z.uuid().toLowerCase()).max(10),
     drafts: z.array(researchTaskDraft).max(6),
   })
   .strict();
@@ -61,10 +62,10 @@ export type ResearchTaskInput = z.output<typeof researchTaskInput>;
 /** A persisted discussion reference. It grants no additional tool/read scope. */
 export const researchSelection = z
   .object({
-    taskId: z.uuid(),
-    runId: z.uuid().optional(),
+    taskId: z.uuid().toLowerCase(),
+    runId: z.uuid().toLowerCase().optional(),
     candidateUrl: z.string().url().max(2048).optional(),
-    itemId: z.uuid().optional(),
+    itemId: z.uuid().toLowerCase().optional(),
     articleUrl: z.string().url().max(2048).optional(),
     label: z.string().trim().min(1).max(600),
     scope: z.enum(['direction', 'source', 'item', 'similar']),
@@ -108,7 +109,7 @@ export const researchTaskPatch = z
     guidance: researchTaskInput.shape.guidance.unwrap().optional(),
     enabled: z.boolean().optional(),
     mode: researchTaskInput.shape.mode.unwrap().optional(),
-    modelProfileId: z.uuid().nullable().optional(),
+    modelProfileId: z.uuid().toLowerCase().nullable().optional(),
     intervalSeconds: researchTaskInput.shape.intervalSeconds
       .unwrap()
       .optional(),
@@ -126,6 +127,7 @@ export const researchTaskPatch = z
   );
 export type ResearchTaskPatch = z.output<typeof researchTaskPatch>;
 export type ResearchTask = ResearchTaskInput & {
+  revision:number;
   id: string;
   nextRunAt: string;
   summary: string;
@@ -182,8 +184,8 @@ export const researchPageInput = z
   });
 export const researchSearchBinding = z
   .object({
-    connectionId: z.uuid(),
-    toolName: z.string().trim().min(1).max(120),
+    connectionId: z.uuid().toLowerCase(),
+    toolName: taskMcpToolName,
   })
   .strict();
 export const researchSearchInput = z
@@ -299,8 +301,8 @@ export const researchPageResult = z.object({
 });
 export const researchGuidanceInput = z
   .object({
-    taskId: z.uuid().optional(),
-    runId: z.uuid().optional(),
+    taskId: z.uuid().toLowerCase().optional(),
+    runId: z.uuid().toLowerCase().optional(),
     previousDraft: guidanceDraft.optional(),
     messages: z
       .array(
@@ -419,7 +421,7 @@ export const candidateInput = z
       .default('pending'),
     contentKind: z.enum(['article', 'structured']).default('article'),
     assessment: channelAssessment.optional(),
-    existingSourceId: z.uuid().optional(),
+    existingSourceId: z.uuid().toLowerCase().optional(),
     definition: sourceInputSchema.optional(),
   })
   .strict()
@@ -433,6 +435,7 @@ export const candidateInput = z
 export type CandidateInput = z.output<typeof candidateInput>;
 export type ResearchCandidate = Omit<CandidateInput, 'status'> & {
   taskFingerprint?: string;
+  sourceRevision?: string;
   id: string;
   taskId: string;
   status: CandidateInput['status'] | 'integrated' | 'failed';
@@ -452,6 +455,7 @@ export type ResearchFinding = Omit<ResearchCandidate, 'definition'> & {
     collectionRunId: string;
     repeatRunId: string;
     identityStable: true;
+    schedule?: 'enabled' | 'held' | 'paused';
     persistedCoverage?: ResearchContentCoverage;
   };
   itemsOrigin?: 'collected' | 'existing';
@@ -519,7 +523,14 @@ export type ResearchRun = {
     }>;
     findings?: ResearchFinding[];
     mode?: ResearchTaskInput['mode'];
-    exploration?: import('../ai/research-exploration.ts').Exploration;
+    flow?: {
+      revision: string | null;
+      plan: import('../policies/flow.ts').ResearchPlan;
+      started: Array<'verify'|'discover'>;
+      resumed?: boolean;
+      authorOrder?: string[];
+    };
+    exploration?: import('./host.ts').Exploration;
     steps: Array<{
       tool: string;
       target?: string;

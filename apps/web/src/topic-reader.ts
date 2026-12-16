@@ -1,6 +1,7 @@
 import { activeLanguage } from './i18n';
 import { copyText } from './copy-text';
 import { textPreview } from './text-preview';
+import { distinctReadingFields } from './reading-fields';
 import {
   contentBody,
   managedMarkdown,
@@ -282,6 +283,29 @@ export function present(
       '</ul>'
     );
   const text = scalar(data);
+  if (format === 'date' && text) {
+    const date = new Date(text);
+    const calendarDay = /^\d{4}-\d{2}-\d{2}$/.test(text);
+    const timestamp =
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(text);
+    const calendar = new Date(text.slice(0, 10));
+    if (
+      (calendarDay || timestamp) &&
+      Number.isFinite(date.valueOf()) &&
+      Number.isFinite(calendar.valueOf()) &&
+      calendar.toISOString().slice(0, 10) === text.slice(0, 10)
+    )
+      return esc(
+        new Intl.DateTimeFormat(tr('zh-CN', 'en-US'), {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          ...(calendarDay
+            ? { timeZone: 'UTC' }
+            : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
+        }).format(date),
+      );
+  }
   if (format === 'markdown')
     return managedMarkdown(text, topicId ? { topicId } : undefined);
   const url = safeUrl(text);
@@ -308,8 +332,10 @@ export class Reader implements TopicReadingSurface {
   private saved: Map<string, Bookmark>;
   private read: Set<string>;
   private request?: AbortController;
+  private originalRequest?: AbortController;
   private listHash = '';
   private listPosition = 0;
+  private listTarget = '';
   private mediaObserver?: IntersectionObserver;
   private mediaCache = new Map<
     string,
@@ -387,7 +413,11 @@ export class Reader implements TopicReadingSurface {
         if (asset && /^[a-f0-9]{64}$/.test(asset)) {
           event.preventDefault();
           event.stopPropagation();
-          previewAsset(asset, preview?.dataset.assetGallery?.split(','));
+          previewAsset(
+            asset,
+            preview?.dataset.assetGallery?.split(','),
+            preview,
+          );
           return;
         }
         const anchor = event.target.closest<HTMLAnchorElement>('a[href^="#"]');
@@ -398,6 +428,7 @@ export class Reader implements TopicReadingSurface {
         ) {
           this.listHash = topicHref(this.topic.id, this.state());
           this.listPosition = window.scrollY;
+          this.listTarget = anchor.hash;
         }
         if (
           anchor &&
@@ -406,7 +437,20 @@ export class Reader implements TopicReadingSurface {
           return;
         if (anchor && anchor.hash !== '#reader-main') {
           event.preventDefault();
-          this.context.navigate(new URLSearchParams(anchor.hash.split('?')[1]));
+          const next = new URLSearchParams(anchor.hash.split('?')[1]);
+          const current = this.state();
+          if (
+            this.context.openOriginal &&
+            anchor.hash.split('?')[0] === '#topic/' + this.topic.id &&
+            next.has('original') &&
+            current.get('item') &&
+            next.get('item') === current.get('item') &&
+            (next.get('view') ?? this.topic.views[0]?.id) ===
+              (current.get('view') ?? this.topic.views[0]?.id) &&
+            this.root.querySelector('.reader-detail')
+          )
+            void this.openCitedOriginal(next, anchor);
+          else this.context.navigate(next);
           return;
         }
         const button = event.target.closest('button');
@@ -508,8 +552,38 @@ export class Reader implements TopicReadingSurface {
 
   dispose() {
     this.request?.abort();
+    this.originalRequest?.abort();
     this.lifetime.abort();
     this.mediaObserver?.disconnect();
+  }
+
+  private async openCitedOriginal(state: URLSearchParams, trigger?: HTMLElement) {
+    const original = state.get('original');
+    if (!original || !this.context.openOriginal) return;
+    const next = new URLSearchParams(this.state());
+    next.delete('original');
+    this.context.navigate(next, true);
+    this.originalRequest?.abort();
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(original)) return;
+    const controller = new AbortController();
+    this.originalRequest = controller;
+    const target = this.root.querySelector<HTMLElement>('[data-reader-content]')!;
+    target.querySelector('[data-original-error]')?.remove();
+    try {
+      await this.context.openOriginal(
+        original.toLowerCase(),
+        trigger ?? target.querySelector<HTMLElement>('h2') ?? target,
+        controller.signal,
+      );
+    } catch (error) {
+      if (!controller.signal.aborted)
+        target.insertAdjacentHTML(
+          'afterbegin',
+          `<p role="alert" data-original-error class="reader-status">${esc((error as Error).message)} <a href="${esc(topicHref(this.topic.id, state))}">${tr('重试打开原文', 'Retry opening original')}</a></p>`,
+        );
+    } finally {
+      if (this.originalRequest === controller) this.originalRequest = undefined;
+    }
   }
 
   private get savedKey() {
@@ -588,9 +662,9 @@ export class Reader implements TopicReadingSurface {
       <span aria-hidden="true">${saved ? '★' : '☆'}</span></button>`;
   }
 
-  private badges(view: View, row: Row) {
+  private badges(view: View, row: Row, byline?: string) {
     return view.fields
-      .filter((entry) => entry.format === 'badge')
+      .filter((entry) => entry.format === 'badge' && entry.key !== byline)
       .map((entry) => {
         const value = scalar(field(row, entry.key));
         const label = `${entry.label}: ${value}`;
@@ -663,7 +737,7 @@ export class Reader implements TopicReadingSurface {
     const relation = view.reader?.related;
     return `<article class="reader-card reader-card-${mode}${this.read.has(storageKey(view, item)) ? ' is-read' : ''}">
       <div class="reader-gutter">${index ? `<span class="reader-rank">${String(index).padStart(2, '0')}</span>` : `<time datetime="${esc(date)}">${esc(timeText(date))}</time>`}</div>
-      <div class="reader-card-body"><div class="reader-card-top"><p class="reader-meta">${meta}${this.badges(view, row)}</p>
+      <div class="reader-card-body"><div class="reader-card-top"><p class="reader-meta">${meta}${this.badges(view, row, view.reader?.byline)}</p>
         <div>${this.metric(view, row)}${this.saveButton(view, row)}</div></div>
         <h2><a href="${esc(this.href(view.id, { item }))}">${esc(title(view, row))}</a></h2>
         ${text ? `<p class="reader-summary">${esc(text)}</p>` : ''}
@@ -805,8 +879,22 @@ export class Reader implements TopicReadingSurface {
           : ''
       }
       </div><div data-reader-content><p role="status" class="reader-status">${tr('正在读取…', 'Loading…')}</p></div></section><button type="button" class="reader-to-top" data-reader-top aria-label="${tr('回到顶部', 'Back to top')}"${window.scrollY < 500 ? ' hidden' : ''}>↑</button>`;
-    if (this.navigation)
+    if (this.navigation) {
+      for (const button of this.navigation.querySelectorAll<HTMLElement>(
+        '[data-result-view]',
+      ))
+        button.setAttribute(
+          'aria-pressed',
+          String(button.dataset.resultView === selected),
+        );
+      const more = this.navigation.querySelector('.topic-more-views');
+      const current = more?.querySelector<HTMLElement>('[aria-pressed="true"]');
+      const summary = more?.querySelector('summary');
+      if (summary)
+        summary.textContent =
+          (current?.textContent ?? tr('更多视图', 'Other views')) + ' ⌄';
       this.root.querySelector('.reader-toolbar')!.prepend(this.navigation);
+    }
   }
 
   private async detail(
@@ -815,6 +903,7 @@ export class Reader implements TopicReadingSurface {
     target: HTMLElement,
     signal: AbortSignal,
   ) {
+    const entryFocus = document.activeElement;
     const candidate = view.reader?.identity;
     let page = await rows(
       view,
@@ -834,24 +923,41 @@ export class Reader implements TopicReadingSurface {
     const key = storageKey(view, item);
     this.read.add(key);
     remember(this.readKey, [...this.read].slice(-1000));
-    const fields = view.fields
-      .slice(1)
-      .filter(
-        (entry) =>
-          !['date', 'metadata', 'badge'].includes(entry.format ?? '') &&
-          entry.key !== view.reader?.original &&
-          entry.key !== view.reader?.summary &&
-          entry.key !== view.reader?.metric?.field,
-      );
+    const summaryEntry = view.fields.find(
+      (entry) => entry.key === view.reader?.summary,
+    );
+    const summaryValue = field(selected, view.reader?.summary);
+    const showSummary =
+      view.reader?.summary &&
+      scalar(summaryValue).trim() &&
+      scalar(summaryValue).trim() !== title(view, selected).trim();
+    const primaryDate =
+      view.reader?.date ??
+      view.fields.find((entry) => entry.format === 'date')?.key;
+    const fields = distinctReadingFields(
+      view.fields
+        .slice(1)
+        .filter(
+          (entry) =>
+            !['metadata', 'badge'].includes(entry.format ?? '') &&
+            !(entry.format === 'date' && entry.key === primaryDate) &&
+            entry.key !== view.reader?.original &&
+            entry.key !== view.reader?.metric?.field,
+        ),
+      selected.value,
+      view.reader?.summary,
+    ).filter((entry) => entry.key !== view.reader?.summary);
     const back = this.listHash || this.href(view.id);
     const collectedId = scalar(field(selected, view.itemField));
     const hasCollectedItem =
       /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(collectedId);
+    const metadata =
+      this.metadata(view, selected) + this.badges(view, selected);
     target.innerHTML = `<article class="reader-detail" data-section="overview"><a class="reader-back" href="${esc(back)}">← ${tr('返回列表', 'Back to list')}</a>
-      <header><p class="reader-meta">${this.metadata(view, selected)}${this.badges(view, selected)}</p><h2>${esc(title(view, selected))}</h2>
+      <header>${metadata ? `<p class="reader-meta">${metadata}</p>` : ''}<h2 tabindex="-1">${esc(title(view, selected))}</h2>
       <div class="reader-detail-actions">${this.metric(view, selected)}${this.actions(view, selected)}
       <button type="button" class="reader-share" data-copy-link>${tr('复制链接', 'Copy link')}</button></div></header>
-      ${view.reader?.summary && summary(view, selected) ? `<div class="reader-lead">${esc(scalar(field(selected, view.reader.summary)))}</div>` : ''}
+      ${showSummary ? `<div class="reader-lead">${present(summaryValue, summaryEntry?.format, this.topic.id)}</div>` : ''}
       ${view.reader?.related ? `<nav class="reader-section-nav" aria-label="${tr('内容导航', 'Content navigation')}"><button type="button" data-jump="overview">${tr('概览', 'Overview')}</button><button type="button" data-jump="reports">${tr('报道时间线', 'Coverage timeline')}</button></nav>` : ''}
       ${fields
         .map((entry) => {
@@ -919,9 +1025,12 @@ export class Reader implements TopicReadingSurface {
         { signal },
       );
     }
-    this.root
-      .querySelector<HTMLElement>('#reader-main')
-      ?.focus({ preventScroll: true });
+    if (document.activeElement === entryFocus) {
+      target
+        .querySelector<HTMLElement>('.reader-detail header h2')
+        ?.focus({ preventScroll: true });
+      window.scrollTo({ top: 0 });
+    }
     if (view.reader?.mode === 'briefing') {
       const headers = [
         ...target.querySelectorAll<HTMLElement>(
@@ -1142,18 +1251,18 @@ export class Reader implements TopicReadingSurface {
       <span class="reader-unread-indicator" aria-hidden="true"></span>
       ${unread ? tr('显示全部', 'Show all') : tr('只看未读', 'Unread only')}</a>`
         : ''
-    }</div>${
+    }</div><div class="reader-feed-layout">${
       featured && highlights?.items.length
-        ? `<section class="reader-highlight"><div><h2>${esc(featured.title)}</h2>
-      <a href="${this.href(featured.id)}">${tr('查看全部', 'View all')} →</a></div><ol>${highlights.items
+        ? `<details class="reader-highlight"${this.root.clientWidth > 640 ? ' open' : ''}><summary><h2>${esc(featured.title)}</h2>
+      <a href="${this.href(featured.id)}">${tr('查看全部', 'View all')} →</a></summary><ol>${highlights.items
         .map((row, index) => {
           const count = Number(field(row, featured.reader?.coverageCount));
           return `<li><span class="reader-hot-rank">${index + 1}</span><a href="${esc(this.href(featured.id, { item: identity(featured, row) }))}">${esc(title(featured, row))}</a>${Number.isSafeInteger(count) && count > 1 ? `<span class="reader-hot-coverage">${tr(`${count} 篇报道`, `${count} reports`)}</span>` : ''}${this.metric(featured, row)}</li>`;
         })
-        .join('')}</ol></section>`
+        .join('')}</ol></details>`
         : ''
     }
-      ${view.reader?.recentHours ? `<p class="reader-meta">${tr(`过去 ${view.reader.recentHours} 小时`, `Past ${view.reader.recentHours} hours`)}</p>` : ''}
+      <div class="reader-feed-stream">${view.reader?.recentHours ? `<p class="reader-meta">${tr(`过去 ${view.reader.recentHours} 小时`, `Past ${view.reader.recentHours} hours`)}</p>` : ''}
 
       ${cards || `<div class="reader-status" role="status"><p>${q ? tr('没有匹配的结果。', 'No matches.') : tr('此页暂无内容。', 'Nothing on this page.')}</p>${q || facet || preset || unread || offset ? `<a href="${esc(this.href(view.id))}">${tr('清除筛选，查看全部', 'Clear filters and show all')}</a>` : ''}</div>`}
       ${
@@ -1162,7 +1271,7 @@ export class Reader implements TopicReadingSurface {
         ${offset ? `<a href="${esc(this.href(view.id, { q, unread, facet, preset, offset: Math.max(0, offset - pageSize) }))}">${tr('上一页', 'Previous')}</a>` : ''}
         ${page.nextOffset !== null ? `<a href="${esc(this.href(view.id, { q, unread, facet, preset, offset: page.nextOffset }))}">${tr('下一页', 'Next')}</a>` : ''}</nav>`
           : ''
-      }`;
+      }</div></div>`;
     this.observeMedia(signal);
   }
 
@@ -1203,6 +1312,7 @@ export class Reader implements TopicReadingSurface {
   }
 
   async show() {
+    this.originalRequest?.abort();
     this.request?.abort();
     this.mediaObserver?.disconnect();
     this.mediaCache.clear();
@@ -1215,12 +1325,19 @@ export class Reader implements TopicReadingSurface {
       this.topic.views[0];
     const selected = picked === savedView ? picked : (view?.id ?? '');
     const item = state.get('item');
+    const returning =
+      !item &&
+      topicHref(this.topic.id, state) === this.listHash &&
+      Boolean(this.root.querySelector('.reader-detail')) &&
+      (this.root.contains(document.activeElement) ||
+        document.activeElement === document.body);
     const q = (state.get('q') ?? '').trim().slice(0, 300);
     const offset = Math.max(
       0,
       Math.min(100000, Number.parseInt(state.get('offset') ?? '', 10) || 0),
     );
     this.shell(view, selected, q);
+    const entryFocus = document.activeElement;
     const target = this.root.querySelector<HTMLElement>(
       '[data-reader-content]',
     )!;
@@ -1240,7 +1357,6 @@ export class Reader implements TopicReadingSurface {
           if (view.reader?.mode === 'briefing' && !q)
             await this.issues(view, target, controller.signal, offset);
           else await this.detail(view, item, target, controller.signal);
-          if (!controller.signal.aborted) window.scrollTo({ top: 0 });
         } else
           await this.list(
             view,
@@ -1252,14 +1368,41 @@ export class Reader implements TopicReadingSurface {
             state.get('facet') ?? '',
             state.get('preset') ?? '',
           );
-        if (!item && !controller.signal.aborted)
-          window.scrollTo({
-            top:
-              topicHref(this.topic.id, this.state()) === this.listHash
-                ? this.listPosition
-                : 0,
-          });
       } else target.textContent = tr('暂无阅读视图。', 'No reading views.');
+      if (
+        !item &&
+        !controller.signal.aborted &&
+        document.activeElement === entryFocus
+      ) {
+        window.scrollTo({
+          top:
+            topicHref(this.topic.id, this.state()) === this.listHash
+              ? this.listPosition
+              : 0,
+        });
+        if (returning) {
+          const origin = [
+            ...this.root.querySelectorAll<HTMLAnchorElement>('a[href]'),
+          ].find((link) => link.hash === this.listTarget);
+          const destination =
+            origin ??
+            this.root.querySelector<HTMLInputElement>('input[type="search"]');
+          destination?.focus({ preventScroll: true });
+          if (destination) {
+            const bounds = destination.getBoundingClientRect();
+            const top = Math.max(
+              0,
+              document
+                .querySelector('.platform-mobile-navigation')
+                ?.getBoundingClientRect().bottom ?? 0,
+            );
+            if (bounds.top < top || bounds.bottom > window.innerHeight)
+              destination.scrollIntoView({ block: 'center' });
+          }
+        }
+      }
+      if (state.has('original') && !controller.signal.aborted)
+        await this.openCitedOriginal(state);
     } catch (error) {
       if (!controller.signal.aborted)
         target.innerHTML = `<p role="alert" class="reader-status">${esc((error as Error).message)}</p><button type="button" data-retry>${tr('重试', 'Retry')}</button>`;

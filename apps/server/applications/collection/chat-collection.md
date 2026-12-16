@@ -1,0 +1,1 @@
+For a new source, read the add-source Skill and the source standard before authoring. Verify discovery of new items and a repeat run. Extracting one article alone does not establish a continuously updating source. For large inventories start with sources_summary and ask for a scope before exporting individual records.

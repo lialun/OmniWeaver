@@ -142,7 +142,7 @@ async function submitCookie(
   auth: ReturnType<typeof createAuthService>,
   value: string,
 ) {
-  const started = await auth.start('cookie-auth', 'cookie_import');
+  const started = await auth.start('cookie-auth', { method: 'cookie_import' });
   const interaction = (
     started as Extract<typeof started, { status: 'waiting_user' }>
   ).interaction!;
@@ -414,7 +414,7 @@ export default async function auth(ctx:AuthContext):Promise<AuthOutput> {
       defaultMethod: 'native',
       useProxy: false,
     });
-    const started = await auth.start('http-session-account', 'native');
+    const started = await auth.start('http-session-account', { method: 'native' });
     assert.equal(started.status, 'waiting_user');
     if (started.status !== 'waiting_user') assert.fail('expected interaction');
     const done = await auth.submit(started.sessionId, {

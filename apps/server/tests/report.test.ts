@@ -2,12 +2,18 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { createSecretBox } from '../src/persistence/secrets.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fixtureExecute } from '@omniweaver/runtime/testing';
+import { createCollectorEngine } from '@omniweaver/collector-engine';
 import { setup } from './helpers.ts';
 import { createReportService } from '../src/report/service.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createApiServer } from '../src/http/server.ts';
-import { SdkError } from '@omniweaver/collector-sdk/host';
+import { createFileAssetStore, SdkError } from '@omniweaver/collector-sdk/host';
+import { createMediaVolume, probeMediaVolume } from '../src/source/media-volume.ts';
+import { createSourceStorage } from '../src/source/storage.ts';
 import type { ApiDependencies } from '../src/http/server.ts';
 // A deliberately small fictitious protocol, unrelated to any provider.
 const reportParser = `import type { ReportContext } from '@omniweaver/report-sdk';
@@ -35,6 +41,56 @@ async function setupReports() {
   });
   return { db, engine, reports };
 }
+
+test('report admission uses one rate budget for UUID case variants', async (t) => {
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: Date.UTC(2026, 11, 4, 12, 0, 1),
+  });
+  const { db, reports } = await setupReports();
+  const id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  try {
+    const { endpoint } = await reports.save({
+      name: 'Rate identity fixture',
+      code: 'export default () => [];',
+    });
+    await db.query('UPDATE report_endpoints SET id=$2 WHERE id=$1', [
+      endpoint.id,
+      id,
+    ]);
+    const request = {
+      body: Buffer.from('[]'),
+      contentType: 'application/json',
+    };
+    for (let index = 0; index < 120; index++) await reports.accept(id, request);
+    await assert.rejects(reports.accept(id.toUpperCase(), request), {
+      code: 'REPORT_RATE_LIMIT',
+    });
+  } finally {
+    await reports.close();
+    await db.close();
+  }
+});
+
+for(const phase of ['capabilities','execution'] as const)
+test(`report close drains ${phase} preparation and rejects late intake`,async()=>{
+  const app=await setup();const entered=Promise.withResolvers<void>();const release=Promise.withResolvers<void>();let executed=0;
+  const reports=createReportService({db:app.db,engine:app.engine,locks:createLockManager(),tokenBox:createSecretBox({apiToken:'fixture-token'}),capabilities:async()=>{if(phase==='capabilities'){entered.resolve();await release.promise;}return {};},execute:async options=>{
+    executed++;if(phase==='execution'){entered.resolve();await release.promise;}
+    options.signal?.throwIfAborted();return {items:[],response:{body:'Fixture'}};
+  }});
+  let pending:Promise<unknown>|undefined;let closing:Promise<void>|undefined;
+  try{
+    const {endpoint}=await reports.save({name:'Shutdown fixture',code:'export default () => ({items:[]});',mode:'dynamic'});
+    pending=reports.accept(endpoint.id,{body:Buffer.from('{}'),contentType:'application/json'}).then(value=>({value}),error=>({error}));await entered.promise;
+    let closed=false;closing=reports.close().then(()=>{closed=true;});await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(closed,false,'an admitted parser still owns preparation');
+    release.resolve();await pending;await closing;
+    assert.equal(executed,phase==='execution'?1:0,'shutdown must not start a late parser');
+    await assert.rejects(reports.accept(endpoint.id,{body:Buffer.from('{}'),contentType:'application/json'}),{code:'SERVICE_RESTARTED'});
+    assert.equal((await reports.receipts(endpoint.id)).length,0);
+  }finally{release.resolve();await pending;await closing;await reports.close();await app.db.close();}
+});
 
 test('media capacity postpones a report without consuming its retry budget', async () => {
   const { db, engine } = await setup();
@@ -69,6 +125,18 @@ test('media capacity postpones a report without consuming its retry budget', asy
     await reports.close();
     await db.close();
   }
+});
+
+test('report idempotency detects a configured header appearing after an absent original',async()=>{
+  const {db,reports}=await setupReports();
+  try{
+    const {endpoint}=await reports.save({name:'Header identity fixture',code:'export default () => [];',parserHeaders:['ce-type']});
+    const request={body:Buffer.from('{}'),contentType:'application/json',idempotencyKey:'fixture-key'};
+    const first=await reports.accept(endpoint.id,request);
+    assert.deepEqual(await reports.accept(endpoint.id,{...request,headers:{'x-unrelated':'ignored'}}),first);
+    await assert.rejects(reports.accept(endpoint.id,{...request,headers:{'ce-type':'different-event'}}),{code:'REPORT_IDEMPOTENCY_CONFLICT'});
+    assert.equal((await reports.receipts(endpoint.id)).length,1);
+  }finally{await reports.close();await db.close();}
 });
 
 test('receipt requests preserve raw input for previews and replay; idempotency is scoped to an endpoint', async () => {
@@ -181,6 +249,9 @@ test('endpoint patches preserve current fields and reject a stale editor revisio
       /INPUT_CONFLICT/,
     );
     const { endpoint: paused } = await reports.save({ enabled: false }, old.id);
+    await assert.rejects(reports.delete(old.id,old.revision),{code:'INPUT_CONFLICT'});
+    await assert.rejects(reports.rotateToken(old.id,old.revision),{code:'INPUT_CONFLICT'});
+    assert.equal((await reports.get(old.id))?.revision,paused.revision);
     assert.equal(paused.revision, protectedEndpoint.revision + 1);
     assert.equal(paused.authMode, 'bearer');
     assert.equal(paused.name, 'Renamed');
@@ -421,7 +492,21 @@ test('reprocessing uses current parsing and routing while preserving original ev
 });
 
 test('report media parsing uses temporary preview capabilities and persists new deliveries with local references', async () => {
-  const { db, engine } = await setup();
+  const { db, store } = await setup();
+  const dir = await mkdtemp(join(tmpdir(), 'omni-report-storage-'));
+  const assets = createFileAssetStore(dir);
+  const storage = createSourceStorage(store, assets, createMediaVolume(probeMediaVolume(dir)));
+  const engine = createCollectorEngine({
+    store,
+    execute: fixtureExecute,
+    capabilities: () => ({}),
+    claimReportAssets: storage.claimReportAssets,
+  });
+  const saved = await assets.save({
+    bytes: Buffer.from('report media'), contentType: 'image/png',
+    sourceUrl: 'https://example.com/image', reportOwned: true,
+  });
+  let deliveredAssetId = saved.assetId;
   const scopes: boolean[] = [];
   const reports = createReportService({
     db,
@@ -433,7 +518,7 @@ test('report media parsing uses temporary preview capabilities and persists new 
       scopes.push(preview);
       return {
         'assets.download': async () => ({
-          assetId: 'a'.repeat(64),
+          assetId: preview ? 'a'.repeat(64) : deliveredAssetId,
           sha256: 'a'.repeat(64),
           bytes: 10,
           contentType: 'image/png',
@@ -466,14 +551,25 @@ test('report media parsing uses temporary preview capabilities and persists new 
     assert.deepEqual(scopes, [true, false]);
     const items = await engine.store.listItems(source.id, 10, 0);
     assert.equal(items.length, 1);
-    assert.match(items[0].contentHtml!, /data-asset-id="a{64}"/);
+    assert.match(items[0].contentHtml!, new RegExp(saved.assetId));
+    assert.equal(await assets.hasSourceAsset(source.id, saved.assetId), true);
     await assert.rejects(
       reports.retry(receipt.receiptId),
       /REPORT_RECEIPT_NOT_RETRYABLE/,
     );
+    deliveredAssetId = 'b'.repeat(64);
+    const failed = await reports.accept(endpoint.id, {
+      body: Buffer.from(JSON.stringify({ ...input, id: 'missing-media' })),
+    });
+    await reports.tick();
+    assert.equal((await engine.store.listItems(source.id, 10, 0)).length, 1);
+    const delivery = await db.query('SELECT status,error FROM report_deliveries WHERE receipt_id=$1', [failed.receiptId]);
+    assert.deepEqual(delivery.rows, [{ status: 'failed', error: 'ASSET_NOT_FOUND' }]);
   } finally {
     await reports.close();
+    await storage.close();
     await db.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -602,19 +698,12 @@ test('report HTTP accepts endpoint credentials, bounds input and exposes managem
     code: 'export default ({body}: any) => body;',
   });
   const apiToken = 'owner-test-token-with-at-least-24-characters';
-  const server = createApiServer(
+  const server = createApiServer({
     engine,
     apiToken,
-    () => {},
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    { reports } as ApiDependencies,
-  );
+    onError: () => {},
+    dependencies: { reports } as ApiDependencies,
+  });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address() as import('node:net').AddressInfo;
   const base = `http://127.0.0.1:${address.port}`;
@@ -953,4 +1042,46 @@ test('report HTTP accepts endpoint credentials, bounds input and exposes managem
     await reports.close();
     await db.close();
   }
+});
+
+test('an editable retry policy schedules failed delivery with only phase and attempt; a bad rule cannot strand a receipt',async()=>{
+  const {db,engine,settingsStore}=await setup();
+  const {createPolicies}=await import('../src/policies/service.ts');
+  const {fixturePolicy}=await import('./helpers.ts');
+  const policies=createPolicies(settingsStore,fixtureExecute,fixturePolicy);
+  const id='report-retry';
+  const {sample}=await policies.get(id);
+  const trial={id,sample,code:"import type {Input} from '@omniweaver/policy';export default (input:Input)=>input.phase==='delivery'?300:120;"};
+  const {hash}=await policies.preview(trial);
+  await policies.change({action:'save',trial,expectedHash:hash,expectedRevision:null});
+  const locks=createLockManager();
+  const seen:unknown[]=[];
+  const reports=createReportService({
+    db,engine,locks,tokenBox:createSecretBox({apiToken:'fixture-token'}),execute:fixtureExecute,
+    retryDelay:async(facts,signal)=>{
+      seen.push(facts);
+      if(facts.attempt>1)throw Error('fixture unavailable');
+      return (await policies.snapshot(id))(facts,signal);
+    },
+  });
+  try{
+    const {endpoint}=await reports.save({name:'Retry fixture',code:reportParser});
+    const source=await engine.saveSource({name:'Delivery',type:'report',enabled:true,report:{endpointId:endpoint.id}});
+    const lock=locks.acquire('source:'+source.id,'fixture');
+    try{
+      const {receiptId}=await reports.accept(endpoint.id,{body:Buffer.from(JSON.stringify(event(1)))});
+      const state=async()=> (await db.query('SELECT status,attempts,extract(epoch FROM next_attempt_at-clock_timestamp()) AS delay FROM report_receipts WHERE id=$1',[receiptId])).rows[0];
+      await reports.tick();
+      assert.deepEqual(seen,[{phase:'delivery',attempt:1}]);
+      const first=await state();
+      assert.equal(first.status,'failed');
+      assert.ok(Number(first.delay)>290&&Number(first.delay)<=300);
+      await db.query('UPDATE report_receipts SET next_attempt_at=clock_timestamp() WHERE id=$1',[receiptId]);
+      await reports.tick();
+      const second=await state();
+      assert.equal(second.status,'failed');
+      assert.equal(second.attempts,2);
+      assert.ok(Number(second.delay)>10&&Number(second.delay)<=20);
+    }finally{lock.release();}
+  }finally{await reports.close();await db.close();}
 });

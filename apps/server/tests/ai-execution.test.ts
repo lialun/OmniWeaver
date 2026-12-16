@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { proposeRepair } from '../src/ai/repair.ts';
+import { proposeRepair } from '../applications/repair/host/agent.ts';
 import {
   createPlatformTools,
   type PlatformServices,
@@ -650,4 +650,26 @@ test('alternating already-seen read evidence closes research instead of starting
     assert.ok(rounds<4,'repeated evidence must close research');
     return {model:'fixture',content:'',toolCalls:[{id:`read-${rounds}`,type:'function',function:{name:'items_list',arguments:JSON.stringify({sourceId:'target',limit:++rounds%2+1})}}]};
   }}});
+});
+
+test('a repair method narrows actual dispatch even if the model asks for a hidden tool or a method lists an unavailable operation', async () => {
+  const tools = createPlatformTools({} as PlatformServices);
+  const reached: string[] = [];
+  tools.invoke = async name => { reached.push(name); return {}; };
+  const messages: LlmChatRequest['messages'] = [];
+  await proposeRepair({
+    settings, sourceId: 'target', repairId: 'limited', tools, messages,
+    permittedTools: ['platform_contract', 'tasks_delete'],
+    deadline: Date.now() + 10000,
+    llm: {chat: async request => {
+      if (messages.length) return {model:'fixture',content:JSON.stringify({outcome:'unfixable',diagnosis:'No change'})};
+      assert.deepEqual(request.tools?.map(t=>t.function.name), ['platform_contract']);
+      const calls:LlmToolCall[]=['sources_preview','tasks_delete','platform_contract'].map(name=>({
+        id:name,type:'function',function:{name,arguments:'{}'},
+      }));
+      return {model:'fixture',content:'',toolCalls:calls};
+    }},
+  });
+  assert.deepEqual(reached,['platform_contract']);
+  assert.equal(messages.filter(m=>m.role==='tool' && m.content.includes('REPAIR_TOOL_NOT_ALLOWED')).length,2);
 });

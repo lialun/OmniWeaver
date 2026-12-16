@@ -12,6 +12,106 @@ import { createPlatformTools, type PlatformServices } from '../src/ai/tools/inde
 import { createConversationStore } from '../src/persistence/conversation-store.ts';
 import { setup } from './helpers.ts';
 
+for (const purpose of ['title', 'summary'] as const)
+  test(`native conversation bounds preserve valid text and reject incomplete coverage: ${purpose}`, async () => {
+    let summaryText = 'x'.repeat(7999) + '😀';
+    let summaryFinish = 'stop';
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as {
+        messages?: unknown[];
+        stream?: unknown;
+      };
+      respondModel(
+        res,
+        body,
+        body.stream ? 'Recorded original message.' : summaryText,
+        summaryFinish,
+      );
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const app = await setup();
+    const conversations = createConversationStore(app.db);
+    const settings = createLlmSettings(app.settingsStore, createLlmClient());
+    await settings.update({
+      endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+      model: 'fixture',
+    });
+    const agent = createUiAgentService({
+      settings,
+      settingsStore: app.settingsStore,
+      conversations,
+      tools: createPlatformTools({} as PlatformServices),
+      skillsRoot: defaultSkillsRoot,
+    });
+    try {
+      const original =
+        purpose === 'title'
+          ? 'x'.repeat(79) + '😀 Original retained.'
+          : 'Keep the original history until a complete bounded summary is saved.';
+      const initial = await agent.chat({ message: original });
+      let record = await conversations.get(initial.conversationId, 100, 0);
+      if (purpose === 'title') {
+        assert.equal(record?.title, 'x'.repeat(79));
+        assert.equal(
+          (
+            record?.messages[0].content as {
+              uiMessage: { parts: Array<{ text?: string }> };
+            }
+          ).uiMessage.parts[0].text,
+          original,
+        );
+      } else {
+        for (const invalid of [
+          'x'.repeat(8001),
+          'x'.repeat(7999) + '😀',
+          'invalid \ud800 text',
+        ]) {
+          summaryText = invalid;
+          await assert.rejects(
+            agent.chat({
+              conversationId: initial.conversationId,
+              message: '/compact',
+            }),
+            { code: 'LLM_INVALID_RESPONSE' },
+          );
+          record = await conversations.get(initial.conversationId, 100, 0);
+          assert.equal(record?.compaction, null);
+          assert.equal(record?.messages.length, 2);
+        }
+        summaryText = 'A partial summary that did not finish.';
+        summaryFinish = 'length';
+        await assert.rejects(
+          agent.chat({
+            conversationId: initial.conversationId,
+            message: '/compact',
+          }),
+          { code: 'LLM_INCOMPLETE_RESPONSE' },
+        );
+        assert.equal(
+          (await conversations.get(initial.conversationId, 100, 0))?.compaction,
+          null,
+        );
+        summaryFinish = 'stop';
+        summaryText = 's'.repeat(8000);
+        const receipt = await agent.chat({
+          conversationId: initial.conversationId,
+          message: '/compact',
+        });
+        assert.match(receipt.message, /已压缩对话历史/);
+        record = await conversations.get(initial.conversationId, 100, 0);
+        assert.equal(record?.compaction?.summary, summaryText);
+        assert.equal(record?.compaction?.coveredSequence, 2);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await app.db.close();
+    }
+  });
+
 function modelSse(
   message:
     | { type: 'text'; text: string }
@@ -58,6 +158,7 @@ function respondModel(
   response: import('node:http').ServerResponse,
   body: { messages?: unknown[]; stream?: unknown },
   sseText: string,
+  finishReason = 'stop',
 ) {
   if (body.stream) {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -75,7 +176,7 @@ function respondModel(
         {
           index: 0,
           message: { role: 'assistant', content: sseText },
-          finish_reason: 'stop',
+          finish_reason: finishReason,
         },
       ],
       usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },

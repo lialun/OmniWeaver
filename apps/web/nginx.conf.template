@@ -1,6 +1,26 @@
+map "$http_origin|$http_host" $workbench_bad_origin {
+  default 1;
+  ~^\| 0;
+  ~*^https?://([^/]+)\|\1$ 0;
+}
+map $http_sec_fetch_site $workbench_cross_site {
+  default 0;
+  cross-site 1;
+}
+map "$request_method:$uri:$http_x_omniweaver_ui" $workbench_missing_ui {
+  default 1;
+  ~^[A-Z]+:/api/[^:]*:1$ 0;
+  "~^GET:/api/(?:assets/(?:[a-f0-9]{64}|temporary/[0-9a-f-]{36})|sources/[0-9a-f-]{36}/icon|auth/sites/[a-z0-9][a-z0-9_-]{0,127}/icon):$" 0;
+}
+
+server {
+  listen 80 default_server;
+  server_name _;
+  return 403;
+}
 server {
   listen 80;
-  server_name _;
+  server_name ${OMNIWEAVER_WEB_HOSTS};
   root /usr/share/nginx/html;
   index index.html;
 
@@ -11,6 +31,9 @@ server {
     proxy_set_header Host $host;
   }
   location /api/ {
+    if ($workbench_bad_origin) { return 403; }
+    if ($workbench_cross_site) { return 403; }
+    if ($workbench_missing_ui) { return 403; }
     proxy_pass http://server:3000;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
@@ -19,6 +42,14 @@ server {
     proxy_set_header Authorization "Bearer ${API_TOKEN}";
     proxy_buffering off;
     proxy_read_timeout 600s;
+  }
+
+  # These routes validate their own state/evidence and accept external redirects/forms.
+  location ~ "^/api/auth/callback/(?:oauth2/[a-z0-9][a-z0-9_-]{0,127}/[a-z0-9][a-z0-9_-]{0,127}|custom/[a-z0-9][a-z0-9_-]{0,127}/[a-z0-9][a-z0-9_.-]{0,127})$" {
+    if ($request_method !~ ^(GET|POST)$) { return 403; }
+    proxy_pass http://server:3000;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization "";
   }
 
   location / {

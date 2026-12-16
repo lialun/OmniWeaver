@@ -1,3 +1,4 @@
+import { textPrefix } from '@omniweaver/runtime';
 import { usageScope } from './usage.ts';
 import { z } from 'zod';
 import type { CollectedItem } from '@omniweaver/collector-sdk';
@@ -30,6 +31,9 @@ export async function reviewResearchContent(input: {
   run: ResearchRun;
   progress: () => Promise<void>;
 }): Promise<ResearchContentReview> {
+  let tailOffset = Math.max(18000, (input.sample.content?.length ?? 0) - 6000);
+  if ((input.sample.content?.codePointAt(tailOffset - 1) ?? 0) > 0xffff)
+    tailOffset++;
   const messages = [
     { role: 'system' as const, content: input.prompt },
     {
@@ -41,17 +45,21 @@ export async function reviewResearchContent(input: {
           url: input.sample.url,
           publishedAt: input.sample.publishedAt,
           author: input.sample.author,
-          text: input.sample.content?.slice(0, 18000),
+          text:
+            input.sample.content == null
+              ? undefined
+              : textPrefix(input.sample.content, 18000),
           textTruncated: (input.sample.content?.length ?? 0) > 18000,
           ...((input.sample.content?.length ?? 0) > 18000 && {
             textTail: {
-              offset: Math.max(18000, input.sample.content!.length - 6000),
-              text: input.sample.content!.slice(
-                Math.max(18000, input.sample.content!.length - 6000),
-              ),
+              offset: tailOffset,
+              text: input.sample.content!.slice(tailOffset),
             },
           }),
-          html: input.sample.contentHtml?.slice(0, 6000),
+          html:
+            input.sample.contentHtml == null
+              ? undefined
+              : textPrefix(input.sample.contentHtml, 6000),
           htmlTruncated: (input.sample.contentHtml?.length ?? 0) > 6000,
           textCharacters: input.sample.content?.length ?? 0,
           managedResourceRefs:
@@ -64,9 +72,12 @@ export async function reviewResearchContent(input: {
         original: {
           url: input.original.url,
           title: input.original.title,
-          text: input.original.text.slice(0, 10000),
+          text: textPrefix(input.original.text, 10000),
           textMayBeTruncated: input.original.text.length >= 10000,
-          html: input.original.html?.slice(0, 16000),
+          html:
+            input.original.html == null
+              ? undefined
+              : textPrefix(input.original.html, 16000),
           htmlTruncated:
             input.original.htmlTruncated ||
             (input.original.html?.length ?? 0) > 16000,
@@ -90,7 +101,15 @@ export async function reviewResearchContent(input: {
       };
     const result = await input.llm.chat({
       ...input.settings,
-      ...usageScope(input.settings, { module: 'research', phase: 'content_review', operationId: input.run.id, taskId: input.run.taskId, runId: input.run.id, trigger: input.run.trigger, reason: attempt ? 'output_correction' : 'initial' }),
+      ...usageScope(input.settings, {
+        module: 'research',
+        phase: 'content_review',
+        operationId: input.run.id,
+        taskId: input.run.taskId,
+        runId: input.run.id,
+        trigger: input.run.trigger,
+        reason: attempt ? 'output_correction' : 'initial',
+      }),
       sessionId: input.run.id,
       messages,
       toolChoice: 'none',

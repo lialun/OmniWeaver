@@ -7,14 +7,245 @@ import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
+import { SdkError } from '../src/host/errors.ts';
 import { createFileAssetStore } from '../src/host/assets.ts';
-import { createCollectorCapabilities } from '../src/host/index.ts';
+import {
+  createCollectorCapabilities,
+  createCookieJar,
+} from '../src/host/index.ts';
 import {
   createHttpBroker,
   decodeText,
   isPublicAddress,
   createDohResolver,
 } from '../src/host/http.ts';
+
+for (const kind of ['http.request', 'assets.download'] as const)
+  test(`${kind} removes a host-injected custom credential header on cross-origin redirects`, async () => {
+    const seen: Array<string | undefined> = [];
+    const request = createHttpBroker(
+      {},
+      {
+        resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async (url, _address, _signal, _limit, options) => {
+          seen.push(options.headers?.['x-account-key']);
+          return url.hostname === 'first.example'
+            ? {
+                status: 302,
+                headers: { location: 'https://second.example/file' },
+                body: '',
+              }
+            : { status: 200, headers: {}, body: 'file' };
+        },
+      },
+    );
+    const capabilities = createCollectorCapabilities({
+      sourceUrl: 'https://first.example/',
+      request,
+      secrets: async () => 'fixture-secret',
+      assets: {
+        save: async (input) => ({
+          assetId: 'a'.repeat(64),
+          sha256: 'a'.repeat(64),
+          bytes: input.bytes.length,
+          contentType: input.contentType,
+          sourceId: null,
+          sourceUrl: input.sourceUrl,
+          createdAt: new Date().toISOString(),
+          storagePath: '',
+        }),
+        get: async () => undefined,
+      },
+    });
+    const credential = { name: 'account', header: 'x-account-key', prefix: '' };
+    await capabilities[kind](
+      kind === 'http.request'
+        ? [{ url: 'https://first.example/file', credential }]
+        : ['https://first.example/file', { credential }],
+      new AbortController().signal,
+    );
+    assert.deepEqual(seen, ['fixture-secret', undefined]);
+  });
+
+test('redirect cookies are stored against the response origin, never the final origin', async () => {
+  const jar = createCookieJar();
+  const broker = createHttpBroker(
+    {},
+    {
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async (url) =>
+        url.hostname === 'first.example'
+          ? {
+              status: 302,
+              headers: { location: 'https://second.example/final' },
+              setCookies: ['first=session-a; Path=/; Secure'],
+              body: '',
+            }
+          : {
+              status: 200,
+              headers: {},
+              setCookies: ['second=session-b; Path=/; Secure'],
+              body: 'ok',
+            },
+    },
+  );
+  const capabilities = createCollectorCapabilities({
+    cookieJar: jar,
+    request: broker,
+  });
+  await capabilities['http.request'](
+    [{ url: 'https://first.example/start' }],
+    new AbortController().signal,
+  );
+  assert.equal(
+    await jar.getCookieString('https://first.example/'),
+    'first=session-a',
+  );
+  assert.equal(
+    await jar.getCookieString('https://second.example/'),
+    'second=session-b',
+  );
+  const result = await broker(
+    'https://first.example/start',
+    {},
+    new AbortController().signal,
+  );
+  assert.deepEqual(result.setCookies, ['second=session-b; Path=/; Secure']);
+});
+
+test('a cookie set by a redirect is available to the next allowed hop', async () => {
+  const jar = createCookieJar();
+  let actual: string | undefined;
+  const broker = createHttpBroker(
+    {},
+    {
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async (url, _address, _signal, _limit, options) => {
+        if (url.pathname === '/start')
+          return {
+            status: 302,
+            headers: { location: '/finish' },
+            setCookies: ['session=from-start; Path=/; Secure'],
+            body: '',
+          };
+        actual = options.headers?.cookie;
+        return { status: 200, headers: {}, body: 'ok' };
+      },
+    },
+  );
+  const capabilities = createCollectorCapabilities({
+    cookieJar: jar,
+    request: broker,
+  });
+  await capabilities['http.request'](
+    [{ url: 'https://first.example/start' }],
+    new AbortController().signal,
+  );
+  assert.equal(actual, 'session=from-start');
+});
+
+test('automatic cookie headers are recalculated for each redirected path', async () => {
+  const jar = createCookieJar();
+  await jar.setCookie(
+    'private=path-only; Path=/start; Secure',
+    'https://first.example/start',
+  );
+  const headers: Array<string | undefined> = [];
+  const broker = createHttpBroker(
+    {},
+    {
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async (url, _address, _signal, _limit, options) => {
+        headers.push(options.headers?.cookie);
+        return url.pathname === '/start'
+          ? { status: 302, headers: { location: '/finish' }, body: '' }
+          : { status: 200, headers: {}, body: 'ok' };
+      },
+    },
+  );
+  const capabilities = createCollectorCapabilities({
+    cookieJar: jar,
+    request: broker,
+  });
+  await capabilities['http.request'](
+    [{ url: 'https://first.example/start' }],
+    new AbortController().signal,
+  );
+  assert.deepEqual(headers, ['private=path-only', undefined]);
+});
+
+test('the logical HTTP deadline bounds retry backoff instead of granting a fresh timeout', async () => {
+  let calls = 0;
+  const broker = createHttpBroker(
+    { timeoutMs: 30 },
+    {
+      resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async () => {
+        if (++calls === 1) throw new Error('connection reset');
+        return { status: 200, headers: {}, body: 'too late' };
+      },
+    },
+  );
+  await assert.rejects(
+    broker('https://first.example/', {}, new AbortController().signal),
+    /HTTP_TIMEOUT/,
+  );
+  assert.equal(calls, 1);
+});
+
+test('real HTTP redirects retain host-owned cookies without transferring them to another host', async () => {
+  const jar = createCookieJar();
+  let received: string | undefined;
+  let port = 0;
+  const server = createServer((req, res) => {
+    if (req.headers.host?.startsWith('first.example:')) {
+      res.writeHead(302, {
+        location: `http://second.example:${port}/finish`,
+        'set-cookie': 'first=private-a; Path=/',
+      });
+      res.end();
+    } else {
+      received = req.headers.cookie;
+      res.writeHead(200, { 'set-cookie': 'second=updated-b; Path=/' });
+      res.end('ok');
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  port = (server.address() as import('node:net').AddressInfo).port;
+  try {
+    await jar.setCookie(
+      'second=prior-b; Path=/',
+      `http://second.example:${port}`,
+    );
+    const broker = createHttpBroker(
+      {},
+      {
+        resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+        privateNetworkAllowlist: async () => ['127.0.0.1/32'],
+      },
+    );
+    const capabilities = createCollectorCapabilities({
+      cookieJar: jar,
+      request: broker,
+    });
+    await capabilities['http.request'](
+      [{ url: `http://first.example:${port}/start` }],
+      new AbortController().signal,
+    );
+    assert.equal(received, 'second=prior-b');
+    assert.equal(
+      await jar.getCookieString(`http://first.example:${port}/`),
+      'first=private-a',
+    );
+    assert.equal(
+      await jar.getCookieString(`http://second.example:${port}/`),
+      'second=updated-b',
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 test('media streams beyond 64 MiB without buffering and cleans up on limit failure', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'ow-http-media-'));
@@ -142,6 +373,94 @@ const request = (
   url: string,
   options = {},
 ) => broker(url, options, signal());
+
+test('asset downloads ignore media fragments and still enforce broker restrictions', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'ow-http-fragment-'));
+  const resource = 'https://cdn.example/image%23part.png?size=large%23v2';
+  const requests: string[] = [];
+  try {
+    const broker = createHttpBroker({}, {
+      resolve: async (host) => host === 'private.example'
+        ? [{ address: '10.1.1.1', family: 4 }]
+        : [publicAddress],
+      transport: async (url) => {
+        requests.push(url.href);
+        return url.pathname === '/redirect'
+          ? { status: 302, headers: { location: 'https://private.example/image' }, body: '' }
+          : { status: 200, headers: { 'content-type': 'image/png' }, body: 'image-fixture' };
+      },
+    });
+    const download = createCollectorCapabilities({
+      sourceId: 'test',
+      sourceUrl: 'https://publisher.example/article',
+      request: broker,
+      assets: createFileAssetStore(folder),
+    })['assets.download'];
+    const withFragment = await download([resource + '#view=2'], signal());
+    assert.deepEqual(withFragment, await download([resource], signal()));
+    await assert.rejects(download(['https://private.example/image#view'], signal()), /NETWORK_DENIED/);
+    await assert.rejects(download(['https://name@cdn.example/image#view'], signal()), /NETWORK_DENIED/);
+    await assert.rejects(download(['https://cdn.example/redirect#view'], signal()), /NETWORK_DENIED/);
+    assert.deepEqual(requests, [resource, resource, 'https://cdn.example/redirect']);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('media-type constraints reject HTML before archiving it or retrying the request', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'ow-http-media-type-'));
+  let requests = 0;
+  const webp = Buffer.from('RIFF\x08\x00\x00\x00WEBPbody');
+  const server = createServer((incoming, response) => {
+    requests++;
+    if (incoming.url === '/binary-webp') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.write(webp.subarray(0, 4));
+      setImmediate(() => response.end(webp.subarray(4)));
+    } else if (incoming.url === '/binary-html')
+      response.writeHead(200, { 'content-type': 'application/octet-stream' }).end('<p>placeholder</p>');
+    else if (incoming.url === '/image' && incoming.headers.accept === 'image/*')
+      response.writeHead(200, { 'content-type': 'image/png' }).end('image');
+    else response.writeHead(200, { 'content-type': 'text/html' }).end('<p>placeholder</p>');
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const sourceUrl = 'http://127.0.0.1:' + address.port;
+    const get = createHttpBroker({}, {
+      privateNetworkAllowlist: async () => ['127.0.0.1/32'],
+    });
+    const store = createFileAssetStore(folder);
+    for (const assets of [store, { ...store, saveStream: undefined }]) {
+      const download = createCollectorCapabilities({ sourceUrl, sourceId: 'test', request: get, assets })['assets.download'];
+      await assert.rejects(download([sourceUrl + '/placeholder', { expectedMediaType: 'image' }], signal()), /ASSET_UNEXPECTED_CONTENT_TYPE/);
+      await assert.rejects(download([sourceUrl + '/binary-html', { expectedMediaType: 'image' }], signal()), /ASSET_UNEXPECTED_CONTENT_TYPE/);
+    }
+    assert.equal(requests, 4);
+    assert.deepEqual(await readdir(folder), []);
+    for (const assets of [store, { ...store, saveStream: undefined }]) {
+      const download = createCollectorCapabilities({ sourceUrl, sourceId: 'test', request: get, assets })['assets.download'];
+      const image = await download([sourceUrl + '/binary-webp', { expectedMediaType: 'image' }], signal());
+      assert.match(JSON.stringify(image), /image\/webp/);
+      assert.equal(image && typeof image === 'object' && !Array.isArray(image) ? image.bytes : null, webp.length);
+    }
+    assert.equal(requests, 6);
+    const download = createCollectorCapabilities({ sourceUrl, sourceId: 'test', request: get, assets: store })['assets.download'];
+    const image = await download([sourceUrl + '/image', { expectedMediaType: 'image' }], signal());
+    assert.match(JSON.stringify(image), /image\/png/);
+    await assert.rejects(download([sourceUrl + '/image', {
+      expectedMediaType: 'image', headers: { Accept: 'text/html' },
+    }], signal()), /ASSET_UNEXPECTED_CONTENT_TYPE/);
+    const other = await download([sourceUrl + '/image'], signal());
+    assert.match(JSON.stringify(other), /text\/html/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(folder, { recursive: true, force: true });
+  }
+});
 
 test('encrypted DNS uses a configured pinned TLS origin and refuses private answers or resolver redirects', async () => {
   const config = {
@@ -529,18 +848,24 @@ test('low-level failures are sanitized', async () => {
   );
   const response = await request(broker, 'https://example.com');
   assert.equal(response.body.toString('utf8'), '{"hello":"world"}');
-  const failing = createHttpBroker(
-    {},
-    {
-      resolve: async () => {
-        throw new Error('private path or address');
+  for (const message of ['private path or address', 'PROXY_FIXTURE_PRIVATE', 'ENOENT: fixture-private host path']) {
+    const failing = createHttpBroker(
+      {},
+      {
+        resolve: async () => {
+          throw new Error(message);
+        },
       },
-    },
-  );
-  await assert.rejects(
-    request(failing, 'https://example.com'),
-    /^Error: HTTP_FAILED$/,
-  );
+    );
+    await assert.rejects(
+      failing('https://example.com', { method: 'POST' }, new AbortController().signal),
+      (error: unknown) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.message, 'HTTP_FAILED');
+        return true;
+      },
+    );
+  }
 });
 
 test('a request can refuse redirects but cannot raise the host redirect ceiling', async () => {

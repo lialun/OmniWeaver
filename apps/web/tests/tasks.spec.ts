@@ -1,3 +1,8 @@
+import {
+  zoomTest,
+  nativeZoomScreenshot,
+  expectZoomControl,
+} from './browser-zoom';
 import { openNavigation } from './navigation';
 import { test, expect, type Page } from '@playwright/test';
 import { auditAcrossThemes, assertAccessible } from './accessibility-check';
@@ -34,7 +39,7 @@ const definition = {
     },
   ],
 };
-async function fixture(page: Page, withHistory = false) {
+async function fixture(page: Page, withHistory = false, language = 'zh') {
   let task = {
     id: taskId,
     revision: 1,
@@ -65,9 +70,13 @@ async function fixture(page: Page, withHistory = false) {
       req.headers()['x-omniweaver-ui'] !== '1'
     )
       return route.fulfill({ status: 403, body: 'Forbidden' });
-    if (path === '/api/overview')
+    if (path === '/api/overview' || path === '/api/sources/catalog')
       return reply({ sources: [], serverTime: new Date().toISOString() });
-    if (path === '/api/settings') return reply({ language: 'zh' });
+    if(path==='/api/applications')return reply({revision:1,items:[
+      {id:'collection',state:'enabled',views:['source.list'],requires:[]},
+      {id:'topics',state:'enabled',views:['topic.directory'],requires:[]}
+    ],toolLabels:{tasks_save:{title:'保存工作流'}},chatResults:{tasks_save:'workflow'}});
+    if (path === '/api/settings') return reply({ language });
     if (path === '/api/tasks')
       return reply({
         items: [
@@ -189,6 +198,8 @@ async function fixture(page: Page, withHistory = false) {
           },
         ],
       });
+    if (path.startsWith('/api/agent/conversations/'))
+      return reply({ error: 'CONVERSATION_NOT_FOUND' }, 404);
     if (path === '/api/agent/chat/stream') {
       requests.push({ path, method: req.method(), body: req.postDataJSON() });
       const chunks = [
@@ -231,6 +242,69 @@ async function fixture(page: Page, withHistory = false) {
     },
   };
 }
+
+for (const language of ['zh', 'en'])
+  for (const draftType of ['code', 'node-model'] as const) {
+    test(`${language} cancelling language change retains the ${draftType} workflow draft`, async ({
+      page,
+    }) => {
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await fixture(page, false, language);
+      let languageWrites = 0;
+      await page.route('**/api/settings/language', async (route) => {
+        languageWrites++;
+        await route.fulfill({
+          json: { language: route.request().postDataJSON().language },
+        });
+      });
+      await page.goto('/#tasks');
+      await page.locator('[data-workspace-mode="detail"]').click();
+      const card = page.locator('[data-task-flow] .task-card');
+      await card.locator('[data-node="summarize"]').click();
+      if (draftType === 'code') {
+        await card.locator('[data-inspector-tab="code"]').first().click();
+        await card
+          .locator('[data-edit-code]')
+          .fill('export default async function() { return "locale draft"; }');
+        await page.locator('#nav-settings').click();
+      } else {
+        await card.locator('.task-step-model > summary').click();
+        const model = card.locator(
+          '[data-model-node="summarize"] [data-model-choice]',
+        );
+        await expect(model).toBeEnabled();
+        await model.selectOption('advanced');
+        await card.locator('[data-node="read"]').click();
+        await expect(card.locator('[data-model-node="summarize"]')).toHaveCount(
+          0,
+        );
+      }
+      let confirmations = 0;
+      page.on('dialog', async (dialog) => {
+        confirmations++;
+        await dialog.dismiss();
+      });
+      await page
+        .locator('#nav-language')
+        .selectOption(language === 'zh' ? 'en' : 'zh');
+      await expect.poll(() => confirmations).toBe(1);
+      if (draftType === 'code') {
+        await page.locator('#nav-tasks').click();
+        await expect(card.locator('[data-edit-code]')).toHaveValue(
+          'export default async function() { return "locale draft"; }',
+        );
+      } else {
+        await card.locator('[data-node="summarize"]').click();
+        await expect(
+          card.locator('[data-model-node="summarize"] [data-model-choice]'),
+        ).toHaveValue('advanced');
+      }
+      expect(languageWrites).toBe(0);
+    });
+  }
 
 test('HTTP clients boot and submit valid task IDs without crypto.randomUUID', async ({
   page,
@@ -363,6 +437,7 @@ test('reloaded tool history produces native cards; stream rerenders preserve nod
   await expect(page.getByRole('region', { name: '操作进展' })).toContainText(
     '成功',
   );
+  await card.locator('[data-canvas-fit]').click();
   await card.locator('[data-node="summarize"]').click();
   await card.locator('.task-step-model > summary').click();
   await expect(
@@ -535,6 +610,7 @@ test('a task card keeps its mounted editor while the same assistant message cont
   await page.locator('#chat-input').fill('创建摘要任务');
   await page.locator('#chat-send').click();
   const card = page.locator('#chat-messages .task-card');
+  await card.locator('[data-canvas-fit]').click();
   await card.locator('[data-node="summarize"]').click();
   await card.locator('[data-inspector-tab="code"]').first().click();
   const input = card.locator('[data-edit-name]');
@@ -622,7 +698,7 @@ test('task workspace categories, search and independent filters keep the selecte
   await expect(page.locator('#nav-tasks')).toHaveClass(/active/);
   await expect(page.locator('#chat-page')).toBeHidden();
   await expect(page.locator('[data-open-task]')).toHaveCount(2);
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator('[data-task-category="single"]').click();
   await expect(page.locator('[data-open-task]')).toHaveCount(1);
   await page.locator(`[data-open-task="${singleId}"]`).click();
@@ -669,7 +745,7 @@ test('task switching preserves code edits and independent chat drafts; both entr
   await card.locator('[data-edit-name]').fill('尚未保存的步骤');
   await page.getByRole('button', { name: '展开助手', exact: true }).click();
   await page.locator('#chat-input').fill('把摘要改得简短一些');
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator(`[data-open-task="${singleId}"]`).click();
   await expect(page.locator('#chat-input')).toHaveValue('');
   await page.locator('#chat-input').fill('另一个任务的草稿');
@@ -771,7 +847,7 @@ test('a task reply that starts after switching tasks stays attached to its origi
   await page.locator('#chat-input').fill('调整摘要任务');
   await page.locator('#chat-send').click();
   await seen;
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator(`[data-open-task="${singleId}"]`).click();
   await page.locator('#chat-input').fill('日报草稿');
   release();
@@ -800,6 +876,10 @@ test('creating in the task workspace adopts the saved task and a second creation
   page,
 }) => {
   await fixture(page);
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[
+    {id:'workflows',state:'enabled',views:['workflow.editor'],requires:[]},
+    {id:'chat',state:'enabled',views:['chat.workspace'],requires:[]}
+  ],toolLabels:{workflows__team:{title:'Team',progress:{zh:'<b>保存团队任务</b>',en:'Save team workflow'}}},chatResults:{workflows__team:'workflow'}}}));
   let created = false;
   await page.route('**/api/tasks', (route) =>
     route.fulfill({
@@ -826,7 +906,7 @@ test('creating in the task workspace adopts the saved task and a second creation
         type: 'tool-input-available',
         toolCallId: 'save',
         toolName: 'platform_tool_call',
-        input: { name: 'tasks_save', input: {} },
+        input: { name: 'workflows__team', input: {} },
       },
       {
         type: 'tool-output-available',
@@ -859,8 +939,15 @@ test('creating in the task workspace adopts the saved task and a second creation
   await page.locator('#chat-send').click();
   await expect(page.locator('[data-task-flow] .task-node')).toHaveCount(2);
   await expect(page.locator('#chat-messages')).toContainText('新任务已经保存');
+  const progress=page.getByRole('region',{name:'操作进展'});
+  await expect(progress).toContainText('<b>保存团队任务</b>');
+  await expect(progress.locator('b')).toHaveCount(0);
   await expect(page.locator('[data-task-scope]')).toContainText('信息摘要');
-  await page.getByRole('button', { name: '新建工作流', exact: true }).click();
+  await expect(page.locator('[data-task-create]')).toHaveCount(0);
+  await openNavigation(page);
+  await page.locator('#nav-chat').click();
+  await page.locator('#new-chat').click();
+  await page.locator('[data-chat-starter="create-workflow"]').click();
   await expect(page.locator('#chat-page')).toBeVisible();
   await expect(page.locator('#chat-messages')).not.toContainText(
     '新任务已经保存',
@@ -872,7 +959,7 @@ test('creating in the task workspace adopts the saved task and a second creation
   await openNavigation(page);
   await page.getByRole('button', { name: '工作流', exact: true }).click();
   await page.getByRole('button', { name: '工作流详情', exact: true }).click();
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator(`[data-open-task="${taskId}"]`).click();
   await expect(page.locator('#chat-messages')).toContainText('新任务已经保存');
 });
@@ -943,7 +1030,7 @@ test('collection tasks show their trigger and persistent data search preserves e
   await openNavigation(page);
   await page.getByRole('button', { name: '工作流', exact: true }).click();
   await page.getByRole('button', { name: '工作流详情', exact: true }).click();
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator(`[data-open-task="${taskId}"]`).click();
   await expect(page.locator('[data-task-meta]')).toContainText(
     '采集后自动运行',
@@ -1245,6 +1332,8 @@ test('table triggers and node routing contracts remain real editable task config
       operations: ['put'],
       batchSize: 2,
       recentWindowSeconds: 3600,
+      select: ['title', 'body'],
+      where: { kind: 'order.paid', metadata: { verified: true } },
     },
     nodes: definition.nodes.map((n) => ({
       ...n,
@@ -1261,6 +1350,7 @@ test('table triggers and node routing contracts remain real editable task config
             }
           : undefined,
       tables: [{ id: 'observations', access: 'read' }],
+      maxCalls: n.id === 'summarize' ? 128 : undefined,
       httpAuthConnectionIds:
         n.id === 'summarize'
           ? ['44444444-4444-4444-8444-444444444444']
@@ -1305,6 +1395,9 @@ test('table triggers and node routing contracts remain real editable task config
   await expect(card.locator('[data-task-meta]')).toContainText('版本 2');
   expect(current.onTable.tableId).toBe('updated_observations');
   expect(current.onTable.recentWindowSeconds).toBe(1800);
+  expect.soft(current.onTable.select).toEqual(['title', 'body']);
+  expect(current.onTable.where).toEqual({ kind: 'order.paid', metadata: { verified: true } });
+  await card.getByRole('button', { name: '适应画布', exact: true }).click();
   await card.locator('[data-node="summarize"]').click();
   await expect(card.locator('[data-task-overview]')).toContainText('条件');
   await expect(card.locator('[data-task-overview]')).toContainText('逐条处理');
@@ -1312,18 +1405,36 @@ test('table triggers and node routing contracts remain real editable task config
   await card.getByText('输入输出、分流与资源配置', { exact: true }).click();
   const contract = card.getByLabel('步骤协议配置', { exact: true });
   const value = JSON.parse(await contract.inputValue());
+  expect(value.maxCalls).toBe(128);
   expect(value.httpAuthConnectionIds).toEqual([
     '44444444-4444-4444-8444-444444444444',
   ]);
   value.httpAuthConnectionIds = ['55555555-5555-4555-8555-555555555555'];
   value.forEach.maxItems = 6;
+  value.maxCalls = 256;
   await contract.fill(JSON.stringify(value));
   await card.getByRole('button', { name: '保存步骤', exact: true }).click();
   await expect(card.locator('[data-task-meta]')).toContainText('版本 3');
   expect(current.nodes[1].forEach!.maxItems).toBe(6);
+  expect(current.nodes[1].maxCalls).toBe(256);
   expect(current.nodes[1].httpAuthConnectionIds).toEqual([
     '55555555-5555-4555-8555-555555555555',
   ]);
+  const savedValue = JSON.parse(await contract.inputValue());
+  expect(savedValue.maxCalls).toBe(256);
+  await card.getByText('输入输出、分流与资源配置', { exact: true }).click();
+  delete savedValue.maxCalls;
+  await contract.fill(JSON.stringify(savedValue));
+  await card.getByRole('button', { name: '保存步骤', exact: true }).click();
+  await expect(card.locator('[data-task-meta]')).toContainText('版本 4');
+  expect(current.nodes[1]).not.toHaveProperty('maxCalls');
+  await card.locator('[data-trigger]').click();
+  await card.locator('[data-trigger-table-recent-minutes]').fill('');
+  await card.getByRole('button', { name: '保存触发方式', exact: true }).click();
+  await expect(card.locator('[data-task-meta]')).toContainText('版本 5');
+  expect(current.onTable).not.toHaveProperty('recentWindowSeconds');
+  expect(current.onTable.where).toEqual({ kind: 'order.paid', metadata: { verified: true } });
+  expect(current.onTable.select).toEqual(['title', 'body']);
 });
 
 test('component discovery shows runtime scope and unavailable capabilities explicitly', async ({
@@ -1645,7 +1756,9 @@ test('step polling updates the mounted graph without losing dragged positions or
 });
 
 for (const width of [390, 1440]) {
-  test(`activity shows newest calls first during polling and after completion at ${width}px`, async ({ page }) => {
+  test(`activity shows newest calls first during polling and after completion at ${width}px`, async ({
+    page,
+  }) => {
     await page.clock.install();
     const state = await fixture(page);
     const events = Array.from({ length: 35 }, (_, index) => ({
@@ -1658,27 +1771,42 @@ for (const width of [390, 1440]) {
     await page.goto('/#tasks');
     await page.getByRole('button', { name: '工作流详情', exact: true }).click();
     const card = page.locator('[data-task-flow] .task-card');
-    await card.getByRole('button', { name: '运行当前版本', exact: true }).click();
-    await expect(card.locator('[data-node="read"]')).toHaveAttribute('data-status', 'running');
+    await card
+      .getByRole('button', { name: '运行当前版本', exact: true })
+      .click();
+    await expect(card.locator('[data-node="read"]')).toHaveAttribute(
+      'data-status',
+      'running',
+    );
     await page.clock.runFor(100);
     await card.locator('[data-node="read"]').click();
-    const traceTab = card.locator('.task-inspector-tabs [data-inspector-tab="trace"]');
+    const traceTab = card.locator(
+      '.task-inspector-tabs [data-inspector-tab="trace"]',
+    );
     await traceTab.click();
     const calls = card.locator('[data-task-trace] li');
-    await expect(calls.locator('strong')).toHaveText(events.map(event => event.name).reverse());
+    await expect(calls.locator('strong')).toHaveText(
+      events.map((event) => event.name).reverse(),
+    );
     await calls.first().scrollIntoViewIfNeeded();
     await expect(calls.first()).toBeInViewport();
     await expect(calls.first()).toHaveAttribute('data-status', 'running');
 
     // Rendering the same run again must not reverse its saved event array.
-    await card.locator('.task-inspector-tabs [data-inspector-tab="overview"]').click();
+    await card
+      .locator('.task-inspector-tabs [data-inspector-tab="overview"]')
+      .click();
     await traceTab.click();
     await expect(calls.first().locator('strong')).toHaveText('call-35');
     await calls.first().scrollIntoViewIfNeeded();
 
     state.setEvents([
-      ...events.map(event => ({ ...event, status: 'succeeded' })),
-      { name: 'call-36', status: 'running', startedAt: '2026-01-01T00:00:35.000Z' },
+      ...events.map((event) => ({ ...event, status: 'succeeded' })),
+      {
+        name: 'call-36',
+        status: 'running',
+        startedAt: '2026-01-01T00:00:35.000Z',
+      },
     ]);
     await page.clock.fastForward(3000);
     await expect(calls).toHaveCount(36);
@@ -1689,8 +1817,12 @@ for (const width of [390, 1440]) {
 
     state.complete();
     state.setEvents([
-      ...events.map(event => ({ ...event, status: 'succeeded' })),
-      { name: 'call-36', status: 'succeeded', startedAt: '2026-01-01T00:00:35.000Z' },
+      ...events.map((event) => ({ ...event, status: 'succeeded' })),
+      {
+        name: 'call-36',
+        status: 'succeeded',
+        startedAt: '2026-01-01T00:00:35.000Z',
+      },
     ]);
     await page.clock.fastForward(3000);
     await expect(card.locator('[data-task-state]')).toContainText('已完成');
@@ -1739,9 +1871,13 @@ test('step branches expose actual conditions, iteration and join rules without i
   await expect(rules).toContainText('逐条处理');
   await expect(rules).toContainText('任一依赖成功');
   await card.getByRole('button', { name: '适应画布', exact: true }).click();
-  await card
-    .getByRole('button', { name: '连接详情：enabled = true', exact: true })
-    .click();
+  const connection = card.getByRole('button', {
+    name: '连接详情：enabled = true',
+    exact: true,
+  });
+  await connection.focus();
+  await expect(connection).toBeVisible();
+  await connection.press('Enter');
   await expect(card.locator('.flow-edge-popover')).toContainText(
     '读取条目 · enabled = true',
   );
@@ -1897,7 +2033,7 @@ test('explicit shared scope and examples stay distinct from unassigned tasks', a
   const list = page.locator('[data-task-list]');
   await expect(list).toContainText('共享处理');
   await expect(list).not.toContainText('虚构数据示例');
-  await page.locator('.task-browser > summary').click();
+  await page.locator('#tasks-page .task-browser > summary').click();
   await page.locator('[data-task-topic-scope]').selectOption('platform');
   await expect(list).toContainText('共享处理');
   await expect(list).not.toContainText('平台字样但未归类');
@@ -2811,7 +2947,7 @@ test('a source inventory response cannot replace or unlock a clean trigger being
     },
     nextRunAt: new Date().toISOString(),
   };
-  await page.route('**/api/overview', async (route) => {
+  await page.route('**/api/{overview,sources/catalog}*', async (route) => {
     overviewReads++;
     if (overviewReads > 1) await sourcesGate;
     return route.fulfill({
@@ -2837,9 +2973,10 @@ test('a source inventory response cannot replace or unlock a clean trigger being
   const original = await sources.elementHandle();
   await card.getByRole('button', { name: '保存触发方式', exact: true }).click();
   await expect(sources).toBeDisabled();
-  const inventoryResponse = page.waitForResponse(
-    (response) => new URL(response.url()).pathname === '/api/overview',
-  );
+  const inventoryResponse = page.waitForResponse((response) => {
+    const pathname = new URL(response.url()).pathname;
+    return pathname === '/api/overview' || pathname === '/api/sources/catalog';
+  });
   releaseSources();
   await (await inventoryResponse).finished();
   await page.evaluate(
@@ -2928,7 +3065,7 @@ async function openCollectionPicker(
       };
     }>,
   };
-  await page.route('**/api/overview', (route) =>
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({ json: { sources: sourceChoices } }),
   );
   await page.route(`**/api/tasks/${taskId}`, (route) => {
@@ -3054,7 +3191,7 @@ for (const moveFocus of [false, true])
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await page.route('**/api/overview', async (route) => {
+    await page.route('**/api/{overview,sources/catalog}*', async (route) => {
       if (!collectionRequested) return route.fulfill({ json: { sources: [] } });
       if (failCatalog) {
         failCatalog = false;
@@ -3141,6 +3278,7 @@ for (const theme of ['light', 'dark'] as const)
   ])
     test(`${theme} workflow editing has one outer scroll owner and visible keyboard controls at ${viewport.width}x${viewport.height}`, async ({
       page,
+      browserName,
     }, info) => {
       await page.setViewportSize(viewport);
       await page.emulateMedia({ colorScheme: theme });
@@ -3151,6 +3289,19 @@ for (const theme of ['light', 'dark'] as const)
         .click();
       const card = page.locator('[data-task-flow] .task-card');
       const node = card.locator('[data-node="summarize"]');
+      await card.locator('[data-canvas-fit]').click();
+      await expect
+        .poll(() =>
+          node.evaluate((element) => {
+            const box = element.getBoundingClientRect();
+            const hit = document.elementFromPoint(
+              box.x + box.width / 2,
+              box.y + box.height / 2,
+            );
+            return hit === element || element.contains(hit);
+          }),
+        )
+        .toBe(true);
       await node.click();
       await card.locator('[data-inspector-tab="code"]').first().click();
       const code = card.locator('[data-edit-code]');
@@ -3168,7 +3319,7 @@ for (const theme of ['light', 'dark'] as const)
         .poll(() => code.evaluate((e: HTMLTextAreaElement) => e.selectionStart))
         .toBe(0);
       await expect(code).toBeInViewport({ ratio: 0.99 });
-      expect(await code.evaluate((e) => e.scrollTop)).toBe(0);
+      await expect.poll(() => code.evaluate((e) => e.scrollTop)).toBe(0);
       expect(
         await card
           .locator('.task-inspector-body')
@@ -3186,7 +3337,7 @@ for (const theme of ['light', 'dark'] as const)
         summaries.nth(1),
         card.locator('[data-action="save-node"]'),
       ]) {
-        await page.keyboard.press('Tab');
+        await page.keyboard.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
         await expect(target).toBeFocused();
         await expect(target).toBeInViewport({ ratio: 0.99 });
         expect(
@@ -3488,7 +3639,7 @@ test('removing a task card releases window listeners and a late read cannot recr
   const switchTask = async (id: string) => {
     const button = page.locator(`[data-open-task="${id}"]`);
     if (!(await button.isVisible()))
-      await page.locator('.task-browser > summary').click();
+      await page.locator('#tasks-page .task-browser > summary').click();
     await button.click();
   };
   let held = false,
@@ -4063,4 +4214,1252 @@ test('workflow refresh recovers a failed read while retaining drafts and unrelat
   await card.getByRole('button', { name: '刷新', exact: true }).click();
   await expect(card.locator('[data-task-error]')).toContainText('请先保存更改');
   await expect(name).toHaveValue('保留这一版草稿');
+});
+
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    zoomTest.describe(`${language} ${theme} native workflow zoom`, () => {
+      zoomTest.use({ colorScheme: theme });
+      zoomTest(
+        'native workflow zoom keeps the code draft and editor focus usable',
+        async ({ page, zoom }, info) => {
+          await page.addInitScript(
+            (lang) => localStorage.setItem('ui_language', lang),
+            language,
+          );
+          const zoomFixture = await fixture(page, false, language);
+          await page.goto('/#tasks/' + taskId);
+          const card = page.locator('[data-task-flow] .task-card');
+          await card.locator('[data-node="summarize"]').click();
+          await card.locator('[data-inspector-tab="code"]').first().click();
+          const code = card.locator('[data-edit-code]');
+          const draft =
+            'export default async function() { return "uncommitted review"; }';
+          await code.fill(draft);
+          for (const factor of [2, 4, 1]) {
+            expect(await zoom(factor)).toBeCloseTo(factor, 6);
+            await expectZoomControl(code);
+            await expect(code).toHaveValue(draft);
+            if (factor === 4) {
+              const save = card.locator('[data-action="save-node"]');
+              await save.focus();
+              await expectZoomControl(save);
+              await save.press('Enter');
+              await expect
+                .poll(
+                  () =>
+                    zoomFixture.requests.filter((r) => r.method === 'PUT')
+                      .length,
+                )
+                .toBe(1);
+              const saved = zoomFixture.requests.find(
+                (r) => r.method === 'PUT',
+              )!.body as { definition: typeof definition };
+              expect(
+                saved.definition.nodes.find((n) => n.id === 'summarize')!.code,
+              ).toBe(draft);
+              await expect(card.locator('[data-task-meta]')).toContainText('2');
+              await expect(code).toBeEnabled();
+              await code.focus();
+              await expectZoomControl(code);
+            }
+            expect(
+              await page.evaluate(() => document.documentElement.scrollWidth),
+            ).toBe(await page.evaluate(() => innerWidth));
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`workflow-zoom-${factor}.png`),
+            );
+          }
+        },
+      );
+    });
+
+for (const running of [false, true])
+  for (const width of [320, 1440])
+    test(`saved workflow ${running ? 'running' : 'completed'} reply remains readable with a newer dirty editor at ${width}px`, async ({
+      page,
+    }) => {
+      await fixture(page);
+      await page.setViewportSize({ width, height: 844 });
+      let finished = !running;
+      const posts: Array<{
+        turnId: string;
+        message: string;
+        taskContext: unknown;
+      }> = [];
+      await page.route('**/api/agent/chat/stream', (route) => {
+        posts.push(route.request().postDataJSON());
+        return posts.length === 1
+          ? route.abort('failed')
+          : route.fulfill({
+              status: 400,
+              json: { error: 'LLM_NOT_CONFIGURED' },
+            });
+      });
+      await page.route('**/api/agent/conversations', (route) =>
+        route.fulfill({
+          json: {
+            items: posts[0]
+              ? [
+                  {
+                    id: posts[0].turnId,
+                    kind: 'internal_chat',
+                    title: 'Saved workflow conversation',
+                    status: finished ? 'completed' : 'running',
+                    messageCount: 2,
+                    updatedAt: new Date().toISOString(),
+                  },
+                ]
+              : [],
+          },
+        }),
+      );
+      await page.route('**/api/agent/conversations/*', (route) => {
+        const input = posts[0];
+        if (!input) return route.fallback();
+        return route.fulfill({
+          json: {
+            id: input.turnId,
+            kind: 'internal_chat',
+            status: finished ? 'completed' : 'running',
+            messageCount: 2,
+            messages: [
+              {
+                id: 'saved-user-row',
+                role: 'user',
+                content: {
+                  uiMessage: {
+                    id: input.turnId,
+                    role: 'user',
+                    parts: [
+                      { type: 'text', text: input.message },
+                      { type: 'data-task-context', data: input.taskContext },
+                    ],
+                  },
+                },
+              },
+              {
+                id: 'saved-assistant-row',
+                role: 'assistant',
+                content: {
+                  uiMessage: {
+                    id: 'saved-assistant',
+                    role: 'assistant',
+                    parts: [
+                      {
+                        type: 'text',
+                        text:
+                          finished && running
+                            ? 'Finished saved workflow explanation'
+                            : 'Previously saved workflow explanation',
+                      },
+                    ],
+                    metadata: { status: finished ? 'completed' : 'running' },
+                  },
+                },
+              },
+            ],
+          },
+        });
+      });
+      await page.goto('/#tasks/' + taskId);
+      await page.getByRole('button', { name: '展开助手', exact: true }).click();
+      await page.locator('#chat-input').fill('解释当前工作流的保存结果');
+      await page.locator('#chat-send').click();
+      await expect(page.locator('.chat-error')).toBeVisible();
+      await page.locator('#chat-input').fill('保留稍后发送的新问题');
+      const card = page.locator('[data-task-flow] .task-card');
+      await card.locator('[data-node="summarize"]').click();
+      await card
+        .locator('.task-inspector-tabs [data-inspector-tab="code"]')
+        .click();
+      await card.locator('[data-edit-name]').fill('尚未保存的新步骤名称');
+      await page.locator('.chat-error [data-chat-retry]').click();
+      await expect(page.locator('#chat-messages')).toContainText(
+        'Previously saved workflow explanation',
+      );
+      expect(posts).toHaveLength(1);
+      expect(posts[0].taskContext).toMatchObject({
+        taskId,
+        revision: 1,
+        action: 'adjust-workflow',
+      });
+      await expect(card.locator('[data-edit-name]')).toHaveValue(
+        '尚未保存的新步骤名称',
+      );
+      await expect(page.locator('#chat-input')).toHaveValue(
+        '保留稍后发送的新问题',
+      );
+      await expect(page.locator('.chat-error')).toHaveCount(0);
+      if (running) {
+        finished = true;
+        await expect(page.locator('#chat-messages')).toContainText(
+          'Finished saved workflow explanation',
+          { timeout: 8000 },
+        );
+        await expect(card.locator('[data-edit-name]')).toHaveValue(
+          '尚未保存的新步骤名称',
+        );
+        await expect(page.locator('#chat-input')).toHaveValue(
+          '保留稍后发送的新问题',
+        );
+        expect(posts).toHaveLength(1);
+      }
+    });
+
+test('direct model steps edit plain instructions without changing the owner settings or generating code', async ({
+  page,
+}) => {
+  await fixture(page);
+  let saved: any;
+  const modelCall = {
+    prompt: '保留原文链接',
+    includeInput: true,
+    modelUsage: 'fixture',
+    modelPurpose: 'general',
+    maxTokens: 200,
+  };
+  const { code: _, ...summary } = definition.nodes[1];
+  const current = {
+    ...definition,
+    nodes: [definition.nodes[0], { ...summary, modelCall }],
+  };
+  await page.route('**/api/tasks/' + taskId, (route) => {
+    if (route.request().method() === 'PUT')
+      saved = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        task: {
+          id: taskId,
+          revision: saved ? 2 : 1,
+          definition: saved?.definition ?? current,
+          nextRunAt: new Date().toISOString(),
+        },
+        runs: [],
+      },
+    });
+  });
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: '工作流', exact: true }).click();
+  await page.getByRole('button', { name: '工作流详情', exact: true }).click();
+  const card = page.locator('[data-task-flow] .task-card');
+  await card.locator('[data-node="summarize"]').click();
+  await card.locator('[data-inspector-tab="code"]').first().click();
+  const prompt = card.getByLabel('模型指令');
+  await expect(prompt).toHaveValue(modelCall.prompt);
+  await prompt.fill('按产品分类并保留原文链接');
+  await card.getByRole('button', { name: '保存步骤', exact: true }).click();
+  await expect(card.locator('[data-task-meta]')).toContainText('版本 2');
+  expect(saved.definition.nodes[1].modelCall).toEqual({
+    ...modelCall,
+    prompt: '按产品分类并保留原文链接',
+  });
+  expect(saved.definition.nodes[1]).not.toHaveProperty('code');
+});
+
+test('bare platform can enable and disable collection without exposing an inactive navigation entry', async ({ page }) => {
+  await fixture(page);
+  const catalog = { revision: 1, items: [
+    {id:'collection',title:'数据采集',views:['source.list'],state:'absent',requires:[]},
+    {id:'topics',title:'专题',state:'absent',requires:[]},
+  ] };
+  await page.route('**/api/applications',async route=>{
+    if(route.request().method()==='POST'){
+      const {revision,id,action}=route.request().postDataJSON();
+      expect(revision).toBe(catalog.revision);
+      expect(id).toBe('collection');
+      catalog.items[0].state=action==='install'?'enabled':'disabled';
+      catalog.revision++;
+    }
+    await route.fulfill({json:catalog});
+  });
+  await page.route('**/api/marketplace/*',async route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path.endsWith('/search'))return route.fulfill({json:{items:[{...catalog.items[0],name:'collection',version:'1.0.0',kinds:['official'],description:'采集',requires:{},requiredBy:[]}],nextOffset:null,total:1}});
+    if(path.endsWith('/preview'))return route.fulfill({json:{name:'collection',actions:[{name:'collection',action:'install',version:'1.0.0',title:'数据采集'}],review:'fixture'}});
+    expect(route.request().postDataJSON()).toEqual({target:{name:'collection'},review:'fixture'});
+    catalog.items[0].state='enabled';catalog.revision++;
+    return route.fulfill({json:{revision:catalog.revision}});
+  });
+  await page.goto('/');
+  const panel=page.locator('#application-manager');
+  await expect(panel).toBeVisible();
+  const row=panel.getByRole('region',{name:'数据采集'});
+  await expect(page.locator('#nav-all')).toBeHidden();
+  await expect(page.locator('#nav-research')).toBeHidden();
+  await expect(row).toHaveCount(0);
+  await page.getByRole('tab',{name:'应用商店'}).click();
+  await page.getByRole('button',{name:'预览安装'}).click();
+  await page.getByRole('button',{name:'确认执行以上计划'}).click();
+  await expect(row).toBeVisible();
+  await expect(page.locator('#nav-all')).toBeVisible();
+  await row.getByRole('button',{name:'停用'}).click();
+  await expect(page.locator('#nav-all')).toBeHidden();
+  await page.goto('/#sources');
+  await expect(panel).toBeVisible();
+  await expect(page.locator('#collection-view')).toBeHidden();
+});
+
+test('reviewing customized prompts opens an unsent upgrade draft without replacing local content', async ({page})=>{
+  await fixture(page);
+  const writes:string[]=[];
+  await page.route('**/api/applications**',route=>{
+    const req=route.request();
+    if(req.method()!=='GET')writes.push(req.method());
+    return route.fulfill({json:req.url().includes('/update?') ? {
+      available:true,revision:3,changes:[],prompts:[{customized:true}],
+    } : {revision:3,items:[{id:'topics',title:'专题',state:'enabled',views:['topic.directory'],requires:[],
+      updateAvailable:true,installedVersion:'1.0.0',availableVersion:'1.1.0'}]}});
+  });
+  await page.goto('/#applications');
+  page.once('dialog',dialog=>dialog.accept());
+  await page.getByRole('button',{name:'检查更新',exact:true}).click();
+  await expect(page.locator('#chat-input')).toHaveValue(/topics.*定制/);
+  expect(writes).toEqual([]);
+});
+
+test('a workspace publication opens its verified form on an instance without topics or collection',async({page})=>{
+  await fixture(page);
+  const item={name:'biz_cost',title:'报价试算',release:taskId+':3',target:'workspace',
+    taskId,description:'仅试算',inputSchema:{type:'object',properties:{units:{title:'件数',type:'integer'}},required:['units']}};
+  const posts: unknown[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[],workspace:[item]}}));
+  await page.route('**/api/services/biz_cost',route=>{
+    if(route.request().method()==='GET')return route.fulfill({json:{item}});
+    posts.push(route.request().postDataJSON());
+    return route.fulfill({json:{status:'succeeded',runId,output:12}});
+  });
+  await page.goto('/');
+  await openNavigation(page);
+  const workspace=page.getByRole('region',{name:'我的应用'});
+  await workspace.getByRole('button',{name:'报价试算'}).click();
+  const dialog=page.getByRole('dialog',{name:'报价试算'});
+  await dialog.getByLabel('件数').fill('4');
+  expect(posts.length).toBe(0);
+  await dialog.getByRole('button',{name:'确认执行'}).click();
+  await expect(dialog).toContainText('12');
+  expect(posts[0]).toMatchObject({input:{units:4},release:item.release});
+});
+
+test('application settings pause and withdraw an instance service using the displayed release', async({page})=>{
+  await fixture(page);
+  const name='biz_cost';
+  let revision=1;
+  const changes:string[]=[];
+  const published=()=>({name,title:'报价试算',taskId,release:taskId+':'+revision,paused:revision===2});
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[],workspace:revision===1?[published()]:[]}}));
+  await page.route('**/api/services**',route=>{
+    const req=route.request();
+    if(req.method()==='GET')return route.fulfill({json:{items:revision<3?[published()]:[],nextOffset:null}});
+    const input=req.postDataJSON();
+    expect(input.name).toBe(name);
+    expect(input.release).toBe(published().release);
+    changes.push(input.action);
+    return route.fulfill({json:{revision:++revision,taskId,action:input.action}});
+  });
+  await page.goto('/#applications');
+  const section=page.locator('#application-manager');
+  await section.getByRole('button',{name:'暂停',exact:true}).click();
+  await expect(page.locator('#workspace-applications')).toBeHidden();
+  await expect(section.getByRole('button',{name:'恢复',exact:true})).toBeVisible();
+  page.once('dialog',dialog=>dialog.accept());
+  await section.getByRole('button',{name:'撤下',exact:true}).click();
+  await expect(section.getByText('报价试算')).toHaveCount(0);
+  expect(changes).toEqual(['pause','withdraw']);
+});
+
+test('portable workflow file requires review, installs paused and exports only the selected definition',async({page})=>{
+  await fixture(page);
+  const {readFile}=await import('node:fs/promises');
+  const example=await readFile(new URL('../../../examples/estimate.application.json',import.meta.url));
+  const document=JSON.parse(example.toString());
+  const name=document.definition.service.name;
+  const item={name,taskId,release:taskId+':1',title:document.definition.name,paused:true};
+  const calls:string[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[],workspace:[]}}));
+  await page.route('**/api/services**',route=>{
+    const action=new URL(route.request().url()).pathname.split('/').at(-1)!;
+    if(action==='releases'||action==='withdrawn') return route.fulfill({json:{items:[],nextOffset:null}});
+    if(action==='services')return route.fulfill({json:{items:calls.includes('install')?[item]:[],nextOffset:null}});
+    const input=route.request().postDataJSON();
+    expect(input.package).toEqual(document);
+    calls.push(action);
+    if(action==='preview')return route.fulfill({json:{name,title:item.title,version:'1.0.0',review:'a'.repeat(64),grants:[]}});
+    expect(input.review).toBe('a'.repeat(64));
+    return route.fulfill({status:201,json:item});
+  });
+  await page.route('**/api/services/export?*',route=>{
+    const query=new URL(route.request().url()).searchParams;
+    expect(Object.fromEntries(query)).toEqual({kind:'workflow',id:name,release:item.release});
+    return route.fulfill({json:document});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await panel.locator('input[type=file]').setInputFiles({name:'test.json',mimeType:'application/json',buffer:example});
+  const install=panel.getByRole('button',{name:'安装并保持暂停'});
+  await expect(install).toBeVisible();
+  expect(calls).toEqual(['preview']);
+  await install.click();
+  await expect(panel.getByText('已暂停',{exact:true})).toBeVisible();
+  expect(calls).toEqual(['preview','install']);
+  page.once('dialog',dialog=>dialog.accept());
+  const downloading=page.waitForEvent('download');
+  await panel.getByRole('button',{name:'导出',exact:true}).click();
+  const downloaded=await downloading;
+  expect(downloaded.suggestedFilename()).toBe('biz_estimate-1.0.0.json');
+  expect(JSON.parse(await readFile(await downloaded.path(),'utf8'))).toEqual(document);
+});
+
+test('applications remain accessible with installed and absent entries on both themes',async({page},info)=>{
+  await fixture(page);
+  const items=['collection','report','repair','translation','research','topics'].map((id,i)=>({
+    id,title:['数据采集','数据上报','AI 修复','文章翻译','调研','专题'][i],
+    state:i===3?'absent':i===2?'disabled':'enabled',
+    requires:i===0||i===5?[]:['collection'],views:[],updateAvailable:i===4,
+    installedVersion:i===3?null:'1.0.0',availableVersion:'1.1.0',
+  }));
+  const item={name:'biz_estimate',title:'报价计算',release:taskId+':2',taskId};
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items,workspace:[item]}}));
+  await page.route('**/api/services?includePaused=*',route=>route.fulfill({json:{items:[item]}}));
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await expect(panel.getByText('报价计算',{exact:true})).toBeVisible();
+  await expect(panel.getByRole('button',{name:'检查更新'})).toBeVisible();
+  await auditAcrossThemes(page,info,'application-lifecycle');
+  await page.setViewportSize({width:320,height:640});
+  await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
+
+test('hide only the repair chat tab, preserve source history and allow restoring it', async ({page})=>{
+  await fixture(page);
+  const views=['chat.repairs','source.repair-history'];
+  let revision=1,hidden=false;
+  await page.route('**/api/applications',route=>{
+    if(route.request().method()==='POST'){
+      const input=route.request().postDataJSON();
+      expect(input).toEqual({id:'repair',view:'chat.repairs',revision,action:hidden?'show':'hide'});
+      revision++;
+      hidden=!hidden;
+    }
+    return route.fulfill({json:{revision,items:[{id:'repair',title:'AI 修复',requires:[],state:'enabled',views:hidden?views.slice(1):views,hiddenViews:hidden?views.slice(0,1):[]}]}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await panel.getByText('显示入口').click();
+  const check=panel.getByRole('checkbox',{name:'对话中的修复记录'});
+  await check.uncheck();
+  await expect(page.locator('[data-chat-mode="auto_repair"]')).toHaveAttribute('hidden','');
+  await expect(page.locator('#tab-repairs')).not.toHaveAttribute('hidden');
+  await check.check();
+  await expect(page.locator('[data-chat-mode="auto_repair"]')).not.toHaveAttribute('hidden');
+});
+
+test('failure subscription uses the same source picker and survives later edits',async({page})=>{
+  const f=await fixture(page);
+  await page.goto('/#tasks/'+taskId);
+  const card=page.locator('[data-task-flow] .task-card');
+  await card.locator('[data-trigger]').click();
+  const mode=card.locator('[data-trigger-mode]');
+  await mode.selectOption('failure');
+  await expect(card.locator('[data-source-scope]')).toBeVisible();
+  await expect(card.locator('[data-trigger-mode-section="failure"]')).toContainText('错误码');
+  await card.locator('[data-trigger-enabled]').check();
+  await card.getByRole('button',{name:'保存触发方式',exact:true}).click();
+  await expect(card.locator('[data-task-meta]')).toContainText('版本 2');
+  const write=f.requests.find(request=>request.method==='PUT')!;
+  expect(write.body).toMatchObject({definition:{onSourceFailure:{sourceIds:[]},enabled:true}});
+  await expect(card.locator('[data-trigger]')).toContainText('采集失败后');
+  await card.locator('[data-trigger]').click();
+  await expect(mode).toHaveValue('failure');
+});
+
+test('custom workflow update stays local until the user submits the prepared merge request',async({page})=>{
+  await fixture(page);
+  const payload={format:'omniweaver.workflow/1',definition:{name:'Test',service:{name:'biz_test',version:'1.2.0'}}};
+  const requests:string[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[]}}));
+  await page.route('**/api/services/package/*',route=>{
+    requests.push(new URL(route.request().url()).pathname);
+    return route.fulfill({json:{name:'biz_test',title:'升级测试',version:'1.2.0',review:'b'.repeat(64),grants:[],
+      update:{scopeChanged:false,customized:true,original:{name:'Original'},current:{name:'Local',service:{paused:false}}}}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await panel.locator('input[type=file]').setInputFiles({name:'upgrade.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(payload))});
+  await expect(panel.getByText('用 AI 核对合并')).toBeVisible();
+  await panel.locator('.application-files summary').click();
+  await expect(panel.locator('pre')).toContainText('Local');
+  page.once('dialog',dialog=>dialog.accept());
+  await panel.getByText('用 AI 核对合并').click();
+  await expect(page.locator('#chat-input')).toHaveValue(/services_package_preview.*\n.*biz_test/);
+  expect(requests).toEqual(['/api/services/package/preview']);
+});
+
+test('application event subscription requires confirmation and can stop without withdrawing the manual action', async ({
+  page,
+}) => {
+  await fixture(page);
+  let automatic = false,
+    revision = 1;
+  const changes: string[] = [];
+  await page.route('**/api/applications', (route) =>
+    route.fulfill({ json: { revision: 1, items: [], workspace: [] } }),
+  );
+  await page.route('**/api/services**', (route) => {
+    const item = {
+      name: 'biz_triage',
+      title: '采集自检',
+      taskId,
+      automatic,
+      trigger: 'source_failure',
+      release: taskId + ':' + revision,
+    };
+    if (route.request().method() === 'GET')
+      return route.fulfill({ json: { items: [item], nextOffset: null } });
+    const { name, release, action } = route.request().postDataJSON();
+    expect([name, release]).toEqual([item.name, item.release]);
+    changes.push(action);
+    automatic = action === 'enable_trigger';
+    return route.fulfill({ json: { taskId, revision: ++revision, action } });
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager');
+  const enable = panel.getByRole('button', { name: '开启自动运行' });
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await enable.click();
+  expect(changes).toEqual([]);
+  page.once('dialog', (dialog) => dialog.accept());
+  await enable.click();
+  await expect(panel.getByText(/采集失败（已开启）/)).toBeVisible();
+  await panel.getByRole('button', { name: '关闭自动运行' }).click();
+  await expect(enable).toBeVisible();
+  await expect(
+    panel.getByRole('button', { name: '暂停', exact: true }),
+  ).toBeVisible();
+  expect(changes).toEqual(['enable_trigger', 'disable_trigger']);
+});
+
+test('a workflow upgrade retains the pending request and checks its original receipt without resubmitting', async ({
+  page,
+}) => {
+  await fixture(page);
+  const name = 'biz_quote';
+  let version = 1;
+  const item = () => ({
+    name,
+    title: '跨版报价',
+    release: taskId + ':' + version,
+    taskId,
+    target: 'workspace',
+    description: '报价',
+    inputSchema: { type: 'object' },
+    outputSchema: { properties: { amount: { title: '新版金额' } } },
+  });
+  const ids: string[] = [];
+  await page.route('**/api/applications', (route) =>
+    route.fulfill({ json: { revision: 1, items: [], workspace: [item()] } }),
+  );
+  await page.route('**/api/services/biz_quote**', (route) => {
+    const request = route.request();
+    if (request.method() === 'POST') {
+      ids.push(request.postDataJSON().requestId);
+      return route.fulfill({ status: 202, json: { status: 'running', runId } });
+    }
+    if (request.url().includes('/requests/')) {
+      expect(request.url()).toContain('/requests/' + ids[0]);
+      return route.fulfill({
+        json: {
+          status: 'succeeded',
+          release: taskId + ':1',
+          output: { amount: 18 },
+          itemFailures: 0,
+        },
+      });
+    }
+    return route.fulfill({ json: { item: item() } });
+  });
+  await page.goto('/');
+  const open = async () => {
+    await openNavigation(page);
+    await page.getByRole('button', { name: '跨版报价' }).click();
+  };
+  await open();
+  const dialog = page.locator('dialog.topic-service');
+  await dialog.getByText('确认执行').click();
+  await expect(dialog.getByText('查询结果')).toBeVisible();
+  version++;
+  await page.reload();
+  await open();
+  await dialog.getByText('查询结果').click();
+  await expect(dialog).toContainText('来自之前的版本');
+  await expect(dialog).toContainText('18');
+  await expect(dialog).not.toContainText('新版金额');
+  expect(ids).toHaveLength(1);
+});
+
+test('a standalone analysis app renders labeled rows and pages the original receipt without another call', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 840 });
+  await fixture(page);
+  const item = {
+    name: 'biz_revenue',
+    title: '门店营收',
+    resultPage: {
+      html:'<strong data-field="total"></strong><span data-field="hidden"></span><script>parent.bad=true</script><form><input></form><a href="https://fixture.invalid">test</a>',
+      css:'strong{font-size:28px}',
+    },
+    release: taskId + ':1',
+    taskId,
+    target: 'workspace',
+    description: '只读分析',
+    inputSchema: { type: 'object' },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        total:{type:'string', title:'总计'},
+        rows: {
+          title: '门店明细',
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { name: { title: '门店' }, sales: { title: '销售额' } },
+          },
+        },
+      },
+    },
+  };
+  const rows = Array.from({ length: 23 }, (_, i) => ({
+    name: i ? '门店' + i : '<img src=x>',
+    sales: i,
+    ...(i === 22 ? { other: '额外内容' } : {}),
+  }));
+  let count = 0;
+  await page.route('**/api/applications', (route) =>
+    route.fulfill({ json: { revision: 1, items: [], workspace: [item] } }),
+  );
+  await page.route('**/api/services/biz_revenue', (route) => {
+    if (route.request().method() === 'GET')
+      return route.fulfill({ json: { item } });
+    count++;
+    return route.fulfill({
+      json: { status: 'succeeded', runId, itemFailures: 0, output: { rows, total:'<img src=x>18',hidden:'not bound' } },
+    });
+  });
+  await page.goto('/');
+  await openNavigation(page);
+  await page.getByRole('button', { name: '门店营收' }).click();
+  const dialog = page.locator('dialog.topic-service');
+  await dialog.getByText('确认执行').click();
+  const frame=dialog.frameLocator('.service-result-page');
+  await expect(frame.locator('strong')).toHaveText('<img src=x>18');
+  await expect(frame.locator('strong')).toHaveCSS('font-size','28px');
+  await expect(frame.locator('span')).toHaveText('—');
+  await expect(frame.locator('a,script,img,form,input')).toHaveCount(0);
+  await expect(dialog.locator('iframe')).toHaveAttribute('sandbox','');
+  const table = dialog.getByRole('table', { name: '门店明细' });
+  await expect(
+    table.getByRole('columnheader', { name: '销售额' }),
+  ).toBeVisible();
+  await expect(table.locator('tbody tr')).toHaveCount(20);
+  await expect(table).toContainText('<img src=x>');
+  await expect(table.locator('img')).toHaveCount(0);
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBeTruthy();
+  await dialog.getByRole('button', { name: '下一页' }).click();
+  await expect(table.locator('tbody tr')).toHaveCount(3);
+  await expect(table).toContainText('额外内容');
+  await dialog.getByRole('button', { name: '上一页' }).click();
+  await expect(table.locator('tbody tr')).toHaveCount(20);
+  expect(count).toBe(1);
+});
+
+test('pausing a native trigger keeps the app enabled and resuming is independently confirmed', async ({
+  page,
+}) => {
+  await fixture(page);
+  const actions: string[] = [];
+  const current = () => ({
+    revision: actions.length + 1,
+    items: [
+      {
+        id: 'research',
+        state: 'enabled',
+        title: '调研',
+        requires: [],
+        views: ['research.list'],
+        automation: { operation: 'runDiscovery', paused: actions.length === 1 },
+      },
+    ],
+  });
+  await page.route('**/api/applications', (route) => {
+    if (route.request().method() === 'POST') {
+      const input = route.request().postDataJSON();
+      expect(input.revision).toBe(current().revision);
+      expect(input.id).toBe('research');
+      actions.push(input.action);
+    }
+    return route.fulfill({ json: current() });
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager');
+  await panel.getByRole('button', { name: '暂停定时调研' }).click();
+  await expect(panel).toContainText('定时调研已暂停');
+  await expect(
+    panel.getByRole('button', { name: '停用', exact: true }),
+  ).toBeVisible();
+  const resume = panel.getByRole('button', { name: '恢复定时调研' });
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await resume.click();
+  expect(actions).toEqual(['pause_automation']);
+  page.once('dialog', (dialog) => dialog.accept());
+  await resume.click();
+  await expect(
+    panel.getByRole('button', { name: '暂停定时调研' }),
+  ).toBeVisible();
+  expect(actions).toEqual(['pause_automation', 'resume_automation']);
+});
+
+test('an app setting is edited without exposing code, keeps a failed draft and exports only defaults', async ({
+  page,
+}) => {
+  const { readFile } = await import('node:fs/promises');
+  await fixture(page);
+  await page.setViewportSize({ width: 390, height: 840 });
+  const name = 'biz_sales';
+  let revision = 1;
+  const writes: unknown[] = [];
+  await page.route('**/api/applications', (route) =>
+    route.fulfill({ json: { revision: 1, items: [], workspace: [] } }),
+  );
+  await page.route('**/api/services**', (route) => {
+    const item = {
+      name,
+      title: '门店销量',
+      taskId,
+      release: taskId + ':' + revision,
+      configurable: true,
+    };
+    if (route.request().method() === 'GET')
+      return route.fulfill({ json: { items: [item], nextOffset: null } });
+    const input = route.request().postDataJSON();
+    writes.push(input);
+    if (writes.length === 1)
+      return route.fulfill({
+        status: 409,
+        json: { error: 'TASK_REVISION_CONFLICT' },
+      });
+    return route.fulfill({
+      json: { revision: ++revision, taskId, action: input.action },
+    });
+  });
+  await page.route('**/api/tasks/' + taskId, (route) =>
+    route.fulfill({
+      json: {
+        task: {
+          id: taskId,
+          revision,
+          definition: {
+            name: '门店销量',
+            service: { name, version: '1.0.0' },
+            appSettings: [
+              {
+                key: 'descending',
+                title: '从高到低',
+                defaultValue: true,
+                value: revision === 1,
+              },
+              {
+                key: 'minimum',
+                title: '最低件数',
+                defaultValue: 10,
+                value: 12,
+              },
+            ],
+            nodes: [{ code: 'APP_CODE_FIXTURE' }],
+          },
+        },
+      },
+    }),
+  );
+  await page.route('**/api/services/export?*',route=>{
+    expect(Object.fromEntries(new URL(route.request().url()).searchParams)).toEqual({kind:'workflow',id:name,release:taskId+':2'});
+    return route.fulfill({json:{format:'omniweaver.workflow/1',definition:{service:{name,version:'1.0.0'},appSettings:[
+      {key:'descending',title:'从高到低',defaultValue:true},{key:'minimum',title:'最低件数',defaultValue:10}
+    ]}}});
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager');
+  await panel.getByRole('button', { name: '应用设置' }).click();
+  const dialog = page.getByRole('dialog', { name: /门店销量/ });
+  await expect(dialog).not.toContainText('APP_CODE_FIXTURE');
+  await dialog.getByLabel('从高到低').uncheck();
+  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await expect(dialog).toContainText('修改已保留');
+  await expect(dialog.getByLabel('从高到低')).not.toBeChecked();
+  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(writes).toEqual(
+    Array(2).fill({
+      name,
+      action: 'configure',
+      release: taskId + ':1',
+      values: { descending: false },
+    }),
+  );
+  await expect(panel).toContainText('应用设置已保存');
+  page.once('dialog', (dialog) => dialog.accept());
+  const downloading = page.waitForEvent('download');
+  await panel.getByRole('button', { name: '导出', exact: true }).click();
+  const output = JSON.parse(
+    await readFile(await (await downloading).path(), 'utf8'),
+  );
+  expect(output.definition.appSettings).toEqual([
+    { key: 'descending', title: '从高到低', defaultValue: true },
+    { key: 'minimum', title: '最低件数', defaultValue: 10 },
+  ]);
+});
+
+for (const example of ['shop', 'inventory'])
+  test(
+    'multi-workflow application file installs paused and exports and resumes both members together ' +
+      example,
+    async ({ page }) => {
+      await fixture(page);
+      const { readFile } = await import('node:fs/promises');
+      const contents = await readFile(
+        new URL(
+          '../../../examples/' + example + '.bundle.json',
+          import.meta.url,
+        ),
+      );
+      const payload = JSON.parse(contents.toString());
+      const members = payload.workflows.map(
+        (d: { service: { name: string }; name: string }, i: number) => ({
+          name: d.service.name,
+          title: d.name,
+          taskId: [taskId, runId][i],
+          release: [taskId, runId][i] + ':1',
+          paused: true,
+          automatic: false,
+        }),
+      );
+      const group = {
+        title: payload.title,
+        version: payload.version,
+        key: payload.key,
+        paused: true,
+        release: 'c'.repeat(64),
+        members,
+        tables: payload.tables?.map((table: { id: string }) => ({
+          id: table.id,
+          revision: 1,
+        })),
+      };
+      const calls: string[] = [];
+      await page.route('**/api/applications', (route) =>
+        route.fulfill({ json: { revision: 1, items: [], workspace: [] } }),
+      );
+      await page.route('**/api/services**', (route) => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        if (req.method() === 'GET')
+          return route.fulfill({
+            json: {
+              items: calls.includes('install') ? members : [],
+              bundles: calls.includes('install') ? [group] : [],
+              nextOffset: null,
+            },
+          });
+        const body = req.postDataJSON();
+        if (path === '/api/services/bundles') {
+          expect(body).toEqual({
+            key: payload.key,
+            action: 'resume',
+            release: group.release,
+          });
+          calls.push('resume');
+          group.paused = false;
+          return route.fulfill({ json: group });
+        }
+        expect(body.package).toEqual(payload);
+        if (path === '/api/services/bundles/preview') {
+          calls.push('preview');
+          return route.fulfill({
+            json: {
+              title: payload.title,
+              name: payload.key,
+              version: payload.version,
+              review: 'b'.repeat(64),
+              members,
+              tables: payload.tables?.map((incoming: unknown) => ({
+                incoming,
+                current: null,
+              })),
+              grants: [],
+            },
+          });
+        }
+        expect(path).toBe('/api/services/bundles/install');
+        expect(body.review).toBe('b'.repeat(64));
+        calls.push('install');
+        return route.fulfill({ status: 201, json: group });
+      });
+      await page.route('**/api/services/export?*', (route) => {
+        expect(
+          Object.fromEntries(new URL(route.request().url()).searchParams),
+        ).toEqual({ kind: 'bundle', id: payload.key, release: group.release });
+        return route.fulfill({ json: payload });
+      });
+      await page.goto('/#applications');
+      const panel = page.locator('#application-manager');
+      await panel.locator('input[type=file]').setInputFiles({
+        name: 'shop.json',
+        mimeType: 'application/json',
+        buffer: contents,
+      });
+      await expect(panel).toContainText(
+        members.map((item: { title: string }) => item.title).join(' / '),
+      );
+      if (payload.tables)
+        await expect(panel).toContainText('新建 商品库存 (shop_stock)');
+      expect(calls).toEqual(['preview']);
+      await panel.getByRole('button', { name: '安装并保持暂停' }).click();
+      const groupRow = panel.getByRole('region', {
+        name: payload.title,
+        exact: true,
+      });
+      await expect(groupRow).toContainText('已暂停');
+      await expect(
+        panel.getByRole('button', { name: '恢复', exact: true }),
+      ).toHaveCount(0);
+      page.once('dialog', (dialog) => dialog.accept());
+      const downloading = page.waitForEvent('download');
+      await groupRow.getByRole('button', { name: '导出' }).click();
+      expect(
+        JSON.parse(await readFile(await (await downloading).path(), 'utf8')),
+      ).toEqual(payload);
+      await groupRow.getByRole('button', { name: '恢复整个应用' }).click();
+      await expect(
+        groupRow.getByRole('button', { name: '暂停整个应用' }),
+      ).toBeVisible();
+      expect(calls).toEqual(['preview', 'install', 'resume']);
+    },
+  );
+
+test('an official release appears without changing the installed revision and a swapped version needs new review', async ({
+  page,
+}) => {
+  await fixture(page);
+  const writes: string[] = [];
+  await page.route('**/api/applications**', (route) => {
+    const req = route.request();
+    if (req.method() !== 'GET') writes.push(req.method());
+    const check = req.url().includes('check=1');
+    return route.fulfill({
+      json: req.url().includes('/update?')
+        ? {
+            available: true,
+            revision: 3,
+            changes: [],
+            prompts: [],
+            incoming: { version: '1.2.0' },
+          }
+        : {
+            revision: 3,
+            items: [
+              {
+                id: 'topics',
+                title: '专题',
+                state: 'enabled',
+                views: ['topic.directory'],
+                requires: [],
+                updateAvailable: check,
+                installedVersion: '1.0.0',
+                availableVersion: check ? '1.1.0' : '1.0.0',
+              },
+            ],
+          },
+    });
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager');
+  await expect(panel.getByText(/v1\.0\.0/)).toBeVisible();
+  await expect(panel.getByRole('button', { name: '检查更新' })).toHaveCount(0);
+  await panel.getByRole('button', { name: '查找新版应用' }).click();
+  await expect(panel.getByText(/可更新至 1\.1\.0/)).toBeVisible();
+  await panel.getByRole('button', { name: '检查更新' }).click();
+  await expect(panel.getByText('目录已变更，请重新检查。')).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+test('a large local upgrade requires consent and opens only a short unsent draft for the internal assistant', async ({
+  page,
+}) => {
+  await fixture(page);
+  const payload = {
+    format: 'omniweaver.bundle/1',
+    workflows: [{ name: 'Test', code: 'private-text'.repeat(2000) }],
+  };
+  const requests: string[] = [];
+  await page.route('**/api/applications', (route) =>
+    route.fulfill({ json: { revision: 1, items: [] } }),
+  );
+  await page.route('**/api/services/bundles/preview', (route) =>
+    route.fulfill({
+      json: {
+        name: 'biz_test',
+        title: '升级测试',
+        version: '1.2.0',
+        review: 'b'.repeat(64),
+        grants: [],
+        update: {
+          scopeChanged: false,
+          customized: true,
+          original: { name: 'Original' },
+          current: { name: 'Local', service: { paused: false } },
+        },
+      },
+    }),
+  );
+  await page.route('**/api/services/package/draft', (route) => {
+    requests.push(route.request().method());
+    expect(route.request().postDataJSON()).toEqual({
+      package: payload,
+      review: 'b'.repeat(64),
+    });
+    return route.fulfill({ json: { id: taskId } });
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager');
+  await panel
+    .locator('input[type=file]')
+    .setInputFiles({
+      name: 'upgrade.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify(payload)),
+    });
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await panel.getByText('用 AI 核对合并').click();
+  expect(requests).toEqual([]);
+  page.once('dialog', (dialog) => dialog.accept());
+  await panel.getByText('用 AI 核对合并').click();
+  await expect(page.locator('#chat-input')).toHaveValue(
+    /services_bundle_preview.*bundle-drafts/,
+  );
+  expect(await page.locator('#chat-input').inputValue()).not.toContain(
+    'private-text',
+  );
+  expect(requests).toEqual(['POST']);
+});
+
+test('an unavailable application explains storage recovery without suggesting a reinstall or upgrade',async({page})=>{
+  await fixture(page);
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[
+    {id:'repair',title:'AI 修复',state:'unavailable',views:[],requires:[],storageMissing:true,installedVersion:'1.0.0',availableVersion:'1.1.0',updateAvailable:true},
+  ]}}));
+  await page.goto('/#applications');
+  const row=page.locator('#application-manager .application-row').filter({hasText:'AI 修复'});
+  await expect(row).toContainText('存储结构不完整');
+  await expect(row.locator('button')).toHaveCount(0);
+});
+
+test('importing an external MCP grant requires explicit local selection and preserves the caller ID',async({page})=>{
+  await fixture(page);
+  const id='33333333-3333-4333-8333-333333333333';
+  const code="ctx.mcp.call('"+taskId+"','quote',{})";
+  const payload={format:'omniweaver.workflow/1',definition:{name:'Test',nodes:[{code,mcp:[{connectionId:taskId,tools:['quote']}]}]}};
+  const requests:any[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[]}}));
+  await page.route('**/api/task-mcp',route=>route.fulfill({json:{items:[{id,name:'本地报价',url:'https://prices.example/mcp'}]}}));
+  await page.route('**/api/services/package/*',route=>{
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({json:{name:'biz_quote',title:'报价',version:'1.0.0',review:'b'.repeat(64),grants:[]}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await panel.locator('input[type=file]').setInputFiles({name:'quote.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(payload))});
+  const review=panel.getByText('核对连接和应用包');
+  await expect(review).toBeDisabled();
+  expect(requests).toEqual([]);
+  await panel.getByLabel(/quote.*11111111/).selectOption(id);
+  await review.click();
+  await expect(panel.getByText(/quote → 本地报价/)).toBeVisible();
+  await panel.getByText('安装并保持暂停').click();
+  await expect.poll(()=>requests.length).toBe(2);
+  for(const request of requests)expect(request.package.definition.nodes[0]).toEqual({code,mcp:[{bindingId:taskId,connectionId:id,tools:['quote']}]});
+});
+
+test('the import form binds a subscription, priority and browser together and asks separately for the site account',async({page})=>{
+  await fixture(page);
+  const source='44444444-4444-4444-8444-444444444444';
+  const account='55555555-5555-4555-8555-555555555555';
+  const payload={format:'omniweaver.bundle/1',workflows:[
+    {onCollection:{sourceIds:[taskId],prioritySourceIds:[taskId]},nodes:[{browserSourceIds:[taskId],httpAuthConnectionIds:[taskId]}]},
+    {onSourceFailure:{sourceIds:[taskId]},nodes:[]},
+  ]};
+  const requests:any[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[{id:'collection',title:'数据采集',state:'enabled',views:[],requires:[]}]}}));
+  await page.route('**/api/overview',route=>route.fulfill({json:{sources:[{name:'商品目录',id:source}]}}));
+  await page.route('**/api/auth/connections',route=>route.fulfill({json:{items:[
+    {id:account,label:'门店',configured:true,credentials:[{preview:'fixture-private'}]},
+    {id:taskId,label:'未完成登录',configured:false},
+  ]}}));
+  await page.route('**/api/services/bundles/preview',route=>{
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({json:{name:'stock',title:'库存',version:'1.0.0',review:'b'.repeat(64),grants:[]}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager section.application-files');
+  await panel.locator('input[type=file]').setInputFiles({name:'stock.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(payload))});
+  await expect(panel.locator('select')).toHaveCount(2);
+  await panel.getByLabel(/订阅来源/).selectOption(source);
+  const review=panel.getByText('核对连接和应用包');
+  await expect(review).toBeDisabled();
+  await expect(panel).not.toContainText('未完成登录');
+  await panel.getByLabel(/HTTP 账号/).selectOption(account);
+  await review.click();
+  await expect(panel).toContainText('门店');
+  const [first,second]=requests[0].package.workflows;
+  expect(first.resourceBindings).toEqual({sources:{[taskId]:source},http:{[taskId]:account}});
+  expect(first.nodes[0]).toEqual({browserSourceIds:[source],httpAuthConnectionIds:[account]});
+  expect(first.onCollection).toEqual({sourceIds:[source],prioritySourceIds:[source]});
+  expect(second.onSourceFailure.sourceIds).toEqual([source]);
+  expect(JSON.stringify(requests)).not.toContain('fixture-private');
+});
+
+test('shared collector import checks code and never accepts an uploaded overwrite revision',async({page})=>{
+  await fixture(page);
+  const definition={key:'store-feed',name:'门店采集',description:'Example',code:'export const collect = async()=>[];'};
+  const payload={format:'omniweaver.adapter/1',definition:{...definition,expectedUpdatedAt:'unsafe',consumerId:taskId}};
+  const writes:any[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[{id:'collection',title:'采集',state:'enabled',views:[],requires:[]}]}}));
+  await page.route('**/api/platform-adapters**',route=>{
+    const req=route.request();
+    if(req.method()==='PUT'){writes.push(req.postDataJSON());return route.fulfill({json:{saved:true}});}
+    if(req.url().includes('/validate'))return route.fulfill({json:{ok:true,total:0,review:'a'.repeat(64)}});
+    if(req.url().includes('portable=1'))return route.fulfill({json:{format:payload.format,definition}});
+    return route.fulfill({json:{items:writes.length?[definition]:[]}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  const upload=()=>panel.locator('input[type=file]').setInputFiles({name:'feed.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(payload))});
+  await upload();
+  await panel.getByText('保存模块，不创建采集源').click();
+  await expect(panel).toContainText('模块已保存');
+  expect(writes).toEqual([{...definition,expectedReview:'a'.repeat(64),expectedUpdatedAt:null}]);
+  await upload();
+  await expect(panel).toContainText('同名模块已存在');
+  await expect(panel.getByText('保存模块，不创建采集源')).toHaveCount(0);
+  await panel.getByText('导出共享采集模块').click();
+  const download=page.waitForEvent('download');
+  await panel.getByText('下载模块文件').click();
+  expect((await download).suggestedFilename()).toBe('store-feed.adapter.json');
+  expect(writes.length).toBe(1);
+});
+
+test('application entry names follow releases and local resets without replacing icons or counters',async({page})=>{
+  await fixture(page);
+  let revision=1,custom:string|null=null;
+  const view='source.repair-history';
+  await page.route('**/api/applications',route=>{
+    if(route.request().method()==='POST'){
+      const input=route.request().postDataJSON();
+      expect(input).toEqual({id:'repair',view,action:'rename',revision,title:custom?null:'<b>诊断</b>'});
+      revision++; custom=input.title;
+    }
+    return route.fulfill({json:{revision,items:[
+      {id:'repair',title:'AI 修复',state:'enabled',requires:[],views:[view,'chat.repairs'],customTitles:custom?{[view]:custom}:{},viewTitles:{[view]:{title:'排障记录',englishTitle:'Diagnostics'},'chat.repairs':{title:'后台修复',englishTitle:'Background fixes'}}},
+      {id:'research',title:'调研',state:'enabled',requires:[],views:['research.list'],viewTitles:{'research.list':{title:'寻找渠道',englishTitle:'Channel finder'}}}
+    ]}});
+  });
+  await page.goto('/#applications');
+  await expect(page.locator('#nav-research')).toHaveAccessibleName('寻找渠道');
+  await expect(page.locator('#nav-research svg')).toHaveCount(1);
+  await expect(page.locator('[data-chat-mode="auto_repair"]')).toContainText('后台修复');
+  const tab=page.locator('#tab-repairs');
+  await expect(tab).toContainText('排障记录');
+  const panel=page.locator('#application-manager .application-row').filter({hasText:'AI 修复'});
+  await panel.getByText('显示入口').click();
+  const rename=panel.getByRole('button',{name:'改名 · 数据源修复记录'});
+  page.once('dialog',d=>d.accept('<b>诊断</b>'));
+  await rename.click();
+  await expect(tab).toContainText('<b>诊断</b>');
+  await expect(tab.locator('b')).toHaveCount(0);
+  await expect(tab.locator('#repair-count')).toHaveCount(1);
+  page.once('dialog',d=>d.accept(''));
+  await rename.click();
+  await expect(tab).toContainText('排障记录');
+});
+
+test('an application update warns about lost and restored workflow access before approval',async({page})=>{
+  await fixture(page);
+  const writes:string[]=[];
+  await page.route('**/api/applications**',route=>{
+    const request=route.request();
+    if(request.method()!=='GET')writes.push(request.method());
+    return route.fulfill({json:request.url().includes('/update?')?{
+      revision:3,available:true,incoming:{version:'2.0.0'},changes:[],prompts:[],
+      workflowChanges:{added:['items_translation_status'],removed:['task_article_translation_save','task_article_translation_input']},
+    }:{revision:3,items:[{id:'translation',title:'文章翻译',state:'enabled',views:['settings.translation'],requires:[],
+      updateAvailable:true,installedVersion:'1.2.0',availableVersion:'2.0.0'}]}});
+  });
+  await page.goto('/#applications');
+  const messages:string[]=[];
+  page.once('dialog',async dialog=>{messages.push(dialog.message());await dialog.dismiss();});
+  await page.getByRole('button',{name:'检查更新',exact:true}).click();
+  await expect.poll(()=>messages.length).toBe(1);
+  expect(messages[0]).toContain('task_article_translation_save');
+  expect(messages[0]).toContain('items_translation_status');
+  expect(messages[0]).toContain('2.0.0');
+  expect(writes).toEqual([]);
+});
+
+test('workflow trigger editor can disable automatic retries without turning off the schedule',async({page})=>{
+  const f=await fixture(page);
+  await page.goto('/#tasks/'+taskId);
+  const card=page.locator('[data-task-flow] .task-card');
+  await card.locator('[data-trigger]').click();
+  const input=card.locator('[data-retry-minutes]');
+  await expect(input).toHaveValue('5, 25');
+  await card.locator('[data-trigger-enabled]').check();
+  await input.fill('1, 2');
+  const save=card.getByRole('button',{name:'保存触发方式',exact:true});
+  await save.click();
+  await expect(input).toBeFocused();
+  expect(f.requests.some(request=>request.method==='PUT')).toBe(false);
+  await input.fill('');
+  await save.click();
+  await expect(card.locator('[data-task-meta]')).toContainText('版本 2');
+  expect(f.requests.find(request=>request.method==='PUT')!.body).toMatchObject({definition:{retryMinutes:[],enabled:true}});
+});
+
+test('an official workflow installs from the selected application without uploading JSON or enabling automation',async({page})=>{
+  await fixture(page);
+  const writes:any[]=[];
+  const workflow={name:'biz_translate_article',version:'1.0.0',afterInstall:{zh:'请开启自动运行并绑定',en:'Review and enable'}};
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[{id:'translation',title:'文章翻译',state:'enabled',views:['settings.translation'],requires:[],workflow}]}}));
+  await page.route('**/api/services/package/*',route=>{
+    const input=route.request().postDataJSON();
+    if(route.request().url().endsWith('/preview')){
+      expect(input).toEqual({package:{application:'translation'}});
+      return route.fulfill({json:{...workflow,title:'新文章自动翻译',review:'c'.repeat(64),grants:[],incoming:{description:'每篇文章最多一次模型请求',onCollection:{sourceIds:[]},nodes:[{code:'fixture workflow'}]}}});
+    }
+    writes.push(input);
+    return route.fulfill({json:{name:workflow.name,paused:true}});
+  });
+  await page.goto('/#applications');
+  const panel=page.locator('#application-manager');
+  await panel.getByRole('button',{name:/查看官方工作流/}).click();
+  await expect(panel).toContainText('每篇文章最多一次模型请求');
+  await expect(panel).toContainText('订阅所有来源');
+  await panel.getByText('检查完整定义').click();
+  await expect(panel.locator('pre')).toContainText('fixture workflow');
+  expect(writes).toEqual([]);
+  await panel.getByText('安装并保持暂停').click();
+  await expect(panel).toContainText('开启自动运行');
+  expect(writes).toEqual([{package:{application:'translation'},review:'c'.repeat(64)}]);
 });

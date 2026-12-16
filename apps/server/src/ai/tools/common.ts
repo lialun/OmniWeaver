@@ -1,19 +1,19 @@
 import { z } from 'zod';
-import { CollectionError } from '@omniweaver/collector-engine';
-import { CompilationError } from '@omniweaver/runtime';
+import { CollectionError, toCollectionError } from '@omniweaver/collector-engine';
+import { CompilationError, textPrefix } from '@omniweaver/runtime';
 import { redact } from '../redaction.ts';
 import type { StoredItem } from '@omniweaver/collector-engine';
 import type { SettingsStore } from '../../persistence/settings.ts';
 export const noInput = z.object({}).strict();
-export const uuid = z.string().uuid();
+export const uuid = z.string().uuid().toLowerCase();
 export const pagination = {
   limit: z.number().int().min(1).max(200).optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
 };
 export function publicToolError(error: unknown) {
   if (error instanceof CompilationError) {
-    const diagnostic = String(redact(error.message)).slice(0, 4000);
-    return { code: 'TYPE_ERROR', message: diagnostic, details: {} };
+    const diagnostic = textPrefix(String(redact(error.message)), 4000);
+    return { code: toCollectionError(error).code, message: diagnostic, details: {} };
   }
   const networkCodes = new Set([
     'HTTP_FAILED',
@@ -80,16 +80,16 @@ export const summaryItem = (item: StoredItem, includeContent: boolean) => {
               translation: {
                 ...translatedFields,
                 ...(translatedBody && {
-                  contentPreview: translatedBody.slice(0, 400),
+                  contentPreview: textPrefix(translatedBody, 400),
                 }),
               },
             }
           : {}),
         ...(typeof content === 'string' && content.length > 0
-          ? { contentPreview: content.slice(0, 400) }
+          ? { contentPreview: textPrefix(content, 400) }
           : {}),
         ...(typeof contentHtml === 'string' && contentHtml.length > 0
-          ? { contentHtmlPreview: contentHtml.slice(0, 400) }
+          ? { contentHtmlPreview: textPrefix(contentHtml, 400) }
           : {}),
       };
 };

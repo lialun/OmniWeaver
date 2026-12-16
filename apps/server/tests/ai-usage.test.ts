@@ -43,6 +43,22 @@ async function setup() {
     },
   };
 }
+test('Responses terminal metering is consistent for buffered and streamed replies',async t=>{
+  const {db,service,binding}=await setup();
+  try{
+    for(const status of ['completed','incomplete','failed'] as const) for(const stream of [false,true]) await t.test(`${status} ${stream?'stream':'buffer'}`,async()=>{
+      const phase=`terminal_${status}_${stream}`;
+      const result={id:'resp_fixture',model:'fixture',status,usage:{input_tokens:10,output_tokens:4},...(status==='incomplete'?{incomplete_details:{reason:'max_output_tokens'}}:{})};
+      const fetcher=usageFetch(async()=>new Response(stream?'data: '+JSON.stringify({type:`response.${status}`,response:result})+'\n\n':JSON.stringify(result),{headers:{'content-type':stream?'text/event-stream':'application/json'}}),{...binding,context:{...binding.context,phase}},'responses',1024*1024);
+      await (await fetcher('https://fixture.example',{method:'POST',body:JSON.stringify({model:'fixture',stream,input:[]})})).text();
+      const call=(await service.list({})).calls.find(call=>call.phase===phase)!;
+      assert.equal(call.status,status==='failed'?'failed':'succeeded');
+      assert.equal(call.output_tokens,4);
+      assert.equal(call.finish_reason,status==='incomplete'?'max_output_tokens':status);
+    });
+  }finally{await db.close();}
+});
+
 const completion = (usage: unknown, content = 'OK') =>
   Response.json({
     id: 'request-fixture',
@@ -262,6 +278,7 @@ test('stream usage survives an upstream interruption and caller cancellation; CR
         ),
       binding,
       'chat-completions',
+      1024 * 1024,
     );
     const response = await fetcher('https://fixture.example', {
       method: 'POST',
@@ -287,6 +304,7 @@ test('stream usage survives an upstream interruption and caller cancellation; CR
         ),
       binding,
       'chat-completions',
+      1024 * 1024,
     );
     const res = await streaming('https://fixture.example', {
       method: 'POST',
@@ -417,6 +435,19 @@ test('ledger write failures prevent new unrecorded model calls and do not replay
   }
 });
 
+test('a failed terminal ledger write stays unconfirmed instead of becoming a transport failure',async()=>{
+  const {db,service,binding}=await setup();const query=db.query;let writes=0;
+  db.query=async(sql,params)=>{if(sql.startsWith('UPDATE ai_model_calls')&&++writes===1)throw Error('Fixture terminal write failure');return query(sql,params);};
+  try{
+    const fetcher=usageFetch(async()=>completion({prompt_tokens:10,completion_tokens:4}),binding,'chat-completions',1024*1024);
+    const response=await fetcher('https://fixture.example',{method:'POST',body:JSON.stringify({model:'fixture',messages:[]})});
+    await assert.rejects(response.text(),{code:'AI_USAGE_WRITE_FAILED'});
+    const calls=await service.list({});
+    assert.equal(calls.calls[0]!.status,'running','a bookkeeping failure cannot rewrite a valid upstream reply as failed transport');
+    assert.equal(writes,1,'terminal delivery must not retry with a different outcome');
+  }finally{await db.close();}
+});
+
 test('native tool corrections remain separate charges while the SDK takes multiple steps', async () => {
   const { db, service, binding } = await setup();
   try {
@@ -535,19 +566,12 @@ test('usage queries share authenticated HTTP and MCP validation', async () => {
   const tools = createPlatformTools({
     aiUsage: service,
   } as unknown as PlatformServices);
-  const server = createApiServer(
-    app.engine,
-    'test-only-token-not-for-real-deployment',
-    () => {},
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    { aiUsage: service } as ApiDependencies,
-  );
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: 'test-only-token-not-for-real-deployment',
+    onError: () => {},
+    dependencies: { aiUsage: service } as ApiDependencies,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

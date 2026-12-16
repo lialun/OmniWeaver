@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createNodeRuntime, compile } from '../src/index.ts';
-import { containerArguments, preparationFailure } from '../src/sandbox.ts';
+import { createNodeRuntime, compile, moduleImports } from '../src/index.ts';
+import { preparationFailure } from '../src/sandbox.ts';
+import { containerConfiguration } from '../src/docker-engine.ts';
 import { defaultLimits } from '../src/contracts.ts';
 import { createEgress } from '../src/egress.ts';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { request, createServer } from 'node:http';
-import { connect } from 'node:net';
+import { connect, createServer as createTcpServer } from 'node:net';
 const contract = {
   moduleName: 'test-sdk',
   declarations: '',
@@ -40,10 +41,95 @@ test(
   },
 );
 test('preparation failures retain safe stage and errno without host or guest details', () => {
-  const failure=preparationFailure({code:'ENOSPC',message:'private host path',stderr:'secret guest output'},'workspace');
-  assert.equal(failure.message,'SANDBOX_PREPARATION_FAILED: stage=workspace code=ENOSPC');
-  assert.equal(preparationFailure({code:'secret',stderr:'private'},'image').message,'SANDBOX_PREPARATION_FAILED: stage=image');
+  const failure = preparationFailure(
+    {
+      code: 'ENOSPC',
+      message: 'private host path',
+      stderr: 'secret guest output',
+    },
+    'workspace',
+  );
+  assert.equal(
+    failure.message,
+    'SANDBOX_PREPARATION_FAILED: stage=workspace code=ENOSPC',
+  );
+  assert.equal(
+    preparationFailure({ code: 'secret', stderr: 'private' }, 'image').message,
+    'SANDBOX_PREPARATION_FAILED: stage=image',
+  );
 });
+test('compile reuse keeps caller limits, declarations and mutable results independent', async () => {
+  const code = 'export default async () => ({ ok: true });';
+  const dependencies = { 'fixture-package': '1.0.0' };
+  const [first, second] = await Promise.all([
+    compile(code, contract, { dependencies }),
+    compile(code, contract, { dependencies }),
+  ]);
+  assert.deepEqual(first, second);
+  first.dependencies!['fixture-package'] = '2.0.0';
+  const cached = await compile(code, contract, { dependencies });
+  assert.equal(cached.dependencies?.['fixture-package'], '1.0.0');
+  await assert.rejects(
+    compile(code, contract, { maxSourceBytes: 1 }),
+    /SOURCE_LIMIT/,
+  );
+  await assert.rejects(
+    compile(code, {
+      ...contract,
+      entryCheck:
+        "import entry from './entry.js'; const result: string = entry;",
+    }),
+    /TYPE_ERROR/,
+  );
+});
+
+test('module inspection shares literal compiler imports without treating source text as code', async () => {
+  assert.deepEqual(
+    await moduleImports(`
+    // import { fake } from 'comment-only';
+    const text = "import { fake } from 'quoted-only';";
+    const template = \`import { fake } from 'template-only';\`;
+    import type { TypeOnly } from 'types-only';
+    import { real } from 'static-module';
+    export { other } from 'exported-module';
+    const dependency = require('required-module');
+    const dynamic = import('dynamic-module');
+    const templateModule = import(\`literal-template-module\`);
+    const templateRequire = require(\`literal-template-require\`);
+    import { again } from 'static-module';
+  `),
+    [
+      'static-module',
+      'exported-module',
+      'required-module',
+      'dynamic-module',
+      'literal-template-module',
+      'literal-template-require',
+    ],
+  );
+});
+
+test('dynamic-module resolution may include explicit type imports without installing erased packages', async () => {
+  const source =
+    "import type { Shape } from 'type-module'; import {type Other} from 'named-type-module'; export type { Exported } from 'export-type-module'; export {type Named} from 'named-export-type-module'; export default async()=>({ok:true});";
+  assert.deepEqual(await moduleImports(source), []);
+  assert.deepEqual(await moduleImports(source, { includeTypes: true }), [
+    'type-module',
+    'named-type-module',
+    'export-type-module',
+    'named-export-type-module',
+  ]);
+  const prepared = await compile(source, contract, {
+    modules: {
+      'type-module': 'export interface Shape { value: string }',
+      'named-type-module': 'export interface Other { value: string }',
+      'export-type-module': 'export interface Exported { value: string }',
+      'named-export-type-module': 'export interface Named { value: string }',
+    },
+  });
+  assert.deepEqual(prepared.dependencies, {});
+});
+
 test('generic compilation permits Node and npm packages and records dependency requirements', async () => {
   const code = await compile(
     "import fs from 'node:fs'; import * as sdk from '@larksuiteoapi/node-sdk'; export default async () => ({ok:!!sdk, cwd:fs.existsSync('.')});",
@@ -65,42 +151,73 @@ test('generic compilation permits Node and npm packages and records dependency r
     /DEPENDENCY_INVALID/,
   );
 });
-test('every container enforces gVisor, no direct network, cgroups, read-only root and narrow mounts', () => {
+test("every container enforces gVisor, no direct network, cgroups, read-only root and narrow mounts", () => {
   for (const install of [true, false]) {
-    const args = containerArguments(
-      'sha256:image',
-      'job',
+    const config = containerConfiguration(
+      "sha256:image",
       defaultLimits,
-      '/private/control',
-      '/private/artifact',
+      "/private/control",
+      "/private/artifact",
       install,
-      { id: 'opaque', path: '/private/workspace' },
+      { id: "opaque", path: "/private/workspace" },
     );
-    for (const value of [
-      '--runtime=runsc',
-      '--network=none',
-      '--read-only',
-      '--cap-drop=ALL',
-      '--security-opt=no-new-privileges',
-      '--user=1000:1000',
-      '--memory',
-      '--memory-swap',
-      '--cpus',
-      '--pids-limit',
-    ])
-      assert.ok(args.includes(value));
-    assert.ok(
-      args.includes('type=bind,src=/private/workspace,dst=/work/opaque'),
-    );
-    assert.ok(!args.join(' ').includes('docker.sock'));
-    assert.ok(!args.includes('--privileged'));
-    assert.ok(!args.includes('--env-file'));
-    assert.ok(
-      args.includes(
-        `type=bind,src=/private/artifact,dst=/app${install ? '' : ',readonly'}`,
-      ),
+    const host = config.HostConfig;
+    assert.equal(host.Runtime, "runsc");
+    assert.equal(host.NetworkMode, "none");
+    assert.equal(host.ReadonlyRootfs, true);
+    assert.deepEqual(host.CapDrop, ["ALL"]);
+    assert.deepEqual(host.SecurityOpt, ["no-new-privileges"]);
+    assert.equal(config.User, "1000:1000");
+    assert.equal(host.Memory, defaultLimits.memoryBytes);
+    assert.equal(host.MemorySwap, host.Memory);
+    assert.equal(host.NanoCpus, defaultLimits.cpuCount * 1_000_000_000);
+    assert.equal(host.PidsLimit, defaultLimits.pids);
+    assert.equal(host.IpcMode, "private");
+    assert.equal(host.CgroupnsMode, "private");
+    assert.deepEqual(host.Ulimits, [{ Name: "nofile", Soft: 256, Hard: 256 }]);
+    assert.deepEqual(host.LogConfig, { Type: "none", Config: {} });
+    assert.deepEqual(host.Mounts, [
+      {
+        Type: "bind",
+        Source: "/private/control",
+        Target: "/control",
+        ReadOnly: true,
+      },
+      {
+        Type: "bind",
+        Source: "/private/artifact",
+        Target: "/app",
+        ReadOnly: !install,
+      },
+      {
+        Type: "bind",
+        Source: "/private/workspace",
+        Target: "/work/opaque",
+        ReadOnly: false,
+      },
+    ]);
+    assert.equal(config.WorkingDir, "/work/opaque");
+    assert.equal(JSON.stringify(config).includes("docker.sock"), false);
+    assert.equal("Privileged" in host, false);
+    assert.equal(
+      host.AutoRemove,
+      false,
+      "exit status remains available until explicit cleanup",
     );
   }
+  const temporary = containerConfiguration(
+    "sha256:image",
+    defaultLimits,
+    "/control",
+    "/app",
+    false,
+  );
+  assert.equal(temporary.WorkingDir, "/work");
+  assert.equal(
+    temporary.HostConfig.Tmpfs["/work"],
+    `rw,nosuid,nodev,size=${defaultLimits.diskBytes},mode=1777`,
+  );
+  assert.equal(temporary.HostConfig.Mounts.length, 2);
 });
 test(
   'unsupported host fails closed before executing guest code',
@@ -321,3 +438,164 @@ test('CONNECT client errors during admission do not escape or leave a late tunne
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+for (const method of ['HTTP', 'Upgrade'] as const)
+  for (const mode of ['cancel', 'disconnect', 'close'] as const)
+    test(
+      `${method} egress closes a late authorized socket after ${mode}`,
+      { timeout: 5000 },
+      async () => {
+        const directory = await mkdtemp(join(tmpdir(), 'ow-egress-late-http-'));
+        const target = createServer((_req, _res) => {});
+        await new Promise<void>((resolve) =>
+          target.listen(0, '127.0.0.1', resolve),
+        );
+        const port = (target.address() as import('node:net').AddressInfo).port;
+        const controller = new AbortController();
+        let release!: () => void, entered!: () => void, admitted!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const ready = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        const connected = new Promise<void>((resolve) => {
+          admitted = resolve;
+        });
+        let socket: import('node:net').Socket | undefined;
+        const egress = createEgress(
+          async () => {
+            entered();
+            await gate;
+            socket = await new Promise<import('node:net').Socket>(
+              (resolve, reject) => {
+                const upstream = connect(port, '127.0.0.1', () =>
+                  resolve(upstream),
+                );
+                upstream.on('error', reject);
+              },
+            );
+            admitted();
+            return socket;
+          },
+          controller.signal,
+          4096,
+        );
+        const path = join(directory, 'proxy.sock');
+        let responseClosed!: () => void;
+        const closed = new Promise<void>((resolve) => {
+          responseClosed = resolve;
+        });
+        if (method === 'HTTP')
+          egress.server.once('request', (_req, res) =>
+            res.once('close', responseClosed),
+          );
+        else
+          egress.server.once('upgrade', (_req, socket) =>
+            socket.once('close', responseClosed),
+          );
+        await new Promise<void>((resolve) =>
+          egress.server.listen(path, resolve),
+        );
+        const client = connect(path);
+        client.on('error', () => {});
+        try {
+          client.write(
+            `GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\n${method === 'Upgrade' ? 'Connection: Upgrade\r\nUpgrade: websocket\r\n' : ''}\r\n`,
+          );
+          await ready;
+          if (mode === 'cancel') controller.abort();
+          else if (mode === 'close') egress.close();
+          else client.destroy();
+          await closed;
+          release();
+          await connected;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assert.equal(
+            socket?.destroyed,
+            true,
+            'authorization completion cannot revive a terminated request',
+          );
+        } finally {
+          release();
+          client.destroy();
+          controller.abort();
+          egress.close();
+          socket?.destroy();
+          target.closeAllConnections();
+          await new Promise<void>((resolve) => target.close(() => resolve()));
+          await rm(directory, { recursive: true, force: true });
+        }
+      },
+    );
+
+for (const method of ['POST', 'CONNECT', 'Upgrade'] as const)
+  test(
+    `${method} egress includes the first packet in the shared byte budget`,
+    { timeout: 5000 },
+    async () => {
+      const directory = await mkdtemp(
+        join(tmpdir(), 'ow-egress-first-packet-'),
+      );
+      let observed!: () => void;
+      const forwarded = new Promise<void>((resolve) => {
+        observed = resolve;
+      });
+      let forwardedBytes = 0;
+      const peers = new Set<import('node:net').Socket>();
+      const target = createTcpServer((peer) => {
+        peers.add(peer);
+        peer.on('close', () => peers.delete(peer));
+        peer.on('data', (chunk) => {
+          forwardedBytes += chunk.length;
+          observed();
+        });
+      });
+      await new Promise<void>((resolve) =>
+        target.listen(0, '127.0.0.1', resolve),
+      );
+      const port = (target.address() as import('node:net').AddressInfo).port;
+      const controller = new AbortController();
+      const egress = createEgress(
+        async () =>
+          new Promise<import('node:net').Socket>((resolve, reject) => {
+            const upstream = connect(port, '127.0.0.1', () =>
+              resolve(upstream),
+            );
+            upstream.on('error', reject);
+          }),
+        controller.signal,
+        256,
+      );
+      const path = join(directory, 'proxy.sock');
+      await new Promise<void>((resolve) => egress.server.listen(path, resolve));
+      const client = connect(path);
+      client.on('error', () => {});
+      const closed = new Promise<void>((resolve) =>
+        client.once('close', () => resolve()),
+      );
+      try {
+        const payload = 'x'.repeat(2048);
+        client.write(
+          method === 'POST'
+            ? `POST http://public.example/ HTTP/1.1\r\nHost: public.example\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`
+            : method === 'CONNECT'
+              ? `CONNECT public.example:443 HTTP/1.1\r\nHost: public.example\r\n\r\n${payload}`
+              : `GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n${payload}`,
+        );
+        await Promise.race([forwarded, closed]);
+        assert.equal(
+          forwardedBytes,
+          0,
+          'an over-budget initial payload must not reach the target',
+        );
+      } finally {
+        client.destroy();
+        controller.abort();
+        egress.close();
+        for (const peer of peers) peer.destroy();
+        await new Promise<void>((resolve) => target.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );

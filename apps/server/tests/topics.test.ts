@@ -36,6 +36,109 @@ const contract = {
   },
 };
 
+test('topic inventories read bounded metadata while complete custom pages remain available by ID', async () => {
+  const { db } = await setup();
+  try {
+    const topics = createTopicService(db);
+    const tables = createTableService(db);
+    await tables.save(contract);
+    const saved = await topics.save({
+      definition: {
+        name: 'Large topic page',
+        objective: 'Keep full content off the inventory path',
+        views: [
+          {
+            id: 'reading',
+            title: 'Reading',
+            tableId: contract.id,
+            fields: [{ key: 'title', label: 'Title' }],
+          },
+        ],
+        page: {
+          html: '<main>' + 'Visible article text. '.repeat(8000) + '</main>',
+          css: '/* ' + 'Retained styling. '.repeat(4000) + ' */',
+        },
+      },
+    });
+    let transferred = 0;
+    const catalog = createTopicService({
+      ...db,
+      query: async (...args) => {
+        const result = await db.query(...args);
+        transferred += Buffer.byteLength(JSON.stringify(result.rows));
+        return result;
+      },
+    });
+    const items = await catalog.list();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].id, saved.id);
+    assert.equal(items[0].viewCount, 1);
+    assert.equal(items[0].objective, saved.objective);
+    assert.ok(
+      transferred < 16 * 1024,
+      `inventory read ${transferred} bytes of database content`,
+    );
+    assert.deepEqual((await topics.get(saved.id)).page, saved.page);
+  } finally {
+    await db.close();
+  }
+});
+
+test('custom topic pages round-trip through shared tools, revisions and explicit default-page restoration', async () => {
+  const { db } = await setup();
+  try {
+    const topics = createTopicService(db);
+    const tools = createPlatformTools({ topics } as PlatformServices);
+    const page = {
+      html: '<main><h1>Research journal</h1></main>',
+      css: 'main { max-width: 70rem; margin: auto; }',
+    };
+    const { topic: created } = (await tools.invoke('topics_save', {
+      definition: { name: 'Research journal', page },
+    })) as { topic: Awaited<ReturnType<typeof topics.get>> };
+    assert.deepEqual((await topics.get(created.id)).page, page);
+    assert.equal(Object.hasOwn((await topics.list())[0], 'page'), false);
+    const definition = {
+      name: created.name,
+      views: created.views,
+      taskIds: created.taskIds,
+      page: { ...page, html: '<main>Revised journal</main>' },
+    };
+    const changed = await topics.save({
+      id: created.id,
+      revision: created.revision,
+      definition,
+    });
+    assert.equal(changed.revision, created.revision + 1);
+    await assert.rejects(
+      topics.save({ id: created.id, revision: created.revision, definition }),
+      { code: 'TOPIC_REVISION_CONFLICT' },
+    );
+    assert.equal(
+      (await topics.get(created.id)).page?.html,
+      definition.page.html,
+    );
+    const restored = await topics.save({
+      id: changed.id,
+      revision: changed.revision,
+      definition: { ...definition, page: null },
+    });
+    assert.equal(restored.page, null);
+    for (const invalid of [
+      { html: 1 },
+      { html: '', css: '', script: 'alert(1)' },
+      { html: 'x'.repeat(200001) },
+      { html: '', css: 'x'.repeat(100001) },
+    ])
+      assert.equal(
+        topicDefinition.safeParse({ name: 'Journal', page: invalid }).success,
+        false,
+      );
+  } finally {
+    await db.close();
+  }
+});
+
 test('reader presets compose with categories without replacing the fixed view scope', () => {
   const view = {
     id: 'observations',
@@ -249,6 +352,12 @@ test('topic RSS exports only the selected view with escaped fields and safe link
       status: 'published',
       date: now,
     });
+    await tables.putRow(contract.id, 'calendar', {
+      title: 'Calendar date',
+      summary: 'Only the day is known',
+      status: 'published',
+      date: now.slice(0, 10),
+    });
     await tables.putRow(contract.id, 'draft', {
       title: 'Hidden draft',
       status: 'draft',
@@ -291,7 +400,9 @@ test('topic RSS exports only the selected view with escaped fields and safe link
       'stories',
       new URL('https://reader.example/'),
     );
-    assert.equal((content.match(/<item>/g) ?? []).length, 2);
+    assert.equal((content.match(/<item>/g) ?? []).length, 3);
+    assert.equal((content.match(/<pubDate>/g) ?? []).length, 2);
+    assert.match(content, /Calendar date/);
     assert.match(content, /News &amp; notes/);
     assert.match(content, /&lt;Story&gt; &amp; one/);
     assert.match(content, /<description>A &amp; B<\/description>/);
@@ -365,7 +476,7 @@ test('topics preserve mixed inputs and views through the shared tool contract', 
       { code: 'TOPIC_TASK_ASSIGNED' },
     );
     assert.equal((await topics.list()).length, 1);
-    await assert.rejects(tasks.delete(rawTask), {
+    await assert.rejects(tasks.delete(rawTask, 1), {
       code: 'TOPIC_WORKFLOW_IN_USE',
     });
     await topics.save({
@@ -377,7 +488,7 @@ test('topics preserve mixed inputs and views through the shared tool contract', 
       topics.save({ id: saved.id, revision: saved.revision, definition }),
       { code: 'TOPIC_REVISION_CONFLICT' },
     );
-    await tasks.delete(rawTask);
+    await tasks.delete(rawTask, 1);
     assert.deepEqual((await topics.get(saved.id)).taskIds, [derivedTask]);
   } finally {
     await db.close();
@@ -401,7 +512,11 @@ test('published tables retain subscribers and reject accidental disconnections o
       })),
     });
     const closedSchema = { ...contract.schema, additionalProperties: false };
-    const published = { ...contract, schema: closedSchema, publisherTaskId: producer };
+    const published = {
+      ...contract,
+      schema: closedSchema,
+      publisherTaskId: producer,
+    };
     await tasks.save(producer, publication);
     await tasks.save(replacement, publication);
     const table = await tables.save(published);
@@ -436,7 +551,7 @@ test('published tables retain subscribers and reject accidental disconnections o
     await assert.rejects(tasks.save(producer, workflow({ enabled: true }), 1), {
       code: 'TABLE_UPSTREAM_UNAVAILABLE',
     });
-    await assert.rejects(tasks.delete(producer), {
+    await assert.rejects(tasks.delete(producer, 1), {
       code: 'TABLE_UPSTREAM_UNAVAILABLE',
     });
     await assert.rejects(
@@ -459,19 +574,31 @@ test('published tables retain subscribers and reject accidental disconnections o
     );
     const optionalSchema = {
       ...closedSchema,
-      properties: { ...closedSchema.properties, tags: { type: 'array', items: { type: 'string' } } },
+      properties: {
+        ...closedSchema.properties,
+        tags: { type: 'array', items: { type: 'string' } },
+      },
     };
     await assert.rejects(
-      tables.save({ ...published, schema: optionalSchema }, table.revision, producer),
+      tables.save(
+        { ...published, schema: optionalSchema },
+        table.revision,
+        producer,
+      ),
       { code: 'TABLE_PUBLICATION_SCHEMA_FIXED' },
     );
-    const extended = await tables.save({ ...published, schema: optionalSchema }, table.revision);
-    assert.deepEqual((await tables.getRow(contract.id, 'one'))?.value, { title: 'Pending result' });
+    const extended = await tables.save(
+      { ...published, schema: optionalSchema },
+      table.revision,
+    );
+    assert.deepEqual((await tables.getRow(contract.id, 'one'))?.value, {
+      title: 'Pending result',
+    });
     await tables.save(
       { ...published, schema: optionalSchema, publisherTaskId: replacement },
       extended.revision,
     );
-    await tasks.delete(producer);
+    await tasks.delete(producer, 1);
     await assert.rejects(
       tables.putRow(contract.id, 'two', { title: 'Old publisher' }, producer),
       { code: 'TABLE_PUBLISHER_REQUIRED' },
@@ -605,4 +732,128 @@ test('topic deletion rejects stale revisions and preserves independently owned a
   } finally {
     await app.db.close();
   }
+});
+
+test('editable workbench pages use bounded inventories, unique bindings and native recovery', async (t) => {
+  const app = await setup();
+  t.after(() => app.db.close());
+  const topics = createTopicService(app.db);
+  const tools = createPlatformTools({ topics } as PlatformServices);
+  for (const n of [1, 2])
+    await app.engine.saveSource({
+      name: 'Directory ' + n,
+      type: 'custom',
+      enabled: false,
+      url: 'https://fixture.invalid/PRIVATE_FIXTURE',
+      code: 'export default async()=>[];',
+    });
+  await createTaskStore(app.db).save(randomUUID(), workflow());
+  for (const section of ['sources', 'research', 'tasks']) {
+    const template = (await tools.invoke('topics_page_template', {
+      section,
+    })) as {
+      name: string;
+      page: { entry?: string; html: string; css: string };
+    };
+    const { name, page } = template;
+    assert.equal(page.entry, section);
+    assert.match(page.html, /data-workspace-list/);
+    const current = await topics.save({ definition: { name, page } });
+    assert.equal(
+      (await topics.list()).find((t) => t.id === current.id)?.entry,
+      section,
+    );
+    await assert.rejects(topics.save({ definition: { name, page } }), {
+      code: 'TOPIC_REFERENCE_INVALID',
+    });
+    const rows = (await tools.invoke('topics_directory', {
+      section,
+      limit: 1,
+    })) as { items: { value: { id: string } }[]; nextOffset: number | null };
+    assert.doesNotMatch(
+      JSON.stringify(rows),
+      /PRIVATE_FIXTURE|export default|definition|config/,
+    );
+    assert.equal(rows.items.length, section === 'research' ? 0 : 1);
+    if (section === 'sources') {
+      assert.equal(rows.nextOffset, 1);
+      const second = await topics.directory({
+        section,
+        query: 'directory',
+        offset: 1,
+      });
+      assert.notEqual(rows.items[0].value.id, second.items[0].value.id);
+      assert.equal(second.nextOffset, null);
+      assert.equal(
+        (await topics.directory({ section, query: '%' })).items.length,
+        0,
+      );
+    }
+    delete page.entry;
+    await topics.save({
+      id: current.id,
+      revision: current.revision,
+      definition: { name, page },
+    });
+    assert.ok(!(await topics.list()).some((t) => t.entry === section));
+  }
+  await assert.rejects(
+    tools.invoke('topics_directory', { section: 'secrets' }),
+    { code: 'INVALID_ARGUMENT' },
+  );
+});
+
+test('topics survive removal of discovery without dropping dormant links or requiring its storage',async t=>{
+  const {db}=await setup();
+  t.after(()=>db.close());
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const apps=await openApplications(db);
+  const topics=createTopicService(db,apps);
+  const original=await topics.save({definition:{name:'Original'},newResearchTasks:[{name:'Custom search',mode:'find',objective:'Find publications'}]});
+  await apps.change({id:'research',action:'uninstall',revision:1});
+  await db.exec('ALTER TABLE research_tasks RENAME TO detached_research_tasks');
+  const read=await topics.get(original.id);
+  assert.deepEqual(read.researchTaskIds,original.researchTaskIds);
+  assert.deepEqual(read.researchTasks,[]);
+  const edit=await topics.save({id:read.id,revision:read.revision,definition:{name:'Updated'}});
+  assert.deepEqual(edit.researchTaskIds,read.researchTaskIds);
+  await assert.rejects(topics.save({definition:{name:'Unapproved',researchTaskIds:read.researchTaskIds}}),{code:'APPLICATION_DISABLED'});
+  const other=await topics.save({definition:{name:'No links'}});
+  assert.equal((await topics.get(other.id)).name,'No links');
+  await db.exec('ALTER TABLE detached_research_tasks RENAME TO research_tasks');
+  await apps.change({id:'research',action:'install',revision:2});
+  assert.deepEqual((await topics.get(read.id)).researchTasks,original.researchTasks);
+});
+
+test('a topic template change applies only to future drafts and cannot redirect their entry', async (t) => {
+  const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+  const { fixturePolicy } = await import('./helpers.ts');
+  const { createPolicies } = await import('../src/policies/service.ts');
+  const app = await setup();
+  t.after(() => app.db.close());
+  const topics = createTopicService(app.db);
+  const policies = createPolicies(app.settingsStore, fixtureExecute, fixturePolicy);
+  const tools = createPlatformTools({ topics, policies } as PlatformServices);
+  const sample = { section: 'tasks', language: 'en' };
+  const draft = () => tools.invoke('topics_page_template', sample) as Promise<{
+    name: string;
+    page: { html: string; css: string; entry: string };
+    recovery: string;
+  }>;
+  const before = await draft();
+  assert.match(before.page.html, /data-workspace-list="tasks"/);
+  const saved = await topics.save({ definition: { name: before.name, page: before.page } });
+  const id = 'topics-page';
+  const code = "export default () => ({ name:'Orders', html:'<main>Orders</main>', css:'' })";
+  const trial = { id, code, sample };
+  const { hash } = await tools.invoke('settings_policy_preview', { trial }) as {hash:string};
+  const operation = { action:'save', trial, expectedRevision:null, expectedHash:hash };
+  await tools.invoke('settings_policy_change', { operation });
+  const after = await draft();
+  assert.equal(after.name, 'Orders');
+  assert.equal(after.page.entry, 'tasks');
+  assert.equal(after.recovery, '#tasks');
+  assert.equal((await topics.get(saved.id))?.page?.html, before.page.html);
+  await assert.rejects(tools.invoke('settings_policy_change', { operation }), /POLICY_CHANGED|已改变/);
+  await assert.rejects(policies.preview({ ...trial, code:code.replace("name:", "entry:'sources',name:") }), {code:'POLICY_INVALID'});
 });

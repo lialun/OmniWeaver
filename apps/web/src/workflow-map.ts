@@ -56,6 +56,7 @@ export interface WorkflowSummary {
   intervalSeconds?: number;
   onSchedule?: CalendarSchedule;
   nextRunAt?: string;
+  onSourceFailure?:{sourceIds:string[]};
   onCollection?: {
     sourceIds: string[];
     contentKinds: string[];
@@ -143,6 +144,7 @@ export class WorkflowMap {
   }[] = [];
   private definitions = new Map<string, Definition>();
   private canvas?: FlowCanvas;
+  private tools?: HTMLElement;
   private selected = '';
   private scope = 'all';
   private showDataDestinations = false;
@@ -154,6 +156,7 @@ export class WorkflowMap {
   private disposed = false;
   private serial = 0;
   private pollTimer?: ReturnType<typeof setTimeout>;
+  private statusRequest = 0;
   private statusNotice = '';
   private errors: string[] = [];
   constructor(
@@ -162,6 +165,11 @@ export class WorkflowMap {
   ) {
     this.scope = options.topic?.id ?? 'all';
     this.selected = options.focus ? 'task:' + options.focus : '';
+  }
+  get selectedWorkflow() {
+    return this.selected.startsWith('task:')
+      ? this.selected.slice(5)
+      : undefined;
   }
   destroy() {
     this.disposed = true;
@@ -198,7 +206,7 @@ export class WorkflowMap {
           }[];
         }>('/research/tasks'),
         this.options.api<{ sources: { id: string; name: string }[] }>(
-          '/overview',
+          '/sources/catalog',
         ),
       ]);
       if (serial !== this.serial || !this.root.isConnected) return;
@@ -299,7 +307,12 @@ export class WorkflowMap {
     } catch (error) {
       if (serial !== this.serial || !this.root.isConnected) return;
       this.root.innerHTML = `<div class="workflow-map-empty" role="alert"><p>${esc(error instanceof Error ? error.message : String(error))}</p><button type="button" class="button secondary" data-map-retry>${tr('重试', 'Retry')}</button></div>`;
-      this.root.querySelector('button')!.onclick = () => void this.load();
+      this.root.querySelector('button')!.onclick = (event) => {
+        (event.currentTarget as HTMLButtonElement).focus({
+          preventScroll: true,
+        });
+        void this.load();
+      };
     } finally {
       if (
         ownsFocus &&
@@ -328,6 +341,7 @@ export class WorkflowMap {
   }
   private render() {
     this.root.innerHTML = `<div data-map-notice></div><div class="workflow-map-stage"><div class="workflow-map-diagram"><div class="workflow-map-canvas-area"><div class="workflow-map-tools">${this.options.topic ? '' : `<select data-map-scope aria-label="${tr('关系图范围', 'Map scope')}"><option value="all">${tr('全平台工作流', 'All platform workflows')}</option><option value="platform">${tr('平台通用处理', 'Shared platform processing')}</option><option value="other">${tr('其他任务', 'Other tasks')}</option><option value="example">${tr('示例与验收', 'Examples and checks')}</option>${this.topics.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select>`}<button type="button" class="button secondary" data-map-relations aria-pressed="${this.showDataDestinations}">${this.showDataDestinations ? tr('隐藏数据去向', 'Hide data destinations') : tr('显示数据去向', 'Show data destinations')}</button><button type="button" class="button secondary" data-map-refresh>${tr('刷新关系', 'Refresh')}</button></div><div data-map-canvas></div></div><div class="workflow-map-legend"><span><i class="legend-start"></i>${tr('开始与触发条件', 'Start condition')}</span><span><i></i>${tr('变化触发', 'Change triggers')}</span><span><i class="legend-read"></i>${tr('虚线：数据写入与展示', 'Dashed: data writes and presentation')}</span><span><i class="legend-final"></i>${tr('结束与保存去向', 'Final destination')}</span><span>${tr('拖动空白处平移，拖动节点调整位置', 'Drag the background to pan; drag nodes to arrange')}</span></div></div><aside class="workflow-map-inspector" aria-label="${tr('连接详情', 'Connection details')}" data-map-inspector></aside></div>`;
+    this.tools = this.root.querySelector<HTMLElement>('.workflow-map-tools')!;
     this.root
       .querySelector('[data-map-relations]')!
       .addEventListener('click', () => {
@@ -336,7 +350,12 @@ export class WorkflowMap {
       });
     this.root
       .querySelector('[data-map-refresh]')!
-      .addEventListener('click', () => void this.load());
+      .addEventListener('click', (event) => {
+        (event.currentTarget as HTMLButtonElement).focus({
+          preventScroll: true,
+        });
+        void this.load();
+      });
     this.root
       .querySelector('[data-map-scope]')
       ?.addEventListener('change', (e) => {
@@ -372,60 +391,68 @@ export class WorkflowMap {
         ? `<p class="workflow-map-notice" role="status">${notices.map(esc).join(' ')}</p>`
         : '';
   }
+  async refreshStatus() {
+    const serial = this.serial;
+    const request = ++this.statusRequest;
+    if (!this.root.isConnected || this.disposed) return;
+    try {
+      const { items } = await this.options.api<{
+        items: WorkflowSummary[];
+      }>('/tasks');
+      if (
+        request !== this.statusRequest ||
+        serial !== this.serial ||
+        !this.root.isConnected
+      )
+        return;
+      if (!Array.isArray(items)) throw Error('Invalid workflow index');
+      const signature = (tasks: WorkflowSummary[]) =>
+        JSON.stringify(
+          tasks
+            .map((t) => [
+              t.id,
+              t.revision,
+              t.name,
+              t.enabled,
+              t.onTable,
+              t.onCollection, t.onSourceFailure,
+              t.onSchedule,
+            ])
+            .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+        );
+      if (signature(items) !== signature(this.tasks))
+        this.statusNotice = tr(
+          '工作流配置已变更，请刷新关系图查看最新连接。',
+          'Workflow configuration changed. Refresh the map for updated connections.',
+        );
+      else {
+        this.statusNotice = '';
+        const previous = JSON.stringify(
+          this.tasks.find((t) => 'task:' + t.id === this.selected),
+        );
+        this.tasks = items;
+        this.build();
+        this.refreshDiagramData();
+        if (
+          previous !==
+          JSON.stringify(items.find((t) => 'task:' + t.id === this.selected))
+        )
+          this.inspect();
+      }
+    } catch {
+      this.statusNotice = tr(
+        '运行状态刷新失败，当前保留上次读取的状态。',
+        'Status refresh failed; showing the last known state.',
+      );
+    }
+    this.renderNotice();
+  }
   private poll() {
     const serial = this.serial;
     this.pollTimer = setTimeout(async () => {
       if (!this.root.isConnected || serial !== this.serial) return;
-      if (!document.hidden && !this.root.closest('[hidden]')) {
-        try {
-          const { items } = await this.options.api<{
-            items: WorkflowSummary[];
-          }>('/tasks');
-          if (serial !== this.serial || !this.root.isConnected) return;
-          if (!Array.isArray(items)) throw Error('Invalid workflow index');
-          const signature = (tasks: WorkflowSummary[]) =>
-            JSON.stringify(
-              tasks
-                .map((t) => [
-                  t.id,
-                  t.revision,
-                  t.name,
-                  t.enabled,
-                  t.onTable,
-                  t.onCollection,
-                  t.onSchedule,
-                ])
-                .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
-            );
-          if (signature(items) !== signature(this.tasks))
-            this.statusNotice = tr(
-              '工作流配置已变更，请刷新关系图查看最新连接。',
-              'Workflow configuration changed. Refresh the map for updated connections.',
-            );
-          else {
-            this.statusNotice = '';
-            const previous = JSON.stringify(
-              this.tasks.find((t) => 'task:' + t.id === this.selected),
-            );
-            this.tasks = items;
-            this.build();
-            this.refreshDiagramData();
-            if (
-              previous !==
-              JSON.stringify(
-                items.find((t) => 'task:' + t.id === this.selected),
-              )
-            )
-              this.inspect();
-          }
-        } catch {
-          this.statusNotice = tr(
-            '运行状态刷新失败，当前保留上次读取的状态。',
-            'Status refresh failed; showing the last known state.',
-          );
-        }
-        this.renderNotice();
-      }
+      if (!document.hidden && !this.root.closest('[hidden]'))
+        await this.refreshStatus();
       if (this.root.isConnected && serial === this.serial) this.poll();
     }, 5000);
   }
@@ -469,7 +496,7 @@ export class WorkflowMap {
     )?.taskIds.includes(id);
   }
   private channelNames(task: WorkflowSummary) {
-    return (task.onCollection?.sourceIds ?? []).map(
+    return (task.onSourceFailure?.sourceIds ?? task.onCollection?.sourceIds ?? []).map(
       (id) =>
         this.sourceNames.get(id) ??
         (this.sourcesAvailable
@@ -478,7 +505,7 @@ export class WorkflowMap {
     );
   }
   private channelScope(task: WorkflowSummary) {
-    if (!task.onCollection) return '';
+    if (!task.onCollection && !task.onSourceFailure) return '';
     const names = this.channelNames(task);
     return `<section class="workflow-inspector-io" data-flow-source-scope><h4>${names.length ? tr('仅以下指定渠道', 'Only these selected channels') + ' · ' + names.length : tr('全部渠道', 'All channels')}</h4>${names.length ? `<ul class="workflow-source-list">${names.map((name) => `<li>${esc(name)}</li>`).join('')}</ul><p>${tr('其他渠道的采集变化不会进入此订阅。', 'Changes from other channels do not enter this subscription.')}</p>` : `<p>${tr('未限制渠道，接收全部渠道的采集变化，包括以后新增的渠道。', 'No channel restriction: includes all channels and channels added later.')}</p>`}</section>`;
   }
@@ -859,7 +886,7 @@ export class WorkflowMap {
     if (!host) return;
     this.canvas?.destroy();
     this.canvas = undefined;
-    const relationsButton = this.root.querySelector<HTMLButtonElement>(
+    const relationsButton = this.tools!.querySelector<HTMLButtonElement>(
       '[data-map-relations]',
     )!;
     relationsButton.textContent = this.showDataDestinations
@@ -873,7 +900,7 @@ export class WorkflowMap {
     this.root.querySelector<HTMLElement>('.workflow-map-legend')!.hidden =
       !nodes.length;
     const scope =
-      this.root.querySelector<HTMLSelectElement>('[data-map-scope]');
+      this.tools!.querySelector<HTMLSelectElement>('[data-map-scope]');
     if (scope)
       scope.hidden =
         !nodes.length && !this.tasks.length && this.scope === 'all';
@@ -882,14 +909,16 @@ export class WorkflowMap {
     ))
       legend.parentElement!.hidden = !this.showDataDestinations;
     if (!nodes.length) {
+      this.root.querySelector('.workflow-map-canvas-area')!.append(this.tools!);
       host.innerHTML = `<p class="workflow-map-empty">${tr('当前范围还没有工作流。', 'No workflows in this scope yet.')}</p>`;
       this.inspect();
       return;
     }
     this.canvas = new FlowCanvas(host, nodes, edges, {
       label: tr('工作流全局关系图', 'Global workflow map'),
-      labelsOnDemand: !this.showDataDestinations,
-      fitSingleChain: true,
+      labelsOnDemand: true,
+      fitInitialChain: true,
+      toolbar: this.tools,
       select: (id) => this.select(id, true),
       controls: {
         zoomIn: tr('放大关系图', 'Zoom in'),
@@ -1203,7 +1232,7 @@ export class WorkflowMap {
         t.researchTaskIds?.includes(reader.id),
       );
       return topic
-        ? `<a class="workflow-inspector-view" href="${esc(topicHref(topic.id, new URLSearchParams({ panel: 'discovery' })))}"><span>${esc(topic.name)} · <strong>${esc(reader.name)}</strong></span><b>↗</b></a>`
+        ? `<a class="workflow-inspector-view" href="${esc(topicHref(topic.id, new URLSearchParams({ panel: 'overview' })))}"><span>${esc(topic.name)} · <strong>${esc(reader.name)}</strong></span><b>↗</b></a>`
         : `<p>${esc(reader.name)}</p>`;
     };
     const leaf =

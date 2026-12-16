@@ -1,0 +1,94 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "topics",
+  "version": "1.1.3",
+  "title": "专题",
+  "englishTitle": "Topics",
+  "description": "组合工作流、数据视图和自定义专题页面。",
+  "requires": [],
+  "views": [
+    "topic.directory"
+  ],
+  "policies": [
+    "topics-page"
+  ],
+  "prompts": [
+    "topic",
+    "chat-topics"
+  ],
+  "methods": [],
+  "operations": [
+    {
+      "name": "topics_directory",
+      "title": "Read management page inventory",
+      "description": "Read a bounded source, workflow or discovery inventory. Same data as data-workspace-list. No source code, credentials or run payloads.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_directory"
+      }
+    },
+    {
+      "name": "topics_page_template",
+      "title": "Get editable management page",
+      "description": "Get HTML and CSS for a source, workflow or discovery dashboard with native navigation. Inspect topics_list for current entry bindings. Remove page.entry for an independent preview. Publish with topics_save only after reviewing the affected destination.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_page_template"
+      }
+    },
+    {
+      "name": "topics_delete",
+      "title": "Delete a workbench topic",
+      "description": "Permanently delete the topic and its links at the current revision. Linked workflows, discoveries, sources and tables remain; inspect exclusive ownership and delete authorized related artifacts separately.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_delete"
+      }
+    },
+    {
+      "name": "topics_list",
+      "title": "List workbench topics",
+      "description": "List workbench topics and their task IDs. Use research_tasks_list for source discovery runs.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_list"
+      },
+      "progress": {
+        "zh": "检查已有专题",
+        "en": "Check existing topics"
+      }
+    },
+    {
+      "name": "topics_get",
+      "title": "Read a workbench topic",
+      "description": "Read a topic revision, linked discovery and processing tasks, configured table views and optional custom HTML/CSS page.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_get"
+      },
+      "progress": {
+        "zh": "读取专题",
+        "en": "Read topic"
+      }
+    },
+    {
+      "name": "topics_save",
+      "title": "Save a workbench topic",
+      "description": "Create a topic or replace its definition at the current revision. Configure workflows, table-backed views and an optional page: {html, css}; null uses the default reading views. The custom page owns the entire content surface; platform management stays outside it. HTML/CSS run without scripts or external requests. Bind a section with data-topic-view=\"viewId\", a template containing data-field=\"fieldKey\" (data-format=\"link\" or \"markdown\" optional), and optional input data-topic-search, buttons data-topic-previous/data-topic-next and data-topic-status inside that section. Use select data-topic-filter=\"fieldKey\" for a string equality filter and select data-topic-sort with values fieldKey:asc or fieldKey:desc. Buttons data-topic-refresh and data-topic-reset reload or clear selections. Only declared fields are available and existing where constraints cannot be replaced. Use page.actions with exact name and release from services_list plus a button with data-topic-service equal to the name for an owner-operated business form. Page markup cannot submit calls or read form values. Refresh bindings deliberately after a new release. Static HTML and native details/summary also work. Preserve the current page when changing unrelated configuration. Link independent discoveries by researchTaskIds and create additional ones atomically with newResearchTasks. The legacy researchTaskId represents the first linked discovery. Saving never runs a task inline.",
+      "group": "topics",
+      "handler": {
+        "kind": "binding",
+        "key": "topics_save"
+      },
+      "progress": {
+        "zh": "保存专题",
+        "en": "Save topic"
+      }
+    }
+  ]
+}

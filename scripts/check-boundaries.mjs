@@ -14,6 +14,31 @@ const rules = {
   ],
 };
 const failures = [];
+// The core packages and transport adapters must discover new operations from
+// the catalog. Application services can still name their bounded permissions.
+const publicOperations = new Set();
+const hosts = new Set();
+const releases = join(root, 'apps/server/applications');
+for (const app of await readdir(releases, { withFileTypes: true }).catch(
+  (error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  },
+)) {
+  if (!app.isDirectory()) continue;
+  const host = join(releases, app.name, 'host');
+  if (
+    (await readdir(join(releases, app.name), { withFileTypes: true })).some(
+      (entry) => entry.name === 'host' && entry.isDirectory(),
+    )
+  )
+    hosts.add(host);
+  const manifest = JSON.parse(
+    await readFile(join(releases, app.name, 'manifest.json'), 'utf8'),
+  );
+  for (const operation of manifest.operations ?? [])
+    publicOperations.add(operation.name);
+}
 try {
   if ((await readdir(join(root, 'collectors'))).length)
     failures.push(
@@ -37,6 +62,16 @@ async function scan(directory, owner) {
       ts.ScriptTarget.Latest,
       true,
     );
+    // Include object keys, localized labels and recovery hints, not just
+    // string literals that exactly equal a tool name.
+    if (!hosts.has(directory)) {
+      const tokens = new Set(ast.text.match(/\b[a-z][a-z0-9_]+\b/g));
+      for (const name of publicOperations)
+        if (tokens.has(name))
+          failures.push(
+            `${relative(root, path)}: literal application operation in shared code: ${name}`,
+          );
+    }
     function inspect(node) {
       if (
         (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) &&
@@ -59,6 +94,51 @@ async function scan(directory, owner) {
         const value = specifier.text;
         const fail = (reason) =>
           failures.push(`${relative(root, path)}: ${reason}: ${value}`);
+        if (owner === 'server' && value.startsWith('.')) {
+          const target = join(path, '..', value);
+          if (target.startsWith(releases + '/')) {
+            const host = join(target, '..');
+            const entry = relative(
+              join(root, 'apps/server/src/applications/bindings'),
+              path,
+            );
+            const trusted =
+              hosts.has(host) &&
+              ts.isImportDeclaration(node) &&
+              (join(path, '..') === host ||
+                (entry === 'agent-scope.ts' &&
+                  relative(host, target) === 'scope.ts') ||
+                (['repair', 'research'].some(
+                  (app) =>
+                    entry === '../../' + app + '/host.ts' &&
+                    host === join(releases, app, 'host'),
+                ) &&
+                  [
+                    'lifecycle.ts',
+                    'exploration.ts',
+                    'agent.ts',
+                    'search.ts',
+                  ].includes(relative(host, target))) ||
+                (entry === 'index.ts' &&
+                  ['service.ts', 'collection-settings.ts'].includes(
+                    relative(host, target),
+                  )) ||
+                ([
+                  'grants.ts',
+                  '../workflow-tools.ts',
+                  '../packages.ts',
+                ].includes(entry) &&
+                  relative(host, target) === 'permissions.ts') ||
+                (entry === '../../ai/resources.ts' &&
+                  relative(host, target) === 'resources.ts') ||
+                (entry === '../../ai/tools/exposure.ts' &&
+                  relative(host, target) === 'exposure.ts'));
+            if (!trusted)
+              fail(
+                'application modules must be loaded as data through the installed catalog',
+              );
+          }
+        }
         if (value.startsWith('@omniweaver/')) {
           const base = value.split('/').slice(0, 2).join('/');
           if (rules[owner] && !rules[owner].includes(base))
@@ -121,6 +201,7 @@ for (const owner of Object.keys(rules)) {
 }
 await scan(join(root, 'apps/web/src'), 'web');
 await scan(join(root, 'apps/server/src'), 'server');
+for (const host of hosts) await scan(host, 'server');
 if (failures.length) {
   console.error(failures.join('\n'));
   process.exitCode = 1;

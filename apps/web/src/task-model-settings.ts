@@ -71,8 +71,10 @@ export function taskModelSettings(
   const controls = root.querySelector<HTMLElement>('[data-model-controls]')!;
   const retry = root.querySelector<HTMLButtonElement>('[data-model-retry]')!;
   const edited = new Set<EventTarget>();
+  const syncEdited = () => root.toggleAttribute('data-model-edited', edited.size > 0);
   root.addEventListener('change', (event) => {
     if (event.target) edited.add(event.target);
+    syncEdited();
   });
   root.addEventListener('task-model-updated', () => {
     if (busy) return;
@@ -190,6 +192,7 @@ export function taskModelSettings(
       ]);
       settings = configuration.llm ?? {};
       edited.clear();
+      syncEdited();
       const selectedNode = nodeId
         ? detail.task.definition.nodes.find((node) => node.id === nodeId)
         : undefined;
@@ -227,6 +230,7 @@ export function taskModelSettings(
           try {
             await change(usage, select.value);
             edited.delete(select);
+            syncEdited();
             status.textContent = tr(
               '步骤设置已保存，对后续调用生效。',
               'Step setting saved for future calls.',
@@ -288,6 +292,7 @@ export function taskModelSettings(
     try {
       await change(scopeUsage, choice.value);
       edited.delete(choice);
+      syncEdited();
       describe();
       status.textContent += tr(
         ' 已保存，对后续调用生效。',

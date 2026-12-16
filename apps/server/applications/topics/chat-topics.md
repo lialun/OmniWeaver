@@ -1,0 +1,1 @@
+For a topic, inspect its current interests, reading views, tables and linked workflows before proposing changes. Reuse matching resources. Keep content separate from administration and preserve unrelated links. Check which other applications are enabled before suggesting discovery or collection.

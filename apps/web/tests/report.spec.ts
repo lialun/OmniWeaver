@@ -1,5 +1,10 @@
 import { auditAcrossThemes } from './accessibility-check';
 import { test, expect, type Page } from '@playwright/test';
+import {
+  zoomTest,
+  expectZoomControl,
+  nativeZoomScreenshot,
+} from './browser-zoom';
 // Browser contexts share the host clipboard, so these cases must not overwrite each other.
 test.describe.configure({ mode: 'default' });
 const id = '00000000-0000-4000-8000-000000000099';
@@ -25,11 +30,11 @@ async function fixture(page: Page, initial = [existing]) {
     body: Record<string, unknown>;
   }> = [];
   let failSave = false;
-  await page.route('**/api/**', async (route) => {
+  await page.context().route('**/api/**', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     let json: unknown = { items: [] };
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       json = {
         sources,
         items: [],
@@ -106,6 +111,8 @@ async function fixture(page: Page, initial = [existing]) {
         sources.push(source);
         json = source;
       } else json = sources;
+    } else if (/^\/api\/sources\/[^/]+\/(items|runs|repairs)$/.test(path)) {
+      json = [];
     } else if (/^\/api\/sources\/[^/]+$/.test(path)) {
       const source = sources.find((item) => item.id === path.split('/').at(-1));
       if (request.method() === 'PUT') {
@@ -135,6 +142,67 @@ async function workspace(page: Page) {
   await page.goto('/#settings/reports');
   return page.locator('#settings-reports');
 }
+
+test('endpoint setup guidance is available on demand after configuration and visible on first use', async ({ page }) => {
+  const state = await fixture(page);
+  const root = await workspace(page);
+  const help = root.locator('.report-setup-guide');
+  await expect(help.locator('summary')).toBeVisible();
+  await expect(help).not.toHaveAttribute('open');
+  await expect(help.locator('.report-flow')).toBeHidden();
+  await help.locator('summary').press('Enter');
+  await expect(help.locator('.report-flow')).toBeVisible();
+  await root.locator('[data-create]').click();
+  await expect(page.getByRole('dialog', { name: '新建入口', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  expect(state.writes).toEqual([]);
+  await page.context().route('**/api/report-endpoints', route => route.fulfill({ json: { items: [] } }));
+  await page.reload();
+  await expect(root.locator('.report-flow')).toBeVisible();
+  await expect(root.locator('.report-setup-guide')).toHaveCount(0);
+});
+
+for (const language of ['zh', 'en'])
+  test(`${language} endpoint inventory failure explains recovery before its diagnostic code`, async ({ page }) => {
+    await page.addInitScript(lang => localStorage.setItem('ui_language', lang), language);
+    const state = await fixture(page);
+    let failed = true;
+    await page.context().route('**/api/settings', route => route.fulfill({ json: { language } }));
+    await page.context().route('**/api/report-endpoints', route => failed
+      ? route.fulfill({ status: 503, json: { error: 'REQUEST_FAILED' } })
+      : route.fulfill({ json: { items: [existing] } }));
+    const root = await workspace(page);
+    await expect(root.getByRole('alert')).toContainText(language === 'zh' ? '暂时无法加载上报入口' : 'Could not load report endpoints');
+    const details = root.locator('details');
+    await expect(details).not.toHaveAttribute('open');
+    await expect(details.locator('code')).toHaveText('REQUEST_FAILED');
+    await expect(details.locator('code')).toBeHidden();
+    failed = false;
+    await root.locator('[data-reload]').click();
+    await expect(root.locator('[data-open]')).toHaveText(existing.name);
+    await expect(root.locator('[role="alert"]:visible')).toHaveCount(0);
+    expect(state.writes).toEqual([]);
+  });
+
+test('report inventory uses the lightweight source directory when full source statistics are unavailable', async ({ page }) => {
+  const state = await fixture(page);
+  state.sources.push({ id: '00000000-0000-4000-8000-000000000001', name: '仍可访问的关联来源', enabled: true, report: { endpointId: id } });
+  let fullReads = 0;
+  await page.context().route('**/api/sources', route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    fullReads++;
+    return route.fulfill({ status: 500, json: { error: 'SOURCE_STATS_UNAVAILABLE' } });
+  });
+  const root = await workspace(page);
+  await expect(root.locator('[data-open]')).toHaveText(existing.name);
+  await expect(root.locator('.report-list-main')).toContainText('1 个关联数据源');
+  await root.locator('[data-open]').click();
+  const link = root.locator('.report-linked-list a');
+  await expect(link).toHaveText('仍可访问的关联来源');
+  await expect(link).toHaveAttribute('href', '#sources/00000000-0000-4000-8000-000000000001');
+  expect(fullReads).toBe(0);
+  expect(state.writes).toEqual([]);
+});
 
 const savedSource = (endpointId = id) => ({
   id: '00000000-0000-4000-8000-000000000001',
@@ -220,6 +288,40 @@ test('report source creation opens while the catalog is pending and retries with
   await expect(
     dialog.getByRole('button', { name: '保存数据源', exact: true }),
   ).toBeEnabled();
+});
+
+test('a recovering endpoint catalog preserves newer source-name focus and draft', async ({
+  page,
+}) => {
+  await fixture(page);
+  let failed = true;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/report-endpoints', async (route) => {
+    if (failed)
+      return route.fulfill({
+        status: 503,
+        json: { error: 'CATALOG_UNAVAILABLE' },
+      });
+    await gate;
+    return route.fulfill({ json: { items: [existing] } });
+  });
+  await page.goto('/#sources');
+  await page.locator('#add-report-source').click();
+  const dialog = page.getByRole('dialog', { name: '添加数据源', exact: true });
+  const retry = dialog.getByRole('button', { name: '重试', exact: true });
+  await expect(retry).toBeVisible();
+  failed = false;
+  await retry.click();
+  await expect(dialog.getByRole('status')).toHaveText('正在读取上报入口…');
+  const name = dialog.getByLabel('数据源名称');
+  await name.fill('读取完成前的新草稿');
+  release();
+  await expect(dialog.getByLabel('上报入口', { exact: true })).toBeEnabled();
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('读取完成前的新草稿');
 });
 
 test('closing a pending source catalog aborts its read and cannot reopen or alter a newer dialog', async ({
@@ -394,7 +496,10 @@ test('a source save failure keeps its frozen submission and brings retry feedbac
   await expect(dialog.getByLabel('数据源名称')).toBeDisabled();
   await expect(dialog.getByLabel('上报入口', { exact: true })).toBeDisabled();
   release();
-  await expect(dialog.locator('[data-error]')).toHaveText(
+  await expect(dialog.locator('[data-error]')).toContainText(
+    '暂时无法确认保存结果',
+  );
+  await expect(dialog.locator('[data-save-details] pre')).toHaveText(
     'SOURCE_SAVE_UNAVAILABLE',
   );
   await expect(dialog.locator('[data-error]')).toBeFocused();
@@ -441,7 +546,7 @@ test('the endpoint page requires parser code and keeps failed drafts', async ({
   await expect(editor.getByLabel('入口名称', { exact: true })).toBeDisabled();
   await expect(editor.getByLabel('解析代码', { exact: true })).toBeDisabled();
   release();
-  await expect(editor.getByRole('alert')).toContainText('REPORT_SAVE_FAILED');
+  await expect(editor.getByRole('alert')).toContainText('暂时无法确认保存结果');
   await expect(editor.getByLabel('入口名称', { exact: true })).toBeEnabled();
   await expect(editor.getByLabel('入口名称', { exact: true })).toHaveValue(
     '内网 NapCat',
@@ -525,7 +630,7 @@ test('details add a linked source, pause independently, and delete requires an e
     method: 'PATCH',
     body: { enabled: false },
   });
-  expect(f.writes[1].body).toEqual({ enabled: false });
+  expect(f.writes[1].body).toEqual({ enabled: false, expectedRevision: existing.revision });
   await root.getByText('更多操作', { exact: true }).click();
   await root.getByRole('button', { name: '删除入口', exact: true }).click();
   let confirm = page.getByRole('dialog', { name: '删除入口', exact: true });
@@ -538,6 +643,11 @@ test('details add a linked source, pause independently, and delete requires an e
     root.getByRole('heading', { name: '连接你的第一个消息入口' }),
   ).toBeVisible();
   expect(f.writes[2].method).toBe('DELETE');
+  await expect(page).toHaveURL(/#settings\/reports$/);
+  await page.reload();
+  await expect(
+    root.getByRole('heading', { name: '连接你的第一个消息入口' }),
+  ).toBeVisible();
 });
 
 test('unsaved edits require confirmation and credential configuration stays in advanced settings', async ({
@@ -750,7 +860,7 @@ test('endpoint editor reveals required code and keeps failed feedback visible', 
   await auditAcrossThemes(page, info, 'report-endpoint-editor');
   f.failSave(true);
   await editor.getByRole('button', { name: '保存入口', exact: true }).click();
-  await expect(editor.getByRole('alert')).toHaveText('REPORT_SAVE_FAILED');
+  await expect(editor.getByRole('alert')).toContainText('暂时无法确认保存结果');
   await expect(editor.getByRole('alert')).toBeFocused();
   await expect(editor.getByRole('alert')).toBeInViewport();
   await expect(code).toHaveValue(template);
@@ -773,12 +883,12 @@ for (const theme of ['light', 'dark'] as const) {
         name: '编辑配置',
         exact: true,
       });
-      await editor.locator('details > summary').click();
+      await editor.locator('details:has([name=code]) > summary').click();
       let previous = editor.getByLabel('入口名称', { exact: true });
       await previous.click();
       for (const next of [
         editor.getByLabel('描述', { exact: true }),
-        editor.locator('details > summary'),
+        editor.locator('details:has([name=code]) > summary'),
         editor.getByLabel('处理模式', { exact: true }),
         editor.getByLabel('上报鉴权方式', { exact: true }),
         editor.getByLabel('解析代码', { exact: true }),
@@ -1156,3 +1266,1240 @@ test('report directory, details and source creation expose accessible controls',
   ).toBeVisible();
   await auditAcrossThemes(page, info, 'report-source-editor');
 });
+
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    zoomTest.describe(`${language} ${theme} native report dialog zoom`, () => {
+      zoomTest.use({ colorScheme: theme });
+      zoomTest(
+        'native report dialog zoom retains drafts and reachable sequential controls',
+        async ({ page, zoom }, info) => {
+          await page.addInitScript(
+            (lang) => localStorage.setItem('ui_language', lang),
+            language,
+          );
+          const f = await fixture(page);
+          const root = await workspace(page);
+          await root
+            .getByRole('button', { name: existing.name, exact: true })
+            .click();
+          await root
+            .getByRole('button', {
+              name: language === 'zh' ? '编辑配置' : 'Edit settings',
+              exact: true,
+            })
+            .click();
+          const dialog = page.locator('.report-endpoint-editor');
+          await dialog.locator('details:has([name=code]) > summary').click();
+          const name = dialog.locator('[name=name]');
+          const draft = 'Retain endpoint draft through zoom';
+          await name.fill(draft);
+          for (const factor of [2, 4, 1]) {
+            expect(await zoom(factor)).toBeCloseTo(factor, 6);
+            await expectZoomControl(name);
+            await expect(name).toHaveValue(draft);
+            if (factor === 2) {
+              const cancel = dialog.locator('footer [data-close]');
+              const beforeFooterFocus = await dialog.evaluate(
+                (el) => el.scrollTop,
+              );
+              await cancel.focus();
+              await expectZoomControl(cancel);
+              expect(await dialog.evaluate((el) => el.scrollTop)).toBe(
+                beforeFooterFocus,
+              );
+              await cancel.press('Enter');
+              const confirmation = page.locator('.report-confirm');
+              const keepEditing = confirmation.locator('[value=cancel]');
+              await expectZoomControl(keepEditing);
+              expect(await zoom(4)).toBeCloseTo(4, 6);
+              await expectZoomControl(keepEditing);
+              await keepEditing.press('Enter');
+              await expect(confirmation).toHaveCount(0);
+              await expect(name).toHaveValue(draft);
+              expect(f.writes).toHaveLength(0);
+              expect(await zoom(2)).toBeCloseTo(2, 6);
+              await name.focus();
+              await expectZoomControl(name);
+            }
+            await nativeZoomScreenshot(
+              page,
+              info.outputPath(`report-zoom-${factor}.png`),
+            );
+          }
+          expect(await zoom(4)).toBeCloseTo(4, 6);
+          await expectZoomControl(name);
+          let previous = name;
+          for (const control of [
+            dialog.locator('[name=description]'),
+            dialog.locator('details:has([name=code]) > summary'),
+            dialog.locator('[name=mode]'),
+            dialog.locator('[name=authMode]'),
+            dialog.locator('[name=code]'),
+            dialog.locator('[name=parserHeaders]'),
+          ]) {
+            await previous.press('Tab');
+            await expectZoomControl(control);
+            if ((await control.getAttribute('name')) === 'code')
+              await nativeZoomScreenshot(
+                page,
+                info.outputPath('report-code-zoom-4.png'),
+              );
+            previous = control;
+          }
+          const save = dialog.locator('[type=submit]');
+          await save.focus();
+          await expectZoomControl(save);
+          f.failSave(true);
+          await save.press('Enter');
+          const error = dialog.getByRole('alert');
+          await expect(error).toHaveText(
+            language === 'zh'
+              ? '暂时无法确认保存结果。草稿已保留，请先核对已保存的配置，再决定是否重试。'
+              : 'The save result could not be confirmed. Your draft is retained. Check the saved settings before retrying.',
+          );
+          await expectZoomControl(error);
+          await expect(name).toHaveValue(draft);
+          await nativeZoomScreenshot(
+            page,
+            info.outputPath('report-error-zoom-4.png'),
+          );
+          await error.press('Tab');
+          const review = dialog.locator('[data-save-review]');
+          await expectZoomControl(review);
+          await nativeZoomScreenshot(
+            page,
+            info.outputPath('report-recovery-zoom-4.png'),
+          );
+          await review.press('Tab');
+          const technical = dialog.locator('[data-save-details] > summary');
+          await expectZoomControl(technical);
+          await technical.press('Enter');
+          await expect(dialog.locator('[data-save-details] pre')).toHaveText(
+            'REPORT_SAVE_FAILED',
+          );
+          f.failSave(false);
+          await save.focus();
+          await expectZoomControl(save);
+          await save.press('Enter');
+          await expect(dialog).toHaveCount(0);
+          expect(f.writes.at(-1)?.body.name).toBe(draft);
+        },
+      );
+    });
+
+for (const theme of ['light', 'dark'] as const)
+  test(`${theme} nested report confirmation keeps its own focus after short-height reflow`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const f = await fixture(page);
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    await root.getByRole('button', { name: '编辑配置', exact: true }).click();
+    const editor = page.locator('.report-endpoint-editor');
+    await editor.locator('[name=name]').fill('Keep this pending draft');
+    await editor.locator('footer [data-close]').click();
+    const confirmation = page.locator('.report-confirm');
+    const keep = confirmation.locator('[value=cancel]');
+    await expect(keep).toBeFocused();
+    await page.setViewportSize({ width: 320, height: 180 });
+    await expectZoomControl(keep);
+    await keep.press('Enter');
+    await expect(confirmation).toHaveCount(0);
+    await expect(editor.locator('[name=name]')).toHaveValue(
+      'Keep this pending draft',
+    );
+    expect(f.writes).toHaveLength(0);
+    await editor.locator('[name=name]').fill(existing.name);
+    await editor.press('Escape');
+    await expect(editor).toHaveCount(0);
+  });
+
+for (const language of ['zh', 'en'])
+  for (const width of [320, 1440])
+    test(`${language} report save feedback explains recovery and retains technical evidence at${width}`, async ({
+      page,
+    }, info) => {
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await page.setViewportSize({ width, height: 640 });
+      const f = await fixture(page);
+      const root = await workspace(page);
+      await root
+        .getByRole('button', { name: existing.name, exact: true })
+        .click();
+      await root
+        .getByRole('button', {
+          name: language === 'zh' ? '编辑配置' : 'Edit settings',
+          exact: true,
+        })
+        .click();
+      const dialog = page.locator('.report-endpoint-editor');
+      const name = dialog.locator('[name=name]');
+      const draft = 'Preserve the intended settings';
+      await name.fill(draft);
+      const technical =
+        'REMOTE_REJECTED <img src=x onerror="window.injected=1">';
+      let conflict = false;
+      let attempts = 0;
+      await page.route('**/api/report-endpoints/' + id, async (route) => {
+        if (route.request().method() !== 'PATCH') return route.fallback();
+        attempts++;
+        return route.fulfill({
+          status: conflict ? 409 : 400,
+          json: conflict
+            ? {
+                error: 'INPUT_CONFLICT',
+                message: 'Revision was changed elsewhere.',
+              }
+            : { error: 'REMOTE_REJECTED', message: technical },
+        });
+      });
+      const save = dialog.locator('[type=submit]');
+      await save.click();
+      const alert = dialog.getByRole('alert');
+      await expect(alert).toHaveText(
+        language === 'zh'
+          ? '暂时无法确认保存结果。草稿已保留，请先核对已保存的配置，再决定是否重试。'
+          : 'The save result could not be confirmed. Your draft is retained. Check the saved settings before retrying.',
+      );
+      await expect(alert).toBeFocused();
+      await expect(name).toHaveValue(draft);
+      await page.screenshot({
+        path: info.outputPath('report-save-feedback.png'),
+      });
+      const review = dialog.locator('[data-save-review]');
+      await expect(review).toHaveAttribute(
+        'href',
+        '#settings/reports?endpoint=' + id,
+      );
+      const popup = page.waitForEvent('popup');
+      await review.click();
+      const savedSettings = await popup;
+      await expect(
+        savedSettings.getByRole('heading', {
+          name: existing.name,
+          exact: true,
+        }),
+      ).toBeVisible();
+      await savedSettings.close();
+      expect(attempts).toBe(1);
+      await expect(name).toHaveValue(draft);
+      const details = dialog.locator('[data-save-details]');
+      await expect(details).toBeVisible();
+      await expect(details).not.toHaveAttribute('open');
+      await details.locator('summary').press('Enter');
+      await expect(details.locator('pre')).toHaveText(technical);
+      await expect(details.locator('img')).toHaveCount(0);
+      if (language === 'zh')
+        await auditAcrossThemes(page, info, 'report-save-recovery');
+      conflict = true;
+      await save.click();
+      await expect(alert).toHaveText(
+        language === 'zh'
+          ? '配置已被更新。请保留你的草稿，刷新后再合并修改。'
+          : 'These settings changed. Keep a copy of your draft, then refresh before merging your changes.',
+      );
+      await expect(name).toHaveValue(draft);
+      await details.locator('summary').press('Enter');
+      await expect(details.locator('pre')).toContainText('INPUT_CONFLICT');
+      await expect(details.locator('pre')).toContainText(
+        'Revision was changed elsewhere.',
+      );
+      expect(attempts).toBe(2);
+      expect(f.writes).toHaveLength(0);
+      // Reviewing and dismissing a conflict must not submit any changes.
+      await name.fill(existing.name);
+      await dialog.press('Escape');
+      await expect(dialog).toHaveCount(0);
+    });
+
+for (const language of ['zh', 'en'])
+  for (const width of [320, 1440])
+    test(`${language} report source save recovery preserves its own draft and review target at${width}`, async ({
+      page,
+    }, info) => {
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await page.setViewportSize({ width, height: 640 });
+      const f = await fixture(page);
+      const source = savedSource();
+      f.sources.push(source);
+      await page.goto('/#sources');
+      await page.locator('#source-management-toggle').click();
+      await page.locator('#source-config').click();
+      const dialog = page.locator('.report-source-editor');
+      const name = dialog.locator('[name=name]');
+      await expect(name).toHaveValue(source.name);
+      const draft = 'Keep the source edit';
+      await name.fill(draft);
+      await page.route('**/api/sources/' + source.id, (route) =>
+        route.request().method() === 'PUT'
+          ? route.fulfill({
+              status: 400,
+              json: { error: 'REPORT_SOURCE_REJECTED' },
+            })
+          : route.fallback(),
+      );
+      await dialog.locator('[type=submit]').click();
+      await expect(dialog.getByRole('alert')).toContainText(
+        language === 'zh' ? '草稿已保留' : 'Your draft is retained',
+      );
+      await page.screenshot({
+        path: info.outputPath('report-source-save-feedback.png'),
+      });
+      const review = dialog.locator('[data-save-review]');
+      await expect(review).toHaveAttribute('href', '#sources/' + source.id);
+      const popup = page.waitForEvent('popup');
+      await review.click();
+      const savedSettings = await popup;
+      await expect(savedSettings.locator('#source-detail h2')).toHaveText(
+        source.name,
+      );
+      await savedSettings.close();
+      await expect(name).toHaveValue(draft);
+      const details = dialog.locator('[data-save-details]');
+      await details.locator('summary').click();
+      await expect(details.locator('pre')).toHaveText('REPORT_SOURCE_REJECTED');
+      if (language === 'zh')
+        await auditAcrossThemes(page, info, 'report-source-save-recovery');
+      await page.unroute('**/api/sources/' + source.id);
+      await dialog.locator('[type=submit]').click();
+      await expect(dialog).toHaveCount(0);
+      expect(f.writes.at(-1)?.body.name).toBe(draft);
+      expect(f.writes.at(-1)?.path).toBe('/api/sources/' + source.id);
+    });
+
+for (const theme of ['light', 'dark'] as const)
+  for (const width of [320, 1440]) {
+    test(`${theme} report endpoint and tab addresses survive Back and reload at${width}`, async ({
+      page,
+    }, info) => {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({ width, height: 720 });
+      const second = {
+        ...existing,
+        id: replayId,
+        name: 'Independent endpoint',
+      };
+      const f = await fixture(page, [existing, second]);
+      const root = await workspace(page);
+      const row = root
+        .locator('.report-list-row')
+        .filter({ hasText: existing.name });
+      await expect(row.getByRole('button')).toHaveCount(2);
+      const open = row.getByRole('button', {
+        name: existing.name,
+        exact: true,
+      });
+      // Firefox can report a 44px box as 43.999984px.
+      const targetHeight = (await open.boundingBox())!.height;
+      expect(Math.round(targetHeight * 1000) / 1000).toBeGreaterThanOrEqual(44);
+      await open.click();
+      await expect(page).toHaveURL(
+        new RegExp('#settings/reports\\?endpoint=' + id + '$'),
+      );
+      await expect(
+        root.getByRole('heading', { name: existing.name, exact: true }),
+      ).toBeFocused();
+      await root.getByRole('tab', { name: '解析调试', exact: true }).click();
+      await root
+        .getByLabel('请求正文', { exact: true })
+        .fill('Keep this local sample');
+      const testAddress = page.url();
+      expect(testAddress).toContain('endpoint=' + id + '&tab=test');
+      await root.getByRole('tab', { name: '接收记录', exact: true }).click();
+      await expect(page).toHaveURL(/&tab=receipts$/);
+      await page.goBack();
+      await expect(page).toHaveURL(testAddress);
+      await expect(
+        root.getByRole('tab', { name: '解析调试', exact: true }),
+      ).toHaveAttribute('aria-selected', 'true');
+      await expect(root.getByLabel('请求正文', { exact: true })).toHaveValue(
+        'Keep this local sample',
+      );
+      await root
+        .getByRole('button', { name: '全部上报入口', exact: true })
+        .click();
+      await expect(page).toHaveURL(/#settings\/reports$/);
+      await root
+        .getByRole('button', { name: second.name, exact: true })
+        .click();
+      await expect(page).toHaveURL(new RegExp('endpoint=' + replayId + '$'));
+      await page.goBack();
+      await expect(root.locator('.report-list-row')).toHaveCount(2);
+      await page.goBack();
+      await expect(page).toHaveURL(testAddress);
+      await expect(root.getByLabel('请求正文', { exact: true })).toHaveValue(
+        'Keep this local sample',
+      );
+      await page.reload();
+      await expect(page).toHaveURL(testAddress);
+      await expect(
+        root.getByRole('heading', { name: existing.name, exact: true }),
+      ).toBeVisible();
+      await expect(
+        root.getByRole('tab', { name: '解析调试', exact: true }),
+      ).toHaveAttribute('aria-selected', 'true');
+      await page.goto('/#chat');
+      await page.goBack();
+      await expect(page).toHaveURL(testAddress);
+      await expect(root.getByLabel('请求正文', { exact: true })).toBeVisible();
+      await page.screenshot({
+        path: info.outputPath('report-address-restored.png'),
+      });
+      if (theme === 'light' && width === 320)
+        await auditAcrossThemes(page, info, 'report-address-restoration');
+      expect(f.writes).toHaveLength(0);
+    });
+  }
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`${theme} a report directory completion respects newer navigation focus`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const f = await fixture(page);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/report-endpoints', async (route) => {
+      await gate;
+      return route.fulfill({ json: { items: [existing] } });
+    });
+    await page.goto('/#settings/reports?endpoint=' + id);
+    const root = page.locator('#settings-reports');
+    await expect(root.getByRole('status')).toBeVisible();
+    const navigation = page.locator('#nav-chat');
+    await navigation.focus();
+    release();
+    await expect(
+      root.getByRole('heading', { name: existing.name, exact: true }),
+    ).toBeVisible();
+    await expect(navigation).toBeFocused();
+    expect(f.writes).toHaveLength(0);
+  });
+  test(`${theme} missing report endpoint keeps its address and recovers only the requested endpoint`, async ({
+    page,
+  }, info) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const f = await fixture(page);
+    const target = '/#settings/reports?endpoint=' + replayId + '&tab=test';
+    await page.goto(target);
+    const root = page.locator('#settings-reports');
+    await expect(
+      root.getByRole('heading', { name: '此上报入口不可用', exact: true }),
+    ).toBeVisible();
+    await expect(
+      root.getByRole('button', { name: '编辑配置', exact: true }),
+    ).toHaveCount(0);
+    await expect(page).toHaveURL(
+      new RegExp('endpoint=' + replayId + '&tab=test$'),
+    );
+    if (theme === 'light')
+      await auditAcrossThemes(page, info, 'report-address-unavailable');
+    await page.route('**/api/report-endpoints', (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            existing,
+            { ...existing, id: replayId, name: 'Recovered endpoint' },
+          ],
+        },
+      }),
+    );
+    await root.getByRole('button', { name: '刷新', exact: true }).click();
+    await expect(
+      root.getByRole('heading', { name: 'Recovered endpoint', exact: true }),
+    ).toBeVisible();
+    await expect(
+      root.getByRole('tab', { name: '解析调试', exact: true }),
+    ).toHaveAttribute('aria-selected', 'true');
+    expect(f.writes).toHaveLength(0);
+  });
+  test(`${theme} a late report directory read honors the current address`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const f = await fixture(page);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reads = 0;
+    await page.route('**/api/report-endpoints', async (route) => {
+      reads++;
+      await gate;
+      return route.fulfill({
+        json: {
+          items: [
+            existing,
+            { ...existing, id: replayId, name: 'Later target' },
+          ],
+        },
+      });
+    });
+    await page.goto('/#settings/reports?endpoint=' + id + '&tab=receipts');
+    const root = page.locator('#settings-reports');
+    await expect(root.getByRole('status')).toContainText('加载');
+    await page.goto('/#settings/reports?endpoint=' + replayId + '&tab=test');
+    release();
+    await expect(
+      root.getByRole('heading', { name: 'Later target', exact: true }),
+    ).toBeVisible();
+    await expect(
+      root.getByRole('tab', { name: '解析调试', exact: true }),
+    ).toHaveAttribute('aria-selected', 'true');
+    await expect(page).toHaveURL(
+      new RegExp('endpoint=' + replayId + '&tab=test$'),
+    );
+    expect(reads).toBe(1);
+    expect(f.writes).toHaveLength(0);
+  });
+}
+
+for (const theme of ['light', 'dark'] as const)
+  for (const outcome of ['saved', 'failed'])
+    test(`${theme} a ${outcome} report action cannot retarget a newer endpoint`, async ({
+      page,
+    }) => {
+      await page.emulateMedia({ colorScheme: theme });
+      await fixture(page, [
+        existing,
+        { ...existing, id: replayId, name: 'Newer selection' },
+      ]);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let puts = 0;
+      await page.route('**/api/report-endpoints/' + id, async (route) => {
+        if (route.request().method() !== 'PATCH') return route.fallback();
+        puts++;
+        await gate;
+        return route.fulfill(
+          outcome === 'saved'
+            ? {
+                json: {
+                  endpoint: { ...existing, enabled: false, revision: 2 },
+                },
+              }
+            : { status: 503, json: { error: 'OLD_ENDPOINT_ACTION_FAILED' } },
+        );
+      });
+      const root = await workspace(page);
+      await root
+        .getByRole('button', { name: existing.name, exact: true })
+        .click();
+      await root.getByRole('button', { name: '暂停接收', exact: true }).click();
+      await root
+        .getByRole('button', { name: '全部上报入口', exact: true })
+        .click();
+      await root
+        .getByRole('button', { name: 'Newer selection', exact: true })
+        .click();
+      const finished = page.waitForResponse(
+        (response) =>
+          response.request().method() === 'PATCH' &&
+          new URL(response.url()).pathname.endsWith('/' + id),
+      );
+      release();
+      await (await finished).finished();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve()),
+          ),
+      );
+      await expect(page).toHaveURL(new RegExp('endpoint=' + replayId + '$'));
+      await expect(
+        root.getByRole('heading', { name: 'Newer selection', exact: true }),
+      ).toBeVisible();
+      await expect(root.locator('[data-notice]')).toBeEmpty();
+      expect(puts).toBe(1);
+      await root
+        .getByRole('button', { name: '全部上报入口', exact: true })
+        .click();
+      await root
+        .getByRole('button', { name: existing.name, exact: true })
+        .click();
+      await expect(root.locator('.report-badge')).toHaveText(
+        outcome === 'saved' ? '已暂停' : '接收中',
+      );
+    });
+
+for (const theme of ['light', 'dark'] as const)
+  for (const width of [320, 1440])
+    for (const mode of ['async', 'dynamic'])
+      test(`${theme} ${mode} report samples survive unrelated endpoint revisions at${width}`, async ({
+        page,
+      }) => {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height: 720 });
+        const f = await fixture(page, [{ ...existing, mode }]);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let tests = 0;
+        await page.route(
+          '**/api/report-endpoints/' + id + '/sample?input=request',
+          async (route) => {
+            tests++;
+            await gate;
+            return route.fulfill({
+              json: { items: [{ content: 'Retained parser result' }] },
+            });
+          },
+        );
+        const root = await workspace(page);
+        await root
+          .getByRole('button', { name: existing.name, exact: true })
+          .click();
+        await root.getByRole('tab', { name: '解析调试', exact: true }).click();
+        const sample = root.getByLabel('请求正文', { exact: true });
+        await sample.fill('{"content":"Keep this sample"}');
+        await sample.evaluate((el) =>
+          el.setAttribute('data-retained', 'sample'),
+        );
+        await root
+          .getByLabel('ce-type', { exact: true })
+          .fill('fixture.created');
+        if (mode === 'dynamic') {
+          await root.getByLabel('HTTP 方法', { exact: true }).fill('PATCH');
+          await root
+            .getByLabel('查询字符串', { exact: true })
+            .fill('draft=retained');
+        }
+        await root
+          .getByRole('button', { name: '测试解析', exact: true })
+          .click();
+        await expect(sample).toBeDisabled();
+        await root
+          .getByRole('button', { name: '暂停接收', exact: true })
+          .click();
+        await expect(root.locator('.report-badge')).toHaveText('已暂停');
+        await expect(sample).toHaveValue('{"content":"Keep this sample"}');
+        await expect(sample).toHaveAttribute('data-retained', 'sample');
+        await expect(sample).toBeDisabled();
+        release();
+        await expect(root.locator('.report-test-result')).toContainText(
+          'Retained parser result',
+        );
+        await expect(sample).toBeEnabled();
+        await root
+          .getByRole('button', { name: '编辑配置', exact: true })
+          .click();
+        let editor = page.locator('.report-endpoint-editor');
+        await editor
+          .getByLabel('入口名称', { exact: true })
+          .fill('Renamed endpoint');
+        await editor.locator('[type=submit]').click();
+        await expect(editor).toHaveCount(0);
+        await expect(sample).toHaveValue('{"content":"Keep this sample"}');
+        await expect(root.locator('.report-test-result')).toContainText(
+          'Retained parser result',
+        );
+        await expect(root.getByLabel('ce-type', { exact: true })).toHaveValue(
+          'fixture.created',
+        );
+        if (mode === 'dynamic') {
+          await expect(
+            root.getByLabel('HTTP 方法', { exact: true }),
+          ).toHaveValue('PATCH');
+          await expect(
+            root.getByLabel('查询字符串', { exact: true }),
+          ).toHaveValue('draft=retained');
+        }
+        await page.goto('/#chat');
+        await page.goBack();
+        await expect(sample).toHaveValue('{"content":"Keep this sample"}');
+        await expect(root.locator('.report-test-result')).toContainText(
+          'Retained parser result',
+        );
+        await root
+          .getByRole('button', { name: '编辑配置', exact: true })
+          .click();
+        editor = page.locator('.report-endpoint-editor');
+        await editor
+          .getByText('高级配置 · 鉴权与解析代码', { exact: true })
+          .click();
+        await editor
+          .getByLabel('解析代码', { exact: true })
+          .fill('export default () => [];');
+        await editor.locator('[type=submit]').click();
+        await expect(editor).toHaveCount(0);
+        await expect(root.locator('.report-test-result')).toBeHidden();
+        expect(tests).toBe(1);
+        expect(
+          f.writes.filter((write) => write.method === 'PATCH'),
+        ).toHaveLength(3);
+      });
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`${theme} a status-only report response retains newer sample focus and selection`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await page.setViewportSize({
+      width: theme === 'light' ? 320 : 1440,
+      height: 720,
+    });
+    await fixture(page);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/report-endpoints/' + id, async (route) => {
+      if (route.request().method() !== 'PATCH') return route.fallback();
+      await gate;
+      return route.fulfill({
+        json: { endpoint: { ...existing, enabled: false, revision: 2 } },
+      });
+    });
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    await root.getByRole('tab', { name: '解析调试', exact: true }).click();
+    const sample = root.getByLabel('请求正文', { exact: true });
+    await sample.fill('Sample under active editing');
+    await root.getByRole('button', { name: '暂停接收', exact: true }).click();
+    await sample.focus();
+    await sample.evaluate((el) =>
+      (el as HTMLTextAreaElement).setSelectionRange(7, 12),
+    );
+    release();
+    await expect(root.locator('.report-badge')).toHaveText('已暂停');
+    await expect(sample).toBeFocused();
+    await expect(sample).toHaveValue('Sample under active editing');
+    expect(
+      await sample.evaluate((el) => [
+        (el as HTMLTextAreaElement).selectionStart,
+        (el as HTMLTextAreaElement).selectionEnd,
+      ]),
+    ).toEqual([7, 12]);
+  });
+}
+
+for (const language of ['zh', 'en'])
+  for (const width of [320, 1440])
+    test(`${language} a confirmed report source stays linked when directory refresh fails at${width}`, async ({
+      page,
+    }, info) => {
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await page.emulateMedia({
+        colorScheme: language === 'zh' ? 'light' : 'dark',
+      });
+      await page.setViewportSize({ width, height: 720 });
+      const f = await fixture(page);
+      let directoryReads = 0;
+      let overviewFails = true;
+      await page.route('**/api/sources', (route) => {
+        if (route.request().method() === 'GET' && f.sources.length) {
+          directoryReads++;
+          return route.fulfill({
+            status: 503,
+            json: { error: 'SOURCE_DIRECTORY_UNAVAILABLE' },
+          });
+        }
+        return route.fallback();
+      });
+      await page.route('**/api/{overview,sources/catalog}*', (route) =>
+        f.sources.length && overviewFails
+          ? route.fulfill({
+              status: 503,
+              json: { error: 'OVERVIEW_UNAVAILABLE' },
+            })
+          : route.fallback(),
+      );
+      const root = await workspace(page);
+      await root
+        .getByRole('button', { name: existing.name, exact: true })
+        .click();
+      await root
+        .getByRole('button', {
+          name: language === 'zh' ? '添加数据源' : 'Add source',
+          exact: true,
+        })
+        .click();
+      const dialog = page.locator('.report-source-editor');
+      const name = 'Confirmed source';
+      await dialog.locator('[name=name]').fill(name);
+      await dialog.locator('[type=submit]').click();
+      await expect(dialog).toHaveCount(0);
+      const linked = root
+        .locator('.report-linked-list')
+        .getByRole('link', { name, exact: true });
+      await expect(linked).toBeVisible();
+      await expect(root.locator('[data-source-saved]')).toContainText(name);
+      await expect(root.locator('[data-notice]')).toBeEmpty();
+      await page.screenshot({
+        path: info.outputPath('source-confirmed-directory-unavailable.png'),
+      });
+      if (language === 'zh')
+        await auditAcrossThemes(page, info, 'report-confirmed-source');
+      expect(directoryReads).toBe(0);
+      expect(
+        f.writes.filter(
+          (write) => write.path === '/api/sources' && write.method === 'POST',
+        ),
+      ).toHaveLength(1);
+      await linked.click();
+      await expect(page).toHaveURL(new RegExp('#sources/' + f.sources[0].id));
+      await expect(page.locator('#retry-source-location')).toBeVisible();
+      overviewFails = false;
+      await page.locator('#retry-source-location').click();
+      await expect(page.locator('#source-detail h2')).toHaveText(name);
+      await expect(page).toHaveURL(new RegExp('#sources/' + f.sources[0].id));
+      await page.goBack();
+      await expect(linked).toBeFocused();
+      expect(f.writes).toHaveLength(1);
+    });
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`${theme} a late confirmed source cannot move a newer report endpoint`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const f = await fixture(page, [
+      existing,
+      { ...existing, id: replayId, name: 'Newer endpoint' },
+    ]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/sources', async (route) => {
+      if (route.request().method() === 'POST') await gate;
+      return route.fallback();
+    });
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    await root.getByRole('button', { name: '添加数据源', exact: true }).click();
+    const dialog = page.locator('.report-source-editor');
+    await dialog.locator('[name=name]').fill('Source for original endpoint');
+    await dialog.locator('[type=submit]').click();
+    await expect(dialog.locator('[type=submit]')).toBeDisabled();
+    await page.goto('/#settings/reports?endpoint=' + replayId);
+    release();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      root.getByRole('heading', { name: 'Newer endpoint', exact: true }),
+    ).toBeVisible();
+    await expect(root.locator('[data-notice]')).toBeEmpty();
+    await expect(root.locator('[data-source-saved]')).toBeHidden();
+    await expect(page).toHaveURL(new RegExp('endpoint=' + replayId + '$'));
+    await root
+      .getByRole('button', { name: '全部上报入口', exact: true })
+      .click();
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    await expect(root.locator('.report-linked-list')).toContainText(
+      'Source for original endpoint',
+    );
+    expect(f.writes).toHaveLength(1);
+  });
+  test(`${theme} a queued source-dialog close respects newer category focus`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const f = await fixture(page);
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/report-endpoints', async (route) => {
+      await gate;
+      return route.fulfill({ json: { items: [existing] } });
+    });
+    await root.getByRole('button', { name: '添加数据源', exact: true }).click();
+    await expect(page.locator('.report-source-editor')).toBeVisible();
+    await page.evaluate(() => {
+      document
+        .querySelector<HTMLDialogElement>('.report-source-editor')!
+        .close();
+      document.querySelector<HTMLElement>('#settings-tab-reports')!.focus();
+    });
+    await expect(page.locator('.report-source-editor')).toHaveCount(0);
+    await expect(page.locator('#settings-tab-reports')).toBeFocused();
+    release();
+    expect(f.writes).toHaveLength(0);
+  });
+}
+
+for (const language of ['zh', 'en'])
+  test(`${language} data center confirms the saved report source before a failed overview refresh`, async ({
+    page,
+  }) => {
+    await page.addInitScript(
+      (lang) => localStorage.setItem('ui_language', lang),
+      language,
+    );
+    await page.setViewportSize({
+      width: language === 'zh' ? 320 : 1440,
+      height: 720,
+    });
+    const f = await fixture(page);
+    await page.route('**/api/{overview,sources/catalog}*', (route) =>
+      f.sources.length
+        ? route.fulfill({
+            status: 503,
+            json: { error: 'OVERVIEW_UNAVAILABLE' },
+          })
+        : route.fallback(),
+    );
+    await page.goto('/#sources');
+    await page.locator('#add-report-source').click();
+    const dialog = page.locator('.report-source-editor');
+    await dialog.locator('[name=name]').fill('Confirmed data center source');
+    await dialog.locator('[type=submit]').click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.locator('#toast')).toContainText(
+      language === 'zh'
+        ? '数据源「Confirmed data center source」已保存。'
+        : 'Source “Confirmed data center source” is saved.',
+    );
+    expect(
+      f.writes.filter(
+        (write) => write.path === '/api/sources' && write.method === 'POST',
+      ),
+    ).toHaveLength(1);
+  });
+
+for (const theme of ['light', 'dark'] as const)
+  for (const mode of ['async', 'dynamic'])
+    test(`${theme} ${mode} parser code edits preserve the sample and reject obsolete test outcomes`, async ({
+      page,
+    }, info) => {
+      const language = theme === 'light' ? 'zh' : 'en';
+      await page.addInitScript(
+        (lang) => localStorage.setItem('ui_language', lang),
+        language,
+      );
+      await page.emulateMedia({ colorScheme: theme });
+      await page.setViewportSize({
+        width: theme === 'light' ? 320 : 1440,
+        height: 720,
+      });
+      await fixture(page, [{ ...existing, mode }]);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const bodies: Record<string, unknown>[] = [];
+      await page.route(
+        '**/api/report-endpoints/' + id + '/sample?input=request',
+        async (route) => {
+          bodies.push(route.request().postDataJSON());
+          if (bodies.length === 1) {
+            await gate;
+            return route.fulfill({
+              json: { items: [{ content: 'Obsolete parser result' }] },
+            });
+          }
+          if (bodies.length === 3)
+            return route.fulfill({
+              status: 400,
+              json: { error: 'PARSER_SAMPLE_REJECTED' },
+            });
+          return route.fulfill({
+            json: { items: [{ content: 'Current parser result' }] },
+          });
+        },
+      );
+      const root = await workspace(page);
+      await root
+        .getByRole('button', { name: existing.name, exact: true })
+        .click();
+      await root.locator('[data-tab=test]').click();
+      const sample = root.locator('[name=sample]');
+      const draft = '{"content":"Keep my request"}';
+      await sample.fill(draft);
+      await sample.evaluate((el) =>
+        el.setAttribute('data-user-draft', 'retained'),
+      );
+      await root
+        .locator('[data-sample-header="ce-type"]')
+        .fill('fixture.created');
+      const form = root.locator('.report-test-form');
+      await form.locator('[type=submit]').click();
+      await expect(sample).toBeDisabled();
+      const aborted = page.waitForEvent('requestfailed', {
+        predicate: (request) => request.url().includes('/sample?input=request'),
+      });
+      const editCode = async (value: string) => {
+        await root.locator('[data-edit]').click();
+        const editor = page.locator('.report-endpoint-editor');
+        await editor
+          .locator('.report-advanced')
+          .filter({ has: page.locator('[name=code]') })
+          .locator('summary')
+          .click();
+        await editor.locator('[name=code]').fill(value);
+        await editor.locator('[type=submit]').click();
+        await expect(editor).toHaveCount(0);
+      };
+      await editCode('export default () => [{ content: "new" }];');
+      await expect(sample).toHaveValue(draft);
+      await aborted;
+      await expect(sample).toHaveAttribute('data-user-draft', 'retained');
+      await expect(sample).toBeEnabled();
+      await expect(root.locator('[data-sample-status]')).toContainText(
+        language === 'zh' ? '样例已保留' : 'sample is retained',
+      );
+      await expect(form.locator('[data-test-error]')).toBeEmpty();
+      await expect(root.locator('.report-test-result')).toBeHidden();
+      await form.locator('[type=submit]').click();
+      await expect(root.locator('.report-test-result')).toContainText(
+        'Current parser result',
+      );
+      release();
+      await expect(root.locator('.report-test-result')).not.toContainText(
+        'Obsolete parser result',
+      );
+      expect(bodies[1]).toMatchObject({
+        rawText: draft,
+        contentType: 'application/json',
+        headers: { 'ce-type': 'fixture.created' },
+      });
+      await editCode('export default () => [];');
+      await expect(sample).toHaveValue(draft);
+      await expect(root.locator('.report-test-result')).toBeHidden();
+      await form.locator('[type=submit]').click();
+      await expect(form.locator('[data-test-error]')).toHaveText(
+        'PARSER_SAMPLE_REJECTED',
+      );
+      await editCode('export default () => [{ content: "retry" }];');
+      await expect(sample).toHaveValue(draft);
+      await expect(form.locator('[data-test-error]')).toBeEmpty();
+      await page.screenshot({
+        path: info.outputPath('parser-changed-sample-retained.png'),
+      });
+      if (theme === 'light' && mode === 'async')
+        await auditAcrossThemes(page, info, 'report-parser-changed-draft');
+      expect(bodies).toHaveLength(3);
+    });
+
+for (const theme of ['light', 'dark'] as const)
+  test(`${theme} parser mode and header changes retain common and inactive sample inputs`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await fixture(page, [{ ...existing, mode: 'dynamic' }]);
+    const bodies: Record<string, unknown>[] = [];
+    await page.route(
+      '**/api/report-endpoints/' + id + '/sample?input=request',
+      (route) => {
+        bodies.push(route.request().postDataJSON());
+        return route.fulfill({ json: { items: [] } });
+      },
+    );
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    await root.locator('[data-tab=test]').click();
+    await root.locator('[name=sample]').fill('a2VlcCBteSBkcmFmdA==');
+    await root.locator('[name=contentType]').fill('application/octet-stream');
+    await root.locator('[name=method]').fill('PUT');
+    await root.locator('[name=queryString]').fill('version=retained');
+    await root.locator('[name=contentEncoding]').fill('gzip');
+    await root.locator('[name=binary]').check();
+    await root
+      .locator('[data-sample-header="ce-type"]')
+      .fill('fixture.created');
+    const change = async (mode: string, headers: string) => {
+      await root.locator('[data-edit]').click();
+      const editor = page.locator('.report-endpoint-editor');
+      await editor
+        .locator('.report-advanced')
+        .filter({ has: page.locator('[name=code]') })
+        .locator('summary')
+        .click();
+      await editor.locator('[name=mode]').selectOption(mode);
+      await editor.locator('[name=parserHeaders]').fill(headers);
+      await editor.locator('[type=submit]').click();
+      await expect(editor).toHaveCount(0);
+    };
+    await change('async', 'x-new');
+    await expect(root.locator('[name=sample]')).toHaveValue(
+      'a2VlcCBteSBkcmFmdA==',
+    );
+    await expect(root.locator('[name=contentType]')).toHaveValue(
+      'application/octet-stream',
+    );
+    await expect(root.locator('[name=method]')).toHaveCount(0);
+    await root
+      .locator('[data-sample-header="x-new"]')
+      .fill('another retained header');
+    await root.locator('.report-test-form [type=submit]').click();
+    await expect(root.locator('.report-test-result')).toBeVisible();
+    expect(bodies[0]).toEqual({
+      rawText: 'a2VlcCBteSBkcmFmdA==',
+      contentType: 'application/octet-stream',
+      headers: { 'x-new': 'another retained header' },
+    });
+    await change('dynamic', 'ce-type, x-new');
+    await expect(root.locator('[name=sample]')).toHaveValue(
+      'a2VlcCBteSBkcmFmdA==',
+    );
+    await expect(root.locator('[name=method]')).toHaveValue('PUT');
+    await expect(root.locator('[name=queryString]')).toHaveValue(
+      'version=retained',
+    );
+    await expect(root.locator('[name=contentEncoding]')).toHaveValue('gzip');
+    await expect(root.locator('[name=binary]')).toBeChecked();
+    await expect(root.locator('[data-sample-header="ce-type"]')).toHaveValue(
+      'fixture.created',
+    );
+    await expect(root.locator('[data-sample-header="x-new"]')).toHaveValue(
+      'another retained header',
+    );
+    await root.locator('.report-test-form [type=submit]').click();
+    await expect(root.locator('.report-test-result')).toBeVisible();
+    expect(bodies[1]).toEqual({
+      bodyBase64: 'a2VlcCBteSBkcmFmdA==',
+      contentType: 'application/octet-stream',
+      method: 'PUT',
+      queryString: 'version=retained',
+      contentEncoding: 'gzip',
+      headers: {
+        'ce-type': 'fixture.created',
+        'x-new': 'another retained header',
+      },
+    });
+  });
+
+async function expectReadableReportTabs(page: Page) {
+  const nav = page.locator('.report-tabs');
+  expect(await nav.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(
+    true,
+  );
+  expect(
+    await nav.locator('[role=tab]').evaluateAll((tabs) =>
+      tabs.every((tab) => {
+        const r = tab.getBoundingClientRect();
+        const outer = tab.parentElement!.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(tab);
+        return (
+          r.height >= 44 &&
+          r.left >= outer.left - 1 &&
+          r.right <= outer.right + 1 &&
+          [...range.getClientRects()].every(
+            (text) =>
+              text.left >= r.left - 1 &&
+              text.right <= r.right + 1 &&
+              text.top >= r.top - 1 &&
+              text.bottom <= r.bottom + 1,
+          )
+        );
+      }),
+    ),
+  ).toBe(true);
+}
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    for (const width of [320, 390, 650, 1440, 3840])
+      test(`${language} ${theme} report sections stay readable without horizontal navigation at${width}`, async ({
+        page,
+      }, info) => {
+        await page.addInitScript(
+          (lang) => localStorage.setItem('ui_language', lang),
+          language,
+        );
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height: 720 });
+        await fixture(page);
+        await page.goto('/#settings/reports?endpoint=' + id + '&tab=test');
+        const tabs = page.locator('.report-tabs [role=tab]');
+        await expect(tabs).toHaveCount(3);
+        await expectReadableReportTabs(page);
+        await tabs.nth(2).focus();
+        await expectZoomControl(tabs.nth(2));
+        await tabs.nth(2).press('Home');
+        await expect(tabs.nth(0)).toBeFocused();
+        await expectZoomControl(tabs.nth(0));
+        await tabs.nth(0).press('End');
+        await expect(tabs.nth(2)).toHaveAttribute('aria-selected', 'true');
+        await expectZoomControl(tabs.nth(2));
+        await page.screenshot({ path: info.outputPath('report-sections.png') });
+      });
+
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    zoomTest.describe(
+      `${language} ${theme} native report section navigation`,
+      () => {
+        zoomTest.use({ colorScheme: theme });
+        zoomTest(
+          'all report sections remain readable and keyboard reachable at native zoom',
+          async ({ page, zoom }, info) => {
+            await page.addInitScript(
+              (lang) => localStorage.setItem('ui_language', lang),
+              language,
+            );
+            await fixture(page);
+            await page.goto('/#settings/reports?endpoint=' + id + '&tab=test');
+            const tabs = page.locator('.report-tabs [role=tab]');
+            await expect(tabs).toHaveCount(3);
+            for (const factor of [2, 4]) {
+              expect(await zoom(factor)).toBeCloseTo(factor, 6);
+              await expectReadableReportTabs(page);
+              await tabs.nth(2).focus();
+              await expectZoomControl(tabs.nth(2));
+              await tabs.nth(2).press('Home');
+              await expectZoomControl(tabs.nth(0));
+              await tabs.nth(0).press('End');
+              await expectZoomControl(tabs.nth(2));
+              await nativeZoomScreenshot(
+                page,
+                info.outputPath('report-sections-zoom-' + factor + '.png'),
+              );
+            }
+          },
+        );
+      },
+    );
+
+for (const theme of ['light', 'dark'] as const)
+  test(`${theme} route-owned source navigation restores its retained report link without a click handler`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    const f = await fixture(page);
+    const pageErrors: string[] = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    f.sources.push(savedSource());
+    const root = await workspace(page);
+    await root
+      .getByRole('button', { name: existing.name, exact: true })
+      .click();
+    const link = root.getByRole('link', {
+      name: savedSource().name,
+      exact: true,
+    });
+    await expect(link).toBeVisible();
+    await page.goto('/#sources/' + savedSource().id);
+    await expect(page.locator('#source-detail h2')).toHaveText(
+      savedSource().name,
+    );
+    await expect(page.locator('#source-detail h2')).toBeFocused();
+    await page.goBack();
+    await expect(link).toBeFocused();
+    await page.goto('/#sources/' + savedSource().id);
+    await expect(page.locator('#source-detail h2')).toBeFocused();
+    await page.evaluate(() => {
+      history.back();
+      document.querySelector<HTMLElement>('#nav-chat')!.focus();
+    });
+    await expect(page).toHaveURL(new RegExp('endpoint=' + id + '$'));
+    await expect(page.locator('#nav-chat')).toBeFocused();
+    expect(f.writes).toHaveLength(0);
+    expect(pageErrors).toEqual([]);
+  });

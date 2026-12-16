@@ -409,6 +409,12 @@
   padding: 30px clamp(20px, 3vw, 42px) 45px;
   min-height: 70vh;
 }
+.tc-record-page:has(> .tc-record-layout):not(
+    :has(.tc-media-column [data-media]:not(.is-empty))
+  ) {
+  max-inline-size: calc(var(--reading-measure) + 44px);
+  margin-inline: auto;
+}
 .tc-record-heading {
   margin-bottom: 19px;
 }
@@ -483,6 +489,13 @@
 .tc-section[hidden] {
   display: none;
 }
+.tc-section > h2 {
+  margin: 0 0 0.7em;
+  font-size: 16px;
+}
+.tc-section > .tc-prose > :first-child {
+  margin-block-start: 0;
+}
 .tc-prose {
   font-size: 15px;
   line-height: 2.05;
@@ -492,6 +505,10 @@
 }
 .tc-prose.is-markdown {
   white-space: normal;
+}
+.tc-prose a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
 }
 .tc-prose img,
 .tc-prose video {
@@ -698,6 +715,7 @@
   .tc-record-layout {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 22px;
   }
   .tc-media-column {
@@ -1241,11 +1259,6 @@ html:has(.tc-media-dialog[open]) {
 }
 .tc-reading-section .tc-prose > :last-child {
   margin-bottom: 0;
-}
-.tc-reading-section .tc-prose table {
-  display: block;
-  max-width: 100%;
-  overflow: auto;
 }
 .tc-reading-copy .tc-expander {
   margin: 0;

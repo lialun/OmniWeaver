@@ -1,0 +1,59 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "workflows",
+  "version": "1.0.3",
+  "title": "工作流",
+  "englishTitle": "Workflows",
+  "description": "创建和管理数据处理流程。停用编辑器不影响已发布的任务。",
+  "requires": [],
+  "views": [
+    "workflow.editor"
+  ],
+  "policies": [],
+  "prompts": [],
+  "methods": [
+    "method-business-services"
+  ],
+  "starters": [
+    {
+      "title": "返回输入内容",
+      "englishTitle": "Return input",
+      "code": "import type {TaskContext} from '@omniweaver/task'; export default function run(ctx:TaskContext) { return ctx.input; }"
+    },
+    {
+      "title": "统计记录数",
+      "englishTitle": "Count records",
+      "code": "import type {TaskContext} from '@omniweaver/task'; export default function run(ctx:TaskContext) { const rows = (ctx.input as {rows?:unknown[]}).rows; return {count: Array.isArray(rows) ? rows.length : 0}; }"
+    }
+  ],
+  "operations": [
+    {
+      "name": "tasks_validate",
+      "title": "Validate processing task",
+      "description": "Validate graph IDs, dependencies, acyclicity, tool grants and compile every node without executing effects. Invalid definitions return valid=false and safe diagnostics for correction.",
+      "group": "tasks",
+      "handler": {
+        "kind": "binding",
+        "key": "tasks_validate"
+      },
+      "progress": {
+        "zh": "验证工作流定义",
+        "en": "Validate workflow"
+      }
+    },
+    {
+      "name": "tasks_save",
+      "title": "Save processing task",
+      "description": "Create or replace a validated executable task. service publishes a biz_ tool and authenticated HTTP operation on save. Preserve service when editing a published task. Omission withdraws it. Read omniweaver-overview references/business-services.md first. Updates require the current revision. enabled opts into automatic execution. onCollection selects committed content events. Failed runs remain in history while later inputs continue automatically. Expanding an existing collection scope retains its pending cursor and receipts; wait for any running batch to finish first. Narrowing or replacing the scope starts at the current position. Saving does not run a task.",
+      "group": "tasks",
+      "handler": {
+        "kind": "binding",
+        "key": "tasks_save"
+      },
+      "progress": {
+        "zh": "保存工作流",
+        "en": "Save workflow"
+      }
+    }
+  ]
+}

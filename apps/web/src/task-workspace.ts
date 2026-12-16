@@ -8,6 +8,7 @@ import {
   openMcpConnections,
   taskCardContext,
   taskCardHasEdits,
+  taskCardHasUnsavedChanges,
   refreshTaskCard,
   openTaskCardRun,
   showTaskCardWorkflow,
@@ -28,7 +29,6 @@ interface WorkspaceOptions extends TaskCardOptions {
   select: (id: string) => void;
   location?: (id?: string, runId?: string, push?: boolean) => void;
   continueChat: () => void;
-  startChat: () => void;
 }
 
 /** The browser and stage stay mounted; only the selected card is moved. */
@@ -55,7 +55,7 @@ export class TaskWorkspace {
     readonly root: HTMLElement,
     readonly options: WorkspaceOptions,
   ) {
-    root.innerHTML = `<div class="task-page-heading"><div><h1>${tr('工作流', 'Workflows')}</h1></div><div class="task-page-actions"><details class="task-resource-menu"><summary>${tr('资源与工具', 'Resources & tools')}</summary><div><button class="text-button" data-task-tables>${tr('数据表', 'Data tables')}</button><button class="text-button" data-task-components>${tr('组件能力', 'Components')}</button><button class="text-button" data-task-connections>${tr('外部 MCP 连接', 'MCP connections')}</button><button class="text-button" data-task-reload>${tr('刷新任务列表', 'Refresh task list')}</button></div></details><button class="button primary" data-task-create>${tr('新建工作流', 'New workflow')}</button></div></div>
+    root.innerHTML = `<div class="task-page-heading"><div><h1>${tr('工作流', 'Workflows')}</h1></div><div class="task-page-actions"><details class="task-resource-menu"><summary>${tr('资源与工具', 'Resources & tools')}</summary><div><button class="text-button" data-new-from-template>${tr('从模板新建工作流','Create from template')}</button><button class="text-button" data-task-tables>${tr('数据表', 'Data tables')}</button><button class="text-button" data-task-components>${tr('组件能力', 'Components')}</button><button class="text-button" data-task-connections>${tr('外部 MCP 连接', 'MCP connections')}</button><button class="text-button" data-task-reload>${tr('刷新任务列表', 'Refresh task list')}</button></div></details></div></div>
     <nav class="workflow-workspace-tabs" aria-label="${tr('工作流导航', 'Workflow navigation')}"><button type="button" data-workspace-mode="map" aria-pressed="true">${tr('全局关系', 'Global map')}</button><button type="button" data-workspace-mode="detail" aria-pressed="false">${tr('工作流详情', 'Workflow detail')}</button></nav><div class="task-load-notice" data-task-list-notice hidden><p role="status" data-task-list-error></p><button type="button" class="button secondary" data-task-list-retry>${tr('重试', 'Retry')}</button></div><section class="panel workflow-map" data-workspace-map aria-label="${tr('全局工作流', 'Global workflows')}"></section><div class="task-workbench" hidden><details class="task-browser panel"><summary>${tr('切换工作流', 'Switch workflow')}</summary><div class="task-browser-tools"><label class="search"><input type="search" data-task-search aria-label="${tr('搜索任务', 'Search tasks')}" placeholder="${tr('搜索名称或描述', 'Search name or description')}"></label><div class="task-categories" role="group" aria-label="${tr('任务分类', 'Task categories')}">${[
       ['all', tr('全部任务', 'All tasks')],
       ['flow', tr('多步骤流程', 'Multi-step flows')],
@@ -104,10 +104,19 @@ export class TaskWorkspace {
     const resources = root.querySelector<HTMLDetailsElement>(
       '.task-resource-menu',
     )!;
-    resources.addEventListener('click', (event) => {
-      if ((event.target as HTMLElement).closest('button'))
-        resources.open = false;
-    });
+    resources.addEventListener(
+      'click',
+      (event) => {
+        if ((event.target as HTMLElement).closest('button')) {
+          // The native dialog must return to a visible owner after this menu closes.
+          resources
+            .querySelector<HTMLElement>('summary')!
+            .focus({ preventScroll: true });
+          resources.open = false;
+        }
+      },
+      { capture: true },
+    );
     root
       .querySelector('[data-task-assistant-toggle]')!
       .addEventListener('click', () => {
@@ -121,9 +130,6 @@ export class TaskWorkspace {
     root
       .querySelector('[data-task-components]')!
       .addEventListener('click', () => void openComponents());
-    root
-      .querySelector('[data-task-create]')!
-      .addEventListener('click', () => this.options.startChat());
     root
       .querySelector('[data-task-connections]')!
       .addEventListener('click', () => void openMcpConnections());
@@ -235,6 +241,14 @@ export class TaskWorkspace {
     if (next) this.select(next.id);
     else this.create(false);
   }
+  hasUnsavedChanges() {
+    return (
+      [...this.hosts.values()].some(taskCardHasUnsavedChanges) ||
+      [...this.modelHosts.values()].some((panel) =>
+        panel.hasAttribute('data-model-edited'),
+      )
+    );
+  }
   hide() {
     this.visible = false;
     this.showRequest++;
@@ -313,10 +327,17 @@ export class TaskWorkspace {
     const button = this.root.querySelector<HTMLButtonElement>(
       '[data-task-assistant-toggle]',
     )!;
+    const revealed = open && button.getAttribute('aria-expanded') !== 'true';
     button.setAttribute('aria-expanded', String(open));
     button.textContent = open
       ? tr('收起', 'Collapse')
       : tr('展开助手', 'Expand assistant');
+    if (revealed) {
+      const host = this.root.querySelector<HTMLElement>(
+        '[data-task-chat-host]',
+      )!;
+      if (host.checkVisibility()) host.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   private setMode(mode: 'map' | 'detail') {
@@ -407,7 +428,7 @@ export class TaskWorkspace {
   }
   renderEmpty() {
     this.root.querySelector('[data-task-flow]')!.innerHTML =
-      `<div class="task-stage-empty"><span class="task-empty-symbol">◇</span><h2>${tr('从一个目标开始', 'Start with a goal')}</h2><p>${tr('在下方描述需要完成的事，AI 创建后，真实可执行的步骤会显示在这里。', 'Describe what you need below. The executable steps will appear here after AI creates the task.')}</p><div>${[tr('把最新内容整理成摘要并保存', 'Summarize and save new content'), tr('创建一个可重复执行的 AI 任务', 'Create a reusable AI task')].map((text) => `<button type="button" class="text-button" data-task-example="${esc(text)}">${esc(text)} ↗</button>`).join('')}</div></div>`;
+      `<div class="task-stage-empty"><span class="task-empty-symbol">◇</span><h2>${tr('从一个目标开始', 'Start with a goal')}</h2><p class="no-chat-workflow" hidden>${tr('请从资源与工具中选择「从模板新建工作流」。','Choose Create from template in Resources & tools.')}</p><p class="with-chat-workflow">${tr('在下方描述需要完成的事，AI 创建后，真实可执行的步骤会显示在这里。', 'Describe what you need below. The executable steps will appear here after AI creates the task.')}</p><div>${[tr('把最新内容整理成摘要并保存', 'Summarize and save new content'), tr('创建一个可重复执行的 AI 任务', 'Create a reusable AI task')].map((text) => `<button type="button" class="text-button" data-task-example="${esc(text)}">${esc(text)} ↗</button>`).join('')}</div></div>`;
     this.root
       .querySelectorAll<HTMLElement>('[data-task-example]')
       .forEach((button) =>
@@ -485,11 +506,11 @@ export class TaskWorkspace {
             .includes(query)) &&
         (this.schedule === 'all' ||
           (this.schedule === 'collection'
-            ? t.enabled && Boolean(t.onCollection)
+            ? t.enabled && Boolean(t.onCollection||t.onSourceFailure)
             : this.schedule === 'table'
               ? t.enabled && Boolean(t.onTable)
               : this.schedule === 'scheduled'
-                ? t.enabled && !t.onCollection && !t.onTable
+                ? t.enabled && !t.onCollection && !t.onSourceFailure && !t.onTable
                 : !t.enabled)) &&
         (this.runStatus === 'all' ||
           (this.runStatus === 'idle'
@@ -509,10 +530,10 @@ export class TaskWorkspace {
       items
         .map(
           (t) =>
-            `<button type="button" class="task-browser-item${t.id === this.selected ? ' selected' : ''}" data-open-task="${esc(t.id)}" aria-pressed="${t.id === this.selected}"><strong>${esc(t.name)}</strong>${t.description ? `<p>${esc(t.description)}</p>` : ''}<span>${t.nodeCount} ${tr('个步骤', 'steps')} · v${t.revision} · ${t.enabled ? (t.onTable ? tr('数据表变化', 'Table changes') : t.onCollection ? tr('采集后自动运行', 'After collection') : t.onSchedule ? taskTrigger(t).title + ' · ' + t.onSchedule.timeZone : tr('定时', 'Scheduled')) : tr('自动未启用', 'Auto off')}</span><small data-status="${esc(t.lastRun?.status ?? 'idle')}">${labels[t.lastRun?.status ?? ''] ?? tr('尚未运行', 'Not run yet')}</small></button>`,
+            `<button type="button" class="task-browser-item${t.id === this.selected ? ' selected' : ''}" data-open-task="${esc(t.id)}" aria-pressed="${t.id === this.selected}"><strong>${esc(t.name)}</strong>${t.description ? `<p>${esc(t.description)}</p>` : ''}<span>${t.nodeCount} ${tr('个步骤', 'steps')} · v${t.revision} · ${t.enabled ? (t.onSourceFailure ? taskTrigger(t).title : t.onTable ? tr('数据表变化', 'Table changes') : t.onCollection ? tr('采集后自动运行', 'After collection') : t.onSchedule ? taskTrigger(t).title + ' · ' + t.onSchedule.timeZone : tr('定时', 'Scheduled')) : tr('自动未启用', 'Auto off')}</span><small data-status="${esc(t.lastRun?.status ?? 'idle')}">${labels[t.lastRun?.status ?? ''] ?? tr('尚未运行', 'Not run yet')}</small></button>`,
         )
         .join('') ||
-      `<div class="task-list-empty">${this.items.length ? tr('没有符合筛选条件的任务', 'No tasks match these filters') : tr('还没有工作流，点击“新建工作流”开始。', 'No workflows yet. Select New workflow to begin.')}</div>`;
+      `<div class="task-list-empty">${this.items.length ? tr('没有符合筛选条件的任务', 'No tasks match these filters') : tr('还没有工作流，请在 AI 对话中描述希望如何处理信息。', 'No workflows yet. Describe how you want to process information in AI chat.')}</div>`;
     const list = this.root.querySelector<HTMLElement>('[data-task-list]')!;
     if (list.dataset.key !== html) {
       const focusedId = list.contains(document.activeElement)

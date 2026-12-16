@@ -3,7 +3,8 @@ import type { AuthInfo } from '@modelcontextprotocol/server';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { McpStore } from '../../persistence/mcp-store.ts';
-import type { OmniToolRegistry } from '../tools/index.ts';
+import { createPlatformTools, type OmniToolRegistry } from '../tools/index.ts';
+import { CollectionError } from '@omniweaver/collector-engine';
 import { createOmniMcpServer, type McpServices } from './server.ts';
 
 export function createMcpHttpHandler(options: {
@@ -13,14 +14,41 @@ export function createMcpHttpHandler(options: {
   apiToken: string;
   onError?: (error: unknown) => void;
 }) {
+  const tools = options.tools ?? createPlatformTools(options.services);
+  const active = new Set<Promise<unknown>>();
+  let stopped = false;
+  let closing: Promise<void> | undefined;
+  function track<T>(operation: () => Promise<T>): Promise<T> {
+    if (stopped)
+      return Promise.reject(new CollectionError('SERVICE_RESTARTED'));
+    const pending = Promise.resolve().then(() => {
+      if (stopped) throw new CollectionError('SERVICE_RESTARTED');
+      return operation();
+    });
+    active.add(pending);
+    pending.then(
+      () => active.delete(pending),
+      () => active.delete(pending),
+    );
+    return pending;
+  }
+  // Keep the common definitions/validation; only transport-owned completion
+  // belongs here. Closing an SDK connection does not settle a started write.
+  const ownedTools: OmniToolRegistry = {
+    ...tools,
+    call: (...args) => track(() => tools.call(...args)),
+    invoke: (...args) => track(() => tools.invoke(...args)),
+  };
   const handler = createMcpHandler(
-    () =>
+    ({ requestInfo }) =>
       createOmniMcpServer(
-        {
-          ...options.services,
-          projectRoot: options.services.projectRoot,
-        },
-        options.tools,
+        options.services,
+        ownedTools,
+        track,
+        requestInfo?.signal,
+        requestInfo
+          ? new URL(requestInfo.url).pathname === '/mcp/compact'
+          : false,
       ),
     {
       legacy: 'stateless',
@@ -35,6 +63,7 @@ export function createMcpHttpHandler(options: {
   });
   return {
     async authenticate(req: IncomingMessage) {
+      if (stopped) return false;
       const value = req.headers.authorization ?? '';
       if (!value.startsWith('Bearer ')) return false;
       const token = value.slice(7);
@@ -58,6 +87,15 @@ export function createMcpHttpHandler(options: {
     async handle(req: IncomingMessage, res: ServerResponse) {
       await nodeHandler(req, res);
     },
-    close: () => handler.close(),
+    close() {
+      return (closing ??= (async () => {
+        stopped = true;
+        const outcomes = await Promise.allSettled([
+          Promise.resolve().then(() => handler.close()),
+          ...active,
+        ]);
+        if (outcomes[0]?.status === 'rejected') throw outcomes[0].reason;
+      })());
+    },
   };
 }

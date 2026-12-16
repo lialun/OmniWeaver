@@ -335,10 +335,13 @@ function transport(
         address.family === 6 ? `[${address.address}]` : address.address;
       headers.host = url.host;
     }
+    const hostname = url.hostname.replace(/^\[|\]$/g, '');
     const req = request(
       target,
       {
-        servername: url.hostname.replace(/^\[|\]$/g, ''),
+        // SNI carries DNS names only. For IP URLs Node verifies the target
+        // against the certificate IP SAN without sending a server name.
+        servername: isIP(hostname) ? '' : hostname,
         ...(options.agent && url.protocol === 'http:'
           ? { path: target.href }
           : {}),

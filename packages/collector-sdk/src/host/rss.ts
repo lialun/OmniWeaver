@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import Parser from 'rss-parser';
-import { itemsSchema } from '../contracts/index.ts';
+import { load } from 'cheerio';
+import { itemsSchema, MAX_EXTERNAL_ID_LENGTH } from '../contracts/index.ts';
 import type { CollectedItem } from '../contracts/index.ts';
 
 const parser = new Parser();
@@ -45,6 +46,7 @@ export async function parseFeed(
   }
   if (limit === undefined && feed.items.length > 1000)
     throw new Error('RSS_ITEM_LIMIT');
+  const atom = /^\s*(?:<\?[\s\S]*?\?>\s*)*<feed(?:\s|>)/.test(markup);
   const items = feed.items.slice(0, limit ?? 1000).map((item) => {
     let url: string | undefined;
     if (item.link) {
@@ -69,18 +71,24 @@ export async function parseFeed(
       url ||
       (fallback && `fallback:${fallback}`);
     if (!externalId) throw new Error('RSS_ITEM_ID_MISSING');
-    const summary = item.contentSnippet
-      ? item.contentSnippet.slice(0, 100_000)
-      : undefined;
-    const content = (
+    const summary = atom
+      ? item.summary
+        ? load(item.summary).root().text().trim() || undefined
+        : undefined
+      : item.contentSnippet || undefined;
+    const content =
       item['content:encodedSnippet'] ||
-      (/<(?:\w+:)?feed[\s>]/i.test(xml) && item.content
-        ? item.contentSnippet
-        : undefined)
-    )?.slice(0, 500_000);
+      (atom && item.content ? item.contentSnippet : undefined);
+    // A successful helper result must not silently replace the source text
+    // with a prefix. Keep the item contract's existing limits explicit.
+    if ((summary?.length ?? 0) > 100_000 || (content?.length ?? 0) > 500_000)
+      throw new Error('RSS_ITEM_LIMIT');
     const author = authorName(item.creator) ?? authorName(item.author);
     return {
-      externalId,
+      externalId:
+        externalId.length <= MAX_EXTERNAL_ID_LENGTH
+          ? externalId
+          : `rss:sha256:${createHash('sha256').update(externalId).digest('hex')}`,
       ...(title ? { title } : {}),
       ...(url ? { url } : {}),
       ...(publishedAt ? { publishedAt } : {}),
@@ -94,5 +102,7 @@ export async function parseFeed(
       },
     };
   });
-  return itemsSchema.parse(items);
+  const result = itemsSchema.safeParse(items);
+  if (!result.success) throw new Error('RSS_ITEM_INVALID');
+  return result.data;
 }

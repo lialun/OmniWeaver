@@ -1,241 +1,316 @@
-import { isBuiltin } from 'node:module';
 import { createHash } from 'node:crypto';
-import { dirname, resolve } from 'node:path';
-import ts from 'typescript';
-import { build, transform } from 'esbuild';
-import type { PreparedCode, CompileContract } from './contracts.ts';
-import { CompilationError } from './contracts.ts';
+import { fork, type ChildProcess } from 'node:child_process';
+import {
+  CompilationError,
+  compilerLimits,
+  type CompileContract,
+  type PreparedCode,
+} from './contracts.ts';
+import { compilerIdentity, diskCompilation } from './compiler-cache.ts';
+import type { CompilerInput } from './compiler-code.ts';
+export type CompilerRequest =
+  CompilerInput | { source: string; includeTypes: boolean };
+type Result = PreparedCode | string[];
 
-const libDirectory = dirname(ts.getDefaultLibFilePath({}));
+type CompileOptions = {
+  maxSourceBytes?: number;
+  dependencies?: Record<string, string>;
+  modules?: Record<string, string>;
+  signal?: AbortSignal;
+};
+export type CompilerReply =
+  | { kind: 'prepared'; prepared: Result }
+  | { kind: 'diagnostic'; message: string }
+  | { kind: 'memory' }
+  | { kind: 'unavailable' };
+type Job = {
+  promise: Promise<Result>;
+  abort: AbortController;
+  users: number;
+};
+
+const cacheEntries = 1024;
+const cacheBudget = 8 * 1024 * 1024;
+const preparedCache = new Map<string, { prepared: Result; bytes: number }>();
+const compiling = new Map<string, Job>();
+const live = new Set<ChildProcess>();
+const idle = new Map<ChildProcess, ReturnType<typeof setTimeout>>();
+let changed = Promise.withResolvers<void>();
+function notify() {
+  const previous = changed;
+  changed = Promise.withResolvers<void>();
+  previous.resolve();
+}
+function createCompiler() {
+  const worker = fork(new URL('./compiler-process.ts', import.meta.url), [], {
+    env: {},
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    serialization: 'advanced',
+  });
+  live.add(worker);
+  worker.on('error', () => {
+    if (idle.has(worker)) {
+      clearTimeout(idle.get(worker));
+      idle.delete(worker);
+      void terminate(worker);
+    }
+  });
+  worker.once('close', () => {
+    clearTimeout(idle.get(worker));
+    idle.delete(worker);
+    live.delete(worker);
+    notify();
+  });
+  return worker;
+}
+function available(worker: ChildProcess) {
+  return (
+    worker.connected &&
+    !worker.killed &&
+    worker.exitCode === null &&
+    worker.signalCode === null
+  );
+}
+async function terminate(worker: ChildProcess) {
+  if (!live.has(worker)) return;
+  worker.ref();
+  const closed = new Promise<void>((resolve) =>
+    worker.once('close', () => resolve()),
+  );
+  if (worker.pid && worker.exitCode === null && worker.signalCode === null)
+    worker.kill('SIGKILL');
+  await closed;
+}
+async function acquire(signal: AbortSignal): Promise<ChildProcess> {
+  while (true) {
+    if (signal.aborted) throw cancelled();
+    for (const [worker, timer] of idle) {
+      idle.delete(worker);
+      clearTimeout(timer);
+      if (!available(worker)) {
+        void terminate(worker);
+        continue;
+      }
+      worker.ref();
+      worker.channel?.ref();
+      return worker;
+    }
+    if (live.size < compilerLimits.maxConcurrent) return createCompiler();
+    await wait(changed.promise, signal);
+  }
+}
+function release(worker: ChildProcess) {
+  const timer = setTimeout(() => {
+    idle.delete(worker);
+    void terminate(worker);
+  }, 1000);
+  timer.unref();
+  idle.set(worker, timer);
+  worker.channel?.unref();
+  worker.unref();
+  notify();
+}
+let cacheBytes = 0;
+const cancelled = () => new CompilationError('EXECUTION_CANCELLED');
+const unavailable = () =>
+  new CompilationError(
+    'SANDBOX_PREPARATION_FAILED: Compiler preparation unavailable.',
+  );
+
+async function wait<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) throw cancelled();
+  let abort: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      abort = () => reject(cancelled());
+      signal.addEventListener('abort', abort, { once: true });
+      promise.then(resolve, reject);
+    });
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort);
+  }
+}
+
+/** Fixed trusted compiler code, never evaluation of the supplied program. */
+async function prepare(
+  input: CompilerRequest,
+  owner: AbortSignal,
+): Promise<Result> {
+  const deadline = AbortSignal.timeout(compilerLimits.timeoutMs);
+  const signal = AbortSignal.any([owner, deadline]);
+  let worker: ChildProcess | undefined;
+  let abort: (() => void) | undefined;
+  let receive: ((reply: CompilerReply) => void) | undefined;
+  let fail: ((error: Error) => void) | undefined;
+  let exit: (() => void) | undefined;
+  let healthy = false;
+  try {
+    worker = await acquire(signal);
+    if (signal.aborted)
+      throw owner.aborted
+        ? cancelled()
+        : new CompilationError('EXECUTION_LIMIT');
+    const current = worker;
+    return await new Promise<Result>((resolve, reject) => {
+      abort = () =>
+        reject(
+          owner.aborted
+            ? cancelled()
+            : new CompilationError(
+                'TYPE_ERROR: Compilation time budget exceeded.',
+              ),
+        );
+      signal.addEventListener('abort', abort, { once: true });
+      receive = (reply) => {
+        healthy = reply.kind === 'prepared' || reply.kind === 'diagnostic';
+        if (reply.kind === 'prepared') resolve(reply.prepared);
+        else if (reply.kind === 'diagnostic')
+          reject(new CompilationError(reply.message));
+        else if (reply.kind === 'memory')
+          reject(
+            new CompilationError(
+              'TYPE_ERROR: Compilation memory budget exceeded.',
+            ),
+          );
+        else reject(unavailable());
+      };
+      fail = () => reject(unavailable());
+      exit = () => reject(unavailable());
+      current.once('message', receive);
+      current.once('error', fail);
+      current.once('close', exit);
+      current.send(input, (error) => {
+        if (error) reject(unavailable());
+      });
+    });
+  } catch (error) {
+    if (owner.aborted) throw cancelled();
+    if (deadline.aborted && !worker)
+      throw new CompilationError('EXECUTION_LIMIT');
+    if (error instanceof CompilationError) throw error;
+    throw unavailable();
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort);
+    if (worker) {
+      if (receive) worker.off('message', receive);
+      if (fail) worker.off('error', fail);
+      if (exit) worker.off('close', exit);
+      if (healthy && !signal.aborted && available(worker)) release(worker);
+      else await terminate(worker);
+    }
+  }
+}
 
 export async function compile(
   source: string,
   contract: CompileContract,
-  options: {
-    maxSourceBytes?: number;
-    dependencies?: Record<string, string>;
-    /** Trusted caller supplies dynamic modules; imports remain isolated from host files. */
-    modules?: Record<string, string>;
-  } = {},
+  options: CompileOptions = {},
 ): Promise<PreparedCode> {
-  const modulePath = '/contract-0.d.ts';
-  const modulePaths = new Map([[contract.moduleName, modulePath]]);
-  const maxSourceBytes = options.maxSourceBytes ?? 64 * 1024;
-  const modules = new Map(Object.entries(options.modules ?? {}));
+  if (options.signal?.aborted) throw cancelled();
+  const modules = Object.entries(options.modules ?? {});
   if (
     Buffer.byteLength(source) +
-      [...modules.values()].reduce(
-        (sum, text) => sum + Buffer.byteLength(text),
-        0,
-      ) >
-    maxSourceBytes
+      modules.reduce((sum, [, text]) => sum + Buffer.byteLength(text), 0) >
+    (options.maxSourceBytes ?? 64 * 1024)
   )
-    throw new Error('SOURCE_LIMIT');
-  const ast = ts.createSourceFile(
-    '/entry.ts',
-    source,
-    ts.ScriptTarget.ES2023,
-    true,
-  );
-  const dependencies = { ...options.dependencies };
-  for (const [name, version] of Object.entries(dependencies)) {
-    if (
-      !/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(name) ||
-      !version ||
-      version.length > 200
+    throw new CompilationError('SOURCE_LIMIT');
+  if (
+    [contract.moduleName, './entry.js', 'omniweaver-entry'].some((name) =>
+      modules.some(([key]) => key === name),
     )
-      throw new Error('DEPENDENCY_INVALID');
-  }
-  let native = Object.keys(dependencies).length > 0;
-  function imported(name: string) {
-    if (modules.has(name)) return;
-    native = true;
-    if (
-      isBuiltin(name) ||
-      name.startsWith('.') ||
-      name.startsWith('/') ||
-      name.startsWith('file:')
-    )
-      return;
-    if (name.includes(':')) throw new Error('DEPENDENCY_INVALID');
-    const root = name.startsWith('@')
-      ? name.split('/').slice(0, 2).join('/')
-      : name.split('/')[0];
-    if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/.test(root))
-      throw new Error('DEPENDENCY_INVALID');
-    dependencies[root] ??= 'latest';
-  }
-  function visit(node: ts.Node): void {
-    if (
-      ts.isImportDeclaration(node) &&
-      !node.importClause?.isTypeOnly &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    )
-      imported(node.moduleSpecifier.text);
-    if (
-      ts.isExportDeclaration(node) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    )
-      imported(node.moduleSpecifier.text);
-    if (
-      ts.isCallExpression(node) &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) &&
-          node.expression.text === 'require')) &&
-      node.arguments[0] &&
-      ts.isStringLiteral(node.arguments[0])
-    )
-      imported(node.arguments[0].text);
-    if (
-      ts.isIdentifier(node) &&
-      [
-        'process',
-        'Buffer',
-        'fetch',
-        'require',
-        '__dirname',
-        '__filename',
-      ].includes(node.text)
-    )
-      native = true;
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  for (const [name, text] of modules) {
-    const path = `/dynamic-${modulePaths.size}.ts`;
-    modulePaths.set(name, path);
-    visit(ts.createSourceFile(path, text, ts.ScriptTarget.ES2023, true));
-  }
-
-  const virtual = new Map<string, string>([
-    ['/entry.ts', source],
-    ['/check.ts', contract.entryCheck],
-    [
-      '/node-globals.d.ts',
-      `declare const process: any, Buffer: any, require: any, module: any, exports: any, __dirname: string, __filename: string, global: any; type Buffer = Uint8Array; declare const fetch: any, URL: any, URLSearchParams: any, Headers: any, Request: any, Response: any, AbortController: any, AbortSignal: any, TextEncoder: any, TextDecoder: any, WebSocket: any, console: any; declare function setTimeout(...args: any[]): any; declare function clearTimeout(...args: any[]): void; declare function setInterval(...args: any[]): any; declare function clearInterval(...args: any[]): void; declare function queueMicrotask(callback: () => void): void;`,
-    ],
-    [modulePath, contract.declarations],
-  ]);
-  const compilerOptions: ts.CompilerOptions = {
-    target: ts.ScriptTarget.ES2023,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    strict: true,
-    noEmit: true,
-    types: [],
-    lib: ['lib.es2023.d.ts'],
-    skipLibCheck: true,
-  };
-  for (const [name, text] of modules) virtual.set(modulePaths.get(name)!, text);
-  const host = ts.createCompilerHost(compilerOptions);
-  const originalRead = host.readFile.bind(host);
-  const allowedLibrary = (path: string) =>
-    dirname(resolve(path)) === libDirectory &&
-    /^lib\.[\w.]+\.d\.ts$/.test(path.split(/[\\/]/).at(-1) ?? '');
-  host.readFile = (path) =>
-    virtual.get(path) ??
-    (allowedLibrary(path) ? originalRead(path) : undefined);
-  host.fileExists = (path) =>
-    virtual.has(path) || (allowedLibrary(path) && ts.sys.fileExists(path));
-  host.getSourceFile = (path, languageVersion) => {
-    const text = host.readFile(path);
-    return text === undefined
-      ? undefined
-      : ts.createSourceFile(path, text, languageVersion, true);
-  };
-  host.resolveModuleNames = (names) =>
-    names.map((name) => {
-      const resolvedFileName =
-        modulePaths.get(name) ??
-        (name === './entry.js' ? '/entry.ts' : undefined);
-      return resolvedFileName
-        ? {
-            resolvedFileName,
-            extension: resolvedFileName.endsWith('.d.ts')
-              ? ts.Extension.Dts
-              : ts.Extension.Ts,
-          }
-        : undefined;
-    });
-  const program = ts.createProgram(
-    ['/node-globals.d.ts', '/check.ts', '/entry.ts'],
-    compilerOptions,
-    host,
-  );
-  const diagnostics = ts
-    .getPreEmitDiagnostics(program)
-    .filter(
-      (diagnostic) => !(native && [2307, 2503].includes(diagnostic.code)),
-    );
-  if (diagnostics.length) {
+  )
     throw new CompilationError(
-      diagnostics
-        .slice(0, 8)
-        .map((d) => {
-          const position = d.file?.getLineAndCharacterOfPosition(d.start ?? 0);
-          return `TYPE_ERROR${position ? `:${position.line + 1}:${position.character + 1}` : ''}: ${ts.flattenDiagnosticMessageText(
-            d.messageText,
-            '\n',
-          )}`;
-        })
-        .join('\n'),
+      'TYPE_ERROR: A dynamic module cannot replace the trusted contract or entry module',
     );
-  }
-
-  const code = modules.size
-    ? (
-        await build({
-          entryPoints: ['omniweaver-entry'],
-          bundle: true,
-          write: false,
-          format: 'esm',
-          platform: 'node',
-          target: 'es2022',
-          logLevel: 'silent',
-          plugins: [
-            {
-              name: 'dynamic-modules',
-              setup(builder) {
-                builder.onResolve({ filter: /.*/ }, ({ path, importer }) => {
-                  if (!importer && path === 'omniweaver-entry')
-                    return { path, namespace: 'dynamic' };
-                  if (modules.has(path)) return { path, namespace: 'dynamic' };
-                  // Never resolve dependencies or relative imports against the host filesystem.
-                  return { path, external: true };
-                });
-                builder.onLoad(
-                  { filter: /.*/, namespace: 'dynamic' },
-                  ({ path }) => ({
-                    contents:
-                      path === 'omniweaver-entry' ? source : modules.get(path)!,
-                    loader: 'ts',
-                  }),
-                );
-              },
-            },
-          ],
-        })
-      ).outputFiles![0]!.text
-    : (
-        await transform(source, {
-          loader: 'ts',
-          format: 'esm',
-          target: 'es2022',
-          sourcemap: false,
-          sourcefile: 'entry.ts',
-        })
-      ).code;
-  return {
-    code,
-    dependencies,
-    hash: createHash('sha256')
-      .update(code)
-      .update(
-        Object.keys(dependencies).length
-          ? JSON.stringify(Object.entries(dependencies).sort())
-          : '',
-      )
-      .digest('hex'),
+  const input: CompilerInput = {
+    source,
+    contract: { ...contract },
+    dependencies: { ...options.dependencies },
+    modules,
   };
+  const result = await request(input, options.signal);
+  if (Array.isArray(result)) throw unavailable();
+  return result;
+}
+
+export async function moduleImports(
+  source: string,
+  options: { includeTypes?: boolean; signal?: AbortSignal } = {},
+): Promise<string[]> {
+  if (options.signal?.aborted) throw cancelled();
+  const result = await request(
+    { source, includeTypes: !!options.includeTypes },
+    options.signal,
+  );
+  if (!Array.isArray(result)) throw unavailable();
+  return result;
+}
+
+async function request(
+  input: CompilerRequest,
+  signal?: AbortSignal,
+): Promise<Result> {
+  const key = createHash('sha256')
+    .update(compilerIdentity())
+    .update(JSON.stringify(input))
+    .digest('hex');
+  const cached = preparedCache.get(key);
+  if (cached) {
+    preparedCache.delete(key);
+    preparedCache.set(key, cached);
+    return structuredClone(cached.prepared);
+  }
+  let job = compiling.get(key);
+  if (!job) {
+    // Bound the shared in-flight map, including callers waiting for a compiler
+    // slot. Ordinary ingestion may prepare many different sources together.
+    if (compiling.size >= compilerLimits.maxInFlight)
+      throw new CompilationError('EXECUTION_LIMIT');
+    const abort = new AbortController();
+    const current: Job = { abort, users: 0, promise: undefined! };
+    const root = process.env.RUNTIME_DATA_DIR;
+    const build = () => prepare(input, abort.signal);
+    current.promise = (
+      root ? diskCompilation(root, key, build, abort.signal) : build()
+    )
+      .catch((error) => {
+        if (abort.signal.aborted) throw cancelled();
+        if (error instanceof CompilationError) throw error;
+        throw unavailable();
+      })
+      .then((prepared) => {
+        const bytes = 2 * JSON.stringify(prepared).length;
+        if (!abort.signal.aborted && bytes <= cacheBudget) {
+          while (
+            preparedCache.size >= cacheEntries ||
+            cacheBytes + bytes > cacheBudget
+          ) {
+            const oldest = preparedCache.keys().next().value!;
+            cacheBytes -= preparedCache.get(oldest)!.bytes;
+            preparedCache.delete(oldest);
+          }
+          preparedCache.set(key, { prepared, bytes });
+          cacheBytes += bytes;
+        }
+        return prepared;
+      })
+      .finally(() => {
+        if (compiling.get(key) === current) compiling.delete(key);
+      });
+    compiling.set(key, current);
+    job = current;
+  }
+  job.users++;
+  try {
+    return structuredClone(await wait(job.promise, signal));
+  } finally {
+    if (--job.users === 0) {
+      if (compiling.get(key) === job) compiling.delete(key);
+      job.abort.abort();
+      // The last owner cannot release an admitted worker before it has ended.
+      await job.promise.catch(() => {});
+    }
+  }
 }

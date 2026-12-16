@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { getQuickJS } from 'quickjs-emscripten';
+import { ExecutionError } from '../src/contracts.ts';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten';
 import type {
   HostMessage,
@@ -18,7 +19,7 @@ async function main(): Promise<void> {
   runtime.setMaxStackSize(256 * 1024);
   runtime.setInterruptHandler(() => Date.now() >= input.deadline);
   runtime.setModuleLoader(() => {
-    throw new Error('IMPORT_DENIED');
+    throw new ExecutionError('IMPORT_DENIED');
   });
   const vm = runtime.newContext();
   const pending = new Map<number, QuickJSDeferredPromise>();
@@ -47,13 +48,13 @@ async function main(): Promise<void> {
         Date.now() >= input.deadline
           ? 'SANDBOX_TIMEOUT'
           : message
-            ? /^(?:COLLECTOR_ERROR:[A-Z][A-Z0-9_]{2,}:|[A-Z][A-Z0-9_]{2,}$)/.test(
+            ? /^(?:COLLECTOR_ERROR:[A-Z][A-Z0-9_]{2,}:|[A-Z][A-Z0-9_]{2,}(?::|$))/.test(
                 message,
               )
               ? message.slice(0, 1000)
               : `SANDBOX_EXECUTION_FAILED: ${message.slice(0, 1000)}`
             : 'SANDBOX_EXECUTION_FAILED';
-      throw new Error(failure);
+      throw new ExecutionError(failure);
     }
     handles.push(result.value);
     return result.value;
@@ -68,7 +69,7 @@ async function main(): Promise<void> {
       if (result.error) {
         result.error.dispose();
         rejectPump(
-          new Error(
+          new ExecutionError(
             Date.now() >= input.deadline
               ? 'SANDBOX_TIMEOUT'
               : 'SANDBOX_EXECUTION_FAILED',
@@ -152,7 +153,7 @@ async function main(): Promise<void> {
     );
     const entry = vm.getProp(exports, 'default');
     handles.push(entry);
-    if (vm.typeof(entry) !== 'function') throw new Error('ENTRY_INVALID');
+    if (vm.typeof(entry) !== 'function') throw new ExecutionError('ENTRY_INVALID');
     const promise = take(vm.callFunction(entry, vm.undefined, ctx));
     const settled = vm.resolvePromise(promise);
     pump();
@@ -172,16 +173,13 @@ async function main(): Promise<void> {
 main()
   .then(() => port.close())
   .catch((error) => {
-    // Guest messages already carry a stable code (or a classified wrapper);
-    // internal platform errors collapse to one generic code.
-    const message = error instanceof Error ? error.message : '';
+    // Guest diagnostics are marked at extraction. Host exceptions cannot gain
+    // public provenance by resembling a guest code.
     send({
       type: 'error',
       message:
-        /^(?:SANDBOX_[A-Z_]+|ENTRY_INVALID|COLLECTOR_ERROR:[A-Z][A-Z0-9_]{2,}:[\s\S]*|[A-Z][A-Z0-9_]{2,}(?::[\s\S]*)?)$/.test(
-          message,
-        )
-          ? message.slice(0, 1000)
+        error instanceof ExecutionError
+          ? error.message.slice(0, 1000)
           : 'SANDBOX_EXECUTION_FAILED',
     });
     port.close();

@@ -10,7 +10,6 @@ import { rssTemplate } from '@omniweaver/collector-sdk/guest';
 import { setup } from './helpers.ts';
 import { createSourceService } from '../src/source/service.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
-import type { RepairService } from '../src/repair/service.ts';
 import { createHttpBroker } from '@omniweaver/collector-sdk/host';
 import type { HttpRequester } from '@omniweaver/collector-sdk/host';
 import { createSiteIcons as createPersistentIcons } from '../src/site/icon.ts';
@@ -362,23 +361,9 @@ test('display only reads local files; manual and scheduled runs acquire missing 
     },
     directory,
   );
-  const repair: RepairService = {
-    close: async () => {},
-    list: async () => [],
-    get: async () => undefined,
-    pruneExpiredSnapshots: () => {},
-    maybeRepair: async () => {},
-    start: async () => {
-      throw new Error('Not used');
-    },
-    repair: async () => {
-      throw new Error('Not used');
-    },
-  };
   const service = createSourceService({
     engine: app.engine,
     locks: createLockManager(),
-    repair,
     collectIcon: icons.collect,
   });
   const saved = await service.create({
@@ -403,7 +388,7 @@ test('display only reads local files; manual and scheduled runs acquire missing 
   assert.equal(await icons.get(saved), undefined);
   assert.equal(requests, previous); // Even after the wait, display remains local-only.
   await app.db.query(
-    "UPDATE sources SET next_run_at=clock_timestamp()-interval '1 minute' WHERE id=$1",
+    "UPDATE sources SET next_run_at=clock_timestamp()-interval '1 minute',last_poll_started_at=clock_timestamp()-interval '1 day' WHERE id=$1",
     [saved.id],
   );
   let resolveFinished!: (run: CollectionRun) => void;
@@ -430,7 +415,6 @@ test('display only reads local files; manual and scheduled runs acquire missing 
     const failingStore = createSourceService({
       engine: app.engine,
       locks: createLockManager(),
-      repair,
       collectIcon: async () => {
         throw new Error('Disk unavailable');
       },
@@ -439,4 +423,89 @@ test('display only reads local files; manual and scheduled runs acquire missing 
   } finally {
     await scheduler.stop();
   }
+});
+
+test('icon shutdown drains active discovery and prevents queued sources from starting',async()=>{
+  const directory=mkdtempSync(join(tmpdir(),'ow-icon-lifecycle-'));directories.add(directory);
+  const ready=Promise.withResolvers<void>();const release=Promise.withResolvers<void>();let requests=0;
+  const icons=createPersistentIcons(async()=>async(_url,_options,signal)=>{
+    if(++requests===4)ready.resolve();
+    return new Promise<never>((_resolve,reject)=>{
+      const abort=()=>reject(Error('Fixture icon stopped'));
+      signal?.addEventListener('abort',abort,{once:true});
+      if(signal?.aborted)abort();
+      release.promise.then(abort);
+    });
+  },directory) as ReturnType<typeof createPersistentIcons>&{close?:()=>Promise<void>};
+  const pending=Array.from({length:6},(_,index)=>icons.collect({url:`https://fixture-${index}.example/feed`,useProxy:false}));
+  try{
+    await ready.promise;
+    await icons.close?.();
+    const stopped=await Promise.race([Promise.all(pending).then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),300))]);
+    assert.equal(stopped,true,'four active icons and two waiting callers must settle at shutdown');
+    assert.equal(requests,4,'waiting sources must not start another discovery');
+    assert.equal(await icons.collect({url:'https://late.example/feed',useProxy:false}),undefined);
+    assert.equal(requests,4);
+  }finally{release.resolve();await Promise.allSettled(pending);await icons.close?.();}
+});
+
+test('scheduled icons release the collection slot, coalesce waiting URLs and close with the service', async (t) => {
+  const app = await setup();
+  const directory = mkdtempSync(join(tmpdir(), 'ow-icon-enrich-'));
+  directories.add(directory);
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const all = Promise.withResolvers<void>();
+  let active = 0,
+    peak = 0;
+  const seen = new Set<string>();
+  const icons = createPersistentIcons(
+    async () => async (url) => {
+      if (url.endsWith('/icon.png')) return response(url, png, 'image/png');
+      seen.add(url);
+      active++;
+      peak = Math.max(peak, active);
+      if (active === 4) started.resolve();
+      if (seen.size === 6) all.resolve();
+      try {
+        await release.promise;
+        return response(url, '<link rel="icon" href="/icon.png">', 'text/html');
+      } finally {
+        active--;
+      }
+    },
+    directory,
+  );
+  t.after(async () => {
+    release.resolve();
+    await icons.close();
+    await app.db.close();
+  });
+  const service = createSourceService({
+    engine: app.engine,
+    locks: createLockManager(),
+    maxConcurrentRuns: 1,
+    collectIcon: icons.schedule,
+  });
+  const saved = await service.create({
+    name: 'icon',
+    url: source.url,
+    type: 'rss',
+    code: rssTemplate,
+    enabled: false,
+  });
+  for (let i = 0; i < 4; i++)
+    icons.schedule({ url: 'https://example.com/entry' + i, useProxy: false });
+  await started.promise;
+  assert.equal((await service.run(saved.id)).status, 'succeeded');
+  assert.equal((await service.run(saved.id)).status, 'succeeded');
+  for (let i = 0; i < 10; i++)
+    icons.schedule({ url: 'https://example.com/next', useProxy: false });
+  assert.equal(active, 4);
+  release.resolve();
+  await all.promise;
+  await icons.close();
+  assert.equal(peak, 4);
+  assert.equal(active, 0);
+  assert.equal(seen.size, 6);
 });

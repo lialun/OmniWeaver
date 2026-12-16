@@ -23,6 +23,39 @@ const call = (
   args: JsonValue[],
 ) => capabilities[name](args, signal());
 
+test('credential site boundaries respect public and private suffixes and HTTPS', async () => {
+  for (const [sourceUrl, destination, authorized] of [
+    ['https://publisher.co.uk/', 'https://unrelated.co.uk/file', false],
+    ['https://publisher.github.io/', 'https://unrelated.github.io/file', false],
+    ['https://publisher.co.uk/', 'https://co.uk/file', false],
+    ['https://publisher.co.uk/', 'https://api.publisher.co.uk/file', true],
+    ['https://news.publisher.co.uk/', 'https://api.publisher.co.uk/file', true],
+    ['https://publisher.example/', 'http://publisher.example/file', false],
+  ] as const) {
+    let lookups = 0;
+    const capabilities = createCollectorCapabilities({
+      sourceUrl,
+      secrets: async () => {
+        lookups++;
+        return 'fixture-only';
+      },
+      request: async (url) => ({
+        url,
+        status: 200,
+        headers: {},
+        setCookies: [],
+        body: Buffer.from('ok'),
+      }),
+    });
+    const result = call(capabilities, 'http.request', [
+      { url: destination, credential: { name: 'account' } },
+    ]);
+    if (authorized) await result;
+    else await assert.rejects(result, /CREDENTIAL_UNAUTHORIZED_ORIGIN/);
+    assert.equal(lookups, authorized ? 1 : 0);
+  }
+});
+
 test('managed account cookies take precedence over stale source response cookies', async () => {
   const jar = createCookieJar();
   await jar.setCookie('sid=stale-test-only; Path=/', 'https://example.com');
@@ -113,6 +146,43 @@ test('browser Cookie injection is optional while explicit HTTP credentials are r
     ]),
     /SOURCE_AUTH_REQUIRED/,
   );
+});
+
+test('collector browser capabilities reject auth-only and undeclared commands at the host boundary', async () => {
+  const actions: string[] = [];
+  const capabilities = createCollectorCapabilities({
+    browserRuntime: {
+      createScope: () => ({
+        command: async (action) => {
+          actions.push(action);
+          return null;
+        },
+        close: async () => {},
+      }),
+      close: async () => {},
+    },
+  });
+  for (const action of [
+    'cookies',
+    'evaluateWithInput',
+    'dialog',
+    'tabs',
+    'console',
+    'goBack',
+    'selectOption',
+  ]) {
+    await assert.rejects(
+      call(capabilities, 'browser.command', [action, 'fixture', {}]),
+      /INVALID_BROWSER_ARGUMENT/,
+    );
+  }
+  assert.deepEqual(actions, []);
+  await call(capabilities, 'browser.command', [
+    'evaluate',
+    'fixture',
+    { expression: '1' },
+  ]);
+  assert.deepEqual(actions, ['evaluate']);
 });
 
 test('http.request supports POST JSON, custom headers, cookies and text decoding', async () => {
@@ -339,6 +409,66 @@ test('concurrent byte writes reserve quota and release it after a failed store w
   release(); await first; fail = false;
   await call(caps, 'assets.put', input);
 });
+
+for (const second of ['assets.download', 'assets.put'] as const)
+  test(`buffered asset downloads reserve shared quota before a concurrent ${second}`, async () => {
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const caps = createCollectorCapabilities({
+      maxAssetTotalBytes: 3,
+      request: async (url) => ({
+        url,
+        status: 200,
+        headers: {},
+        setCookies: [],
+        body: Buffer.from('abc'),
+      }),
+      assets: {
+        get: async () => undefined,
+        save: async ({ bytes }) => {
+          entered();
+          await gate;
+          return {
+            assetId: 'a'.repeat(64),
+            sha256: 'a'.repeat(64),
+            bytes: bytes.length,
+            contentType: 'application/octet-stream',
+            sourceId: null,
+            sourceUrl: '',
+            createdAt: '',
+            storagePath: '',
+          };
+        },
+      },
+    });
+    const first = call(caps, 'assets.download', ['https://files.example/one']);
+    try {
+      await ready;
+      const other = call(
+        caps,
+        second,
+        second === 'assets.put'
+          ? [{ base64: 'YWJj', contentType: 'application/octet-stream' }]
+          : ['https://files.example/two'],
+      );
+      const settled = Promise.allSettled([first, other]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      const results = await settled;
+      assert.equal(results[0].status, 'fulfilled');
+      assert.equal(results[1].status, 'rejected');
+      if (results[1].status === 'rejected')
+        assert.match(results[1].reason.message, /ASSET_QUOTA_EXCEEDED/);
+    } finally {
+      release();
+      await first.catch(() => {});
+    }
+  });
 
 test('authenticated assets use host credentials, reject unauthorized destinations and retain quotas', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'omniweaver-private-assets-'));

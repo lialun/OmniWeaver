@@ -17,6 +17,19 @@ export interface CompileContract {
 export class CompilationError extends Error {
   override name = 'CompilationError';
 }
+/** Bounds for fixed trusted compilation, separate from guest execution. */
+export const compilerLimits = Object.freeze({
+  timeoutMs: 30_000,
+  maxConcurrent: process.env.LOW_MEMORY_MODE === 'true' ? 1 : 2,
+  maxInFlight: 128,
+  maxOldGenerationSizeMb: 256,
+  maxYoungGenerationSizeMb: 16,
+  stackSizeMb: 4,
+} as const);
+/** Guest diagnostics or deliberately sanitized runtime failures; safe to publish.
+ * Never wrap an arbitrary host exception's message in this class.
+ */
+export class ExecutionError extends Error {}
 export interface RuntimeLimits {
   timeoutMs: number;
   memoryBytes: number;
@@ -43,6 +56,9 @@ export type Capability = (
 ) => Promise<JsonValue>;
 /** Only this explicitly marked error is safe to send to the guest. */
 export class CapabilityError extends Error {}
+/** Trusted host transitions; no guest input, command output or filesystem paths. */
+export type ExecutionPhase =
+  'capacity' | 'image' | 'control' | 'artifact' | 'workspace' | 'execute' | 'cleanup';
 export interface ExecuteOptions {
   prepared: PreparedCode;
   /** Opaque persistent directory identity; omission gives a disposable workspace. */
@@ -61,6 +77,8 @@ export interface ExecuteOptions {
   signal?: AbortSignal;
   /** Wait for a slot before entering the sandbox when the caller owns an abort deadline. */
   waitForCapacity?: boolean;
+  /** Synchronous host observer. Diagnostic failure must not affect execution or cleanup. */
+  onPhase?: (phase: ExecutionPhase) => void;
 }
 export interface WorkerInput {
   code: string;

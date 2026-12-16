@@ -49,7 +49,7 @@ test('QR login keeps the code image visible while the session is validating', as
   let polls = 0;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -197,7 +197,7 @@ test('opening a completed login link shows confirmation without opening the dial
       sessionRequests.push(route.request().method());
       return route.fulfill({ json: completed });
     }
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return route.fulfill({ json: { sources: [], serverTime: now } });
     if (path === '/api/auth/sites')
       return route.fulfill({ json: { items: [] } });
@@ -222,7 +222,7 @@ test('an unavailable login link returns to account settings with restart guidanc
         status: 404,
         json: { error: 'LOGIN_SESSION_UNAVAILABLE' },
       });
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return route.fulfill({ json: { sources: [], serverTime: now } });
     if (path === '/api/auth/sites')
       return route.fulfill({ json: { items: [] } });
@@ -264,7 +264,7 @@ async function mockForm(page: import('@playwright/test').Page) {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     let body: unknown = {};
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       body = { sources: [], serverTime: now };
     else if (url.pathname === '/api/auth/sites')
       body = {
@@ -632,7 +632,7 @@ test('an existing login is visible and can be stopped before restarting, includi
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     const json = (value: unknown) => route.fulfill({ json: value });
-    if (path === '/api/overview') return json({ sources: [], serverTime: now });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return json({ sources: [], serverTime: now });
     if (path === '/api/settings') return json({ language: 'zh' });
     if (path === '/api/auth/sites')
       return json({
@@ -696,6 +696,7 @@ test('an existing login is visible and can be stopped before restarting, includi
     name: '停止并重新登录',
     exact: true,
   });
+  await page.getByText('登录遇到问题？', { exact: true }).click();
   await restart.click();
   await expect(page.locator('#login-error')).toHaveText('暂时无法停止，请重试');
   expect(starts).toBe(1);

@@ -1,7 +1,8 @@
+import { createSecretMask, textPrefix } from '@omniweaver/runtime';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { CookieJar } from 'tough-cookie';
+import { CookieJar, getPublicSuffix } from 'tough-cookie';
 import { createHttpBroker, decodeText } from './http.ts';
 import type {
   HttpRequester,
@@ -18,6 +19,8 @@ import {
   MAX_MEDIA_ASSET_BYTES,
   MAX_ASSET_PUT_BYTES,
   MEDIA_STORAGE_LOW,
+  rasterContentType,
+  readRasterStream,
   type AssetStore,
   type StoredAsset,
 } from './assets.ts';
@@ -111,6 +114,9 @@ const fetchOptions = z
 const rssOptions = fetchOptions.extend({
   limit: z.number().int().min(1).max(1000).optional(),
 });
+const articleOptions = fetchOptions.extend({
+  requirePublicFullText: z.boolean().optional(),
+});
 const credentialOptions = z
   .object({
     name: secretNameSchema,
@@ -142,6 +148,7 @@ const assetOptions = z
     credential: credentialOptions.optional(),
     maxBytes: z.number().int().min(1).max(MAX_MEDIA_ASSET_BYTES).optional(),
     timeoutMs: z.number().int().min(1).max(300_000).optional(),
+    expectedMediaType: z.enum(['image', 'audio', 'video']).optional(),
   })
   .strict();
 
@@ -188,6 +195,8 @@ export interface CollectorCapabilityOptions {
   maxAssetTotalBytes?: number;
   /** Host run-log sink. Guest code calls ctx.log(...). */
   log?: (message: string) => void;
+  /** Trusted owner also protects terminal diagnostics with each actually used value. */
+  onSecret?: (value: string) => void;
   /** Shared browser runtime; created once by the server. */
   browserRuntime?: BrowserRuntime;
   /** Browser selected on the source, applied to each collection session. */
@@ -233,6 +242,34 @@ export function createCollectorCapabilities(
         }));
   const jar = options.cookieJar;
   const sourceId = options.sourceId;
+  const usedSecrets = new Set<string>();
+  let mask = createSecretMask(usedSecrets);
+  let maskChanged = false;
+  function rememberSecret(value: string | undefined) {
+    if (!value || usedSecrets.has(value)) return;
+    usedSecrets.add(value);
+    options.onSecret?.(value);
+    // log also serializes objects; their escaped strings/keys are known echoes.
+    const encoded = JSON.stringify(value).slice(1, -1);
+    usedSecrets.add(encoded);
+    if (encoded !== value) options.onSecret?.(encoded);
+    maskChanged = true;
+  }
+  function rememberCookies(header: string) {
+    rememberSecret(header);
+    for (const part of header.split(';')) {
+      const equals = part.indexOf('=');
+      if (equals >= 0) rememberSecret(part.slice(equals + 1).trim());
+    }
+  }
+  rememberSecret(proxy?.password);
+  if (proxy?.password)
+    rememberSecret(Buffer.from(`${proxy.username ?? ''}:${proxy.password}`).toString('base64'));
+  const readSecret: NonNullable<CollectorCapabilityOptions['secrets']> = async (...args) => {
+    const value = await options.secrets?.(...args);
+    rememberSecret(value);
+    return value;
+  };
   const browserScope = options.browserRuntime?.createScope({
     sourceId,
     provider: options.browserProvider,
@@ -242,14 +279,18 @@ export function createCollectorCapabilities(
     ...(proxy ? { proxy } : {}),
     cookies: options.secrets
       ? async () => {
-          const raw = await options.secrets!(
+          const raw = await readSecret(
             'browser_cookies',
             options.sourceUrl,
             { optional: true },
           );
           if (!raw) return [];
           try {
-            return JSON.parse(raw);
+            const cookies = JSON.parse(raw);
+            if (Array.isArray(cookies))
+              for (const cookie of cookies)
+                if (typeof cookie?.value === 'string') rememberSecret(cookie.value);
+            return cookies;
           } catch {
             throw new SdkError('BROWSER_SESSION_INVALID');
           }
@@ -275,6 +316,7 @@ export function createCollectorCapabilities(
       return headers;
     const cookie = await jar.getCookieString(url);
     if (!cookie) return headers;
+    rememberCookies(cookie);
     return {
       ...headers,
       cookie,
@@ -285,7 +327,8 @@ export function createCollectorCapabilities(
     if (!jar) return;
     for (const value of values) {
       try {
-        await jar.setCookie(value, url);
+        const cookie = await jar.setCookie(value, url);
+        rememberSecret(cookie?.value);
       } catch {
         // Malformed Set-Cookie values are ignored; a source must not crash the run.
       }
@@ -394,15 +437,24 @@ export function createCollectorCapabilities(
     } catch {
       throw new SdkError('CREDENTIAL_ORIGIN_MISMATCH');
     }
-    const sourceHost = source.hostname.replace(/^www\./, '');
-    const destinationHost = destination.hostname.replace(/^www\./, '');
+    const sourceHost = source.hostname;
+    const destinationHost = destination.hostname;
+    const sourceDomain = getPublicSuffix(sourceHost, {
+      allowSpecialUseDomain: true,
+      ignoreError: true,
+    });
+    const destinationDomain = getPublicSuffix(destinationHost, {
+      allowSpecialUseDomain: true,
+      ignoreError: true,
+    });
     const sameSite =
       destinationHost === sourceHost ||
-      destinationHost.endsWith(`.${sourceHost}`) ||
-      sourceHost.endsWith(`.${destinationHost}`) ||
-      destinationHost.split('.').slice(-2).join('.') ===
-        sourceHost.split('.').slice(-2).join('.');
-    if (!sameSite) throw new SdkError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
+      Boolean(sourceDomain && sourceDomain === destinationDomain);
+    if (
+      !sameSite ||
+      (source.protocol === 'https:' && destination.protocol !== 'https:')
+    )
+      throw new SdkError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
     const header = credential.header ?? 'authorization';
     if (
       [
@@ -415,7 +467,7 @@ export function createCollectorCapabilities(
       Object.keys(headers).some((name) => name.toLowerCase() === header)
     )
       throw new SdkError('INVALID_CREDENTIAL_ARGUMENT');
-    const secret = await options.secrets(
+    const secret = await readSecret(
       credential.name,
       url,
       header.toLowerCase() === 'cookie'
@@ -423,6 +475,7 @@ export function createCollectorCapabilities(
         : undefined,
     );
     if (secret === undefined) throw new SdkError('SECRET_NOT_FOUND');
+    if (header.toLowerCase() === 'cookie') rememberCookies(secret);
     return {
       ...headers,
       [header]: `${credential.prefix ?? 'Bearer '}${secret}`,
@@ -507,7 +560,7 @@ export function createCollectorCapabilities(
       const fetch =
         args[1] === undefined
           ? {}
-          : parse(fetchOptions, args[1], 'INVALID_HTTP_ARGUMENT');
+          : parse(articleOptions, args[1], 'INVALID_HTTP_ARGUMENT');
       const response = await perform(
         url,
         {
@@ -522,6 +575,7 @@ export function createCollectorCapabilities(
       const article = extractArticle(
         textFrom(response, fetch.encoding),
         response.url,
+        fetch.requirePublicFullText,
       );
       if (!article) throw new SdkError('ARTICLE_NOT_FOUND');
       return article as unknown as JsonValue;
@@ -530,7 +584,22 @@ export function createCollectorCapabilities(
     'browser.command': safe(async (args, signal) => {
       if (!browserScope) throw new SdkError('BROWSER_UNAVAILABLE');
       const action = parse(
-        z.string().min(1).max(32),
+        z.enum([
+          'open',
+          'goto',
+          'click',
+          'fill',
+          'press',
+          'scroll',
+          'waitFor',
+          'extract',
+          'evaluate',
+          'frameEvaluate',
+          'network',
+          'download',
+          'screenshot',
+          'close',
+        ]),
         args[0],
         'INVALID_BROWSER_ARGUMENT',
       );
@@ -570,30 +639,54 @@ export function createCollectorCapabilities(
     }),
     log: safe(async (args) => {
       if (options.log) {
-        const message = args
-          .map((value) =>
-            typeof value === 'string'
-              ? value
-              : (JSON.stringify(value) ?? String(value)),
-          )
-          .join(' ')
-          .slice(0, 4000);
+        if (maskChanged) {
+          mask = createSecretMask(usedSecrets);
+          maskChanged = false;
+        }
+        const message = textPrefix(
+          mask(args
+            .map((value) =>
+              typeof value === 'string'
+                ? value
+                : (JSON.stringify(value) ?? String(value)),
+            )
+            .join(' ')),
+          4000,
+        );
         options.log(message);
       }
       return null;
     }),
     'assets.download': safe(async (args, signal) => {
-      const url = parse(urlSchema, args[0], 'INVALID_URL_ARGUMENT');
+      // A media fragment selects a position in the reader, outside the HTTP request.
+      const url = parse(urlSchema, args[0], 'INVALID_URL_ARGUMENT').split('#', 1)[0];
       const input: AssetOptions =
         args[1] === undefined
           ? {}
           : parse(assetOptions, args[1], 'INVALID_ASSET_ARGUMENT');
       if (!options.assets) throw new SdkError('ASSETS_UNAVAILABLE');
+      const declaredType = (responseHeaders: Record<string, string>) =>
+        responseHeaders['content-type'] ?? 'application/octet-stream';
+      const canInspectRaster = (type: string) => input.expectedMediaType === 'image' &&
+        /^(application|binary)\/octet-stream$/i.test(type.split(';', 1)[0].trim());
+      const contentTypeOf = (type: string, bytes?: Buffer) => {
+        if (!input.expectedMediaType || type.trimStart().toLowerCase().startsWith(input.expectedMediaType + '/'))
+          return type;
+        if (bytes && canInspectRaster(type)) {
+          const raster = rasterContentType(bytes);
+          if (raster) return raster;
+        }
+        throw new SdkError('ASSET_UNEXPECTED_CONTENT_TYPE');
+      };
       const headers = await withCredential(
         url,
         input.credential,
         input.headers ?? {},
       );
+      const mediaAccept = input.expectedMediaType &&
+        !Object.keys(headers).some(name => name.toLowerCase() === 'accept')
+        ? { accept: `${input.expectedMediaType}/*`, ...headers }
+        : headers;
       let streamed: StoredAsset | undefined;
       const remaining = maxAssetTotalBytes - storedAssetBytes;
       if (remaining <= 0) throw new SdkError('ASSET_QUOTA_EXCEEDED');
@@ -605,7 +698,7 @@ export function createCollectorCapabilities(
         url,
         {
           method: 'GET',
-          headers,
+          headers: mediaAccept,
           sensitiveHeaders: input.credential ? [input.credential.header ?? 'authorization'] : undefined,
           binary: true,
           maxBytes,
@@ -616,9 +709,12 @@ export function createCollectorCapabilities(
               headers: responseHeaders,
               body,
             }) => {
+              const declared = declaredType(responseHeaders);
+              const raster = canInspectRaster(declared) ? await readRasterStream(body) : undefined;
+              const contentType = raster?.contentType ?? contentTypeOf(declared);
               let counted = 0;
               async function* bounded() {
-                for await (const chunk of body) {
+                for await (const chunk of raster?.body ?? body) {
                   const bytes = Buffer.from(chunk);
                   if (storedAssetBytes + bytes.length > maxAssetTotalBytes)
                     throw new SdkError('ASSET_QUOTA_EXCEEDED');
@@ -631,9 +727,7 @@ export function createCollectorCapabilities(
                 streamed = await options.assets!.saveStream!({
                   body: bounded(),
                   maxBytes,
-                  contentType:
-                    responseHeaders['content-type'] ??
-                    'application/octet-stream',
+                  contentType,
                   sourceId,
                   sourceUrl: target.href,
                 });
@@ -649,16 +743,25 @@ export function createCollectorCapabilities(
       assertOk(response);
       if (storedAssetBytes + response.body.length > maxAssetTotalBytes)
         throw new SdkError('ASSET_QUOTA_EXCEEDED');
-      const saved =
-        streamed ??
-        (await options.assets.save({
-          bytes: response.body,
-          contentType:
-            response.headers['content-type'] ?? 'application/octet-stream',
-          sourceId,
-          sourceUrl: response.url,
-        }));
-      if (!streamed) storedAssetBytes += saved.bytes;
+      let saved = streamed;
+      if (!saved) {
+        // Buffered requesters share the same reservation rule as assets.put.
+        storedAssetBytes += response.body.length;
+        try {
+          saved = await options.assets.save({
+            bytes: response.body,
+            contentType: contentTypeOf(
+              declaredType(response.headers),
+              response.body,
+            ),
+            sourceId,
+            sourceUrl: response.url,
+          });
+        } catch (error) {
+          storedAssetBytes -= response.body.length;
+          throw error;
+        }
+      }
       const result: AssetInfo = {
         assetId: saved.assetId,
         contentType: saved.contentType,

@@ -1,5 +1,6 @@
-import type { SourceSummary } from '@omniweaver/collector-engine/contracts';
+import type { SourceCatalogEntry } from '@omniweaver/collector-engine/contracts';
 import { activeLanguage } from './i18n';
+import { sourceHostname } from './source-browser';
 
 const tr = (zh: string, en: string) => (activeLanguage() === 'en' ? en : zh);
 const esc = (value: unknown) =>
@@ -28,8 +29,11 @@ interface TopicIndex {
   name: string;
 }
 export type PlatformPage =
-  'sources' | 'research' | 'tasks' | 'chat' | 'settings' | 'topic';
+  'sources' | 'research' | 'tasks' | 'chat' | 'marketplace' | 'applications' | 'settings' | 'topic';
 interface Options {
+  entryTitle?: (key:string)=>string|undefined;
+  view?: (key:string)=>boolean;
+  enabled?: (id: string) => boolean;
   api: <T>(path: string) => Promise<T>;
   navigate: (page: Exclude<PlatformPage, 'topic'>) => void;
   openTopic: (id: string) => void;
@@ -39,9 +43,11 @@ interface Options {
 /** Shared page location and quick navigation; topics themselves are the destination. */
 export class PlatformNavigation {
   private topics: TopicIndex[] = [];
-  private sources: SourceSummary[] = [];
+  private sources: SourceCatalogEntry[] = [];
   private request = 0;
   private page?: PlatformPage;
+  private motionFrame = 0;
+  private sourceOnly = false;
   private command: HTMLDialogElement;
 
   constructor(private options: Options) {
@@ -95,9 +101,40 @@ export class PlatformNavigation {
   }
 
   setPage(page: PlatformPage, title: string) {
-    if (this.page !== undefined && this.page !== page)
+    if (page==='sources'||page==='research')title=this.options.entryTitle?.(page==='sources'?'source.list':'research.list')??title;
+    const changed = this.page !== undefined && this.page !== page;
+    if (changed) {
+      for (const popup of document.querySelectorAll<HTMLElement>('[popover]:popover-open'))
+        popup.hidePopover();
+      cancelAnimationFrame(this.motionFrame);
       window.scrollTo({ top: 0, behavior: 'instant' });
+    }
     this.page = page;
+    const apps = document.getElementById('apps-page');
+    if (apps) apps.hidden = page !== 'applications' && page !== 'marketplace';
+    if (changed && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+      this.motionFrame = requestAnimationFrame(() => {
+        this.motionFrame = 0;
+        if (this.page !== page) return;
+        const heading = [
+          ...document.querySelectorAll<HTMLElement>(
+            '.workspace :is(.page-heading, .task-page-heading, .topic-workspace-heading, .chat-head) h1',
+          ),
+        ].find((element) => element.checkVisibility());
+        const motion = getComputedStyle(document.documentElement);
+        heading?.animate(
+          [
+            { opacity: 0.7, transform: 'translateY(3px)' },
+            { opacity: 1, transform: 'translateY(0)' },
+          ],
+          {
+            duration: Number.parseFloat(
+              motion.getPropertyValue('--motion-base'),
+            ),
+            easing: motion.getPropertyValue('--motion-ease').trim(),
+          },
+        );
+      });
     const mobileLocation = document.querySelector<HTMLElement>(
       '[data-mobile-location]',
     );
@@ -110,6 +147,8 @@ export class PlatformNavigation {
       research: 'nav-research',
       tasks: 'nav-tasks',
       chat: 'nav-chat',
+      marketplace: 'nav-applications',
+      applications: 'nav-applications',
       settings: 'nav-settings',
     };
     for (const button of document.querySelectorAll<HTMLElement>(
@@ -123,11 +162,23 @@ export class PlatformNavigation {
     if (page !== 'topic') document.title = `${title} · OmniWeaver`;
   }
 
-  update(sources: SourceSummary[]) {
+  update(sources: SourceCatalogEntry[]) {
+    const changed = sources.length !== this.sources.length || sources.some((source, index) => {
+      const previous = this.sources[index];
+      return !previous || source.id !== previous.id || source.name !== previous.name ||
+        source.url !== previous.url || source.type !== previous.type;
+    });
     this.sources = sources;
+    const input = this.command.querySelector<HTMLInputElement>('input')!;
+    // Populate a query typed before the initial catalog arrived. Keep a result
+    // selection or pressed target stationary; unchanged polling needs no rebuild.
+    if (changed && this.command.open && document.activeElement === input &&
+      !this.command.querySelector('button:active'))
+      this.renderCommands(input.value);
   }
 
   async refresh() {
+    if (this.options.enabled?.('topics') === false) return;
     const request = ++this.request;
     try {
       const { items } = await this.options.api<{ items: TopicIndex[] }>(
@@ -148,8 +199,21 @@ export class PlatformNavigation {
     }
   }
 
-  find() {
+  find(scope: 'all' | 'sources' = 'all') {
+    this.sourceOnly = scope === 'sources';
+    this.command.toggleAttribute('data-source-chooser', this.sourceOnly);
     const input = this.command.querySelector('input')!;
+    const label = this.sourceOnly
+      ? tr('查找数据源', 'Find a source')
+      : tr('搜索专题、来源和页面', 'Search topics, sources, and pages');
+    this.command.setAttribute(
+      'aria-label',
+      this.sourceOnly ? label : tr('快速查找', 'Quick find'),
+    );
+    input.setAttribute('aria-label', label);
+    input.placeholder = this.sourceOnly
+      ? tr('输入名称、网址或类型…', 'Search name, address, or type…')
+      : tr('搜索专题、来源和页面…', 'Search topics, sources, and pages…');
     input.value = '';
     this.renderCommands('');
     this.command.showModal();
@@ -158,47 +222,65 @@ export class PlatformNavigation {
 
   private renderCommands(query: string) {
     const pages = [
-      ['sources', tr('数据中心', 'All sources')],
-      ['research', tr('来源发现', 'Source discovery')],
+      ['sources', this.options.entryTitle?.('source.list')??tr('数据中心', 'All sources')],
+      ['research', this.options.entryTitle?.('research.list')??tr('来源发现', 'Source discovery')],
       ['tasks', tr('工作流', 'Workflows')],
       ['chat', tr('AI 对话', 'AI chat')],
+      ['marketplace', tr('应用商店', 'Marketplace')],
+      ['applications', tr('应用 · 已安装', 'Apps · Installed')],
       ['settings', tr('系统设置', 'Settings')],
     ] as const;
     const entries = [
-      ...this.topics.map((topic) => ({
+      ...(this.options.enabled?.('topics') === false ? [] : this.topics).map((topic) => ({
         name: topic.name,
+        search: topic.name,
+        source: false,
         kind: tr('专题', 'Topic'),
         icon: 'topic',
         open: () => this.options.openTopic(topic.id),
       })),
-      ...pages.map(([id, name]) => ({
+      ...pages.filter(([id]) => id==='chat' ? this.options.view?.('chat.workspace')!==false :
+        id==='tasks' ? this.options.view?.('workflow.editor')!==false : !['research','sources'].includes(id) || this.options.view?.(id==='sources'?'source.list':'research.list')!==false && this.options.enabled?.(id==='sources'?'collection':id)!==false).map(([id, name]) => ({
         name,
+        search: name,
+        source: false,
         kind: tr('页面', 'Page'),
         icon: id === 'sources' ? 'sources' : 'topic',
         open: () => this.options.navigate(id),
       })),
       ...this.sources.map((source) => ({
         name: source.name,
-        kind: tr('来源', 'Source'),
+        search: `${source.name} ${source.url} ${source.type}`,
+        source: true,
+        kind: this.sourceOnly
+          ? [source.type.toUpperCase(), sourceHostname(source.url)].filter(Boolean).join(' · ')
+          : tr('来源', 'Source'),
         icon: 'sources',
         open: () => this.options.openSource(source.id),
       })),
     ]
-      .filter((entry) =>
-        entry.name
-          .toLocaleLowerCase()
-          .includes(query.trim().toLocaleLowerCase()),
+      .filter(
+        (entry) =>
+          (!this.sourceOnly || entry.source) &&
+          query
+            .trim()
+            .toLocaleLowerCase()
+            .split(/\s+/)
+            .every((word) => entry.search.toLocaleLowerCase().includes(word)),
       )
-      .slice(0, 30);
+      .slice(0, this.sourceOnly ? undefined : 30);
     const container = this.command.querySelector('.workbench-command-results')!;
     container.innerHTML =
-      entries
+      (this.sourceOnly
+        ? `<p class="workbench-command-count" role="status">${tr(`${entries.length} 个匹配来源`, `${entries.length} matching sources`)}</p>`
+        : '') +
+      (entries
         .map(
           (entry, index) =>
-            `<button type="button" data-command-result="${index}">${workbenchIcon(entry.icon)}<span>${esc(entry.name)}</span><small>${entry.kind}</small></button>`,
+            `<button type="button" data-command-result="${index}"${this.sourceOnly ? ' tabindex="-1"' : ''}>${workbenchIcon(entry.icon)}<span>${esc(entry.name)}</span><small>${entry.kind}</small></button>`,
         )
         .join('') ||
-      `<p>${tr('没有找到匹配的专题、来源或页面。', 'No matching topics, sources, or pages.')}</p>`;
+        `<p>${this.sourceOnly ? tr('没有找到匹配的数据源。试试名称、站点或类型。', 'No matching sources. Try a name, site, or type.') : tr('没有找到匹配的专题、来源或页面。', 'No matching topics, sources, or pages.')}</p>`);
     for (const button of container.querySelectorAll<HTMLButtonElement>(
       'button',
     ))

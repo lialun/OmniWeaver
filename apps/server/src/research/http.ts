@@ -1,16 +1,17 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { CollectionError } from '@omniweaver/collector-engine';
 import { z } from 'zod';
-import type { ResearchService } from './service.ts';
+import type { ResearchService } from './host.ts';
 
 const page = z.coerce.number().int().min(0).max(1_000_000);
-const id = z.uuid();
+const id = z.uuid().toLowerCase();
 
 export async function researchHttp(options: {
   req: IncomingMessage;
   res: ServerResponse;
   url: URL;
   research?: ResearchService;
+  signal?: AbortSignal;
   body: (req: IncomingMessage) => Promise<unknown>;
   send: (res: ServerResponse, status: number, value: unknown) => void;
 }) {
@@ -42,14 +43,25 @@ export async function researchHttp(options: {
         .strict()
         .parse(await body(req));
       send(res, 200, {
-        provider: await research.configureSearchProvider(input.binding),
+        provider: await research.configureSearchProvider(
+          input.binding,
+          options.signal,
+        ),
       });
     } else if (channelSearch && req.method === 'POST') {
       send(res, 200, await research.searchChannels(await body(req)));
     } else if (topicPlan && req.method === 'POST') {
-      send(res, 200, await research.draftTopicPlan(await body(req)));
+      send(
+        res,
+        200,
+        await research.draftTopicPlan(await body(req), options.signal),
+      );
     } else if (guidance && req.method === 'POST') {
-      send(res, 200, await research.draftGuidance(await body(req)));
+      send(
+        res,
+        200,
+        await research.draftGuidance(await body(req), options.signal),
+      );
     } else if (task && !task[1] && req.method === 'POST') {
       send(res, 201, await research.save(await body(req)));
     } else if (task && !task[1] && req.method === 'GET') {
@@ -58,6 +70,7 @@ export async function researchHttp(options: {
         items: items.map(
           ({
             id: taskId,
+            revision,
             name,
             enabled,
             mode,
@@ -67,6 +80,7 @@ export async function researchHttp(options: {
             lastRun,
           }) => ({
             id: taskId,
+            revision,
             name,
             enabled,
             mode,
@@ -78,7 +92,7 @@ export async function researchHttp(options: {
         ),
       });
     } else if (task?.[1] && !task[2] && req.method === 'GET') {
-      const result = await research.get(
+      const args = [
         id.parse(task[1]),
         z.coerce
           .number()
@@ -94,7 +108,14 @@ export async function researchHttp(options: {
           .max(2048)
           .optional()
           .parse(url.searchParams.get('candidateUrl') ?? undefined),
-      );
+      ] as const;
+      const history = z
+        .enum(['full', 'summary'])
+        .parse(url.searchParams.get('history') ?? 'full');
+      const result =
+        history === 'summary'
+          ? await research.getPage(...args)
+          : await research.get(...args);
       send(res, 200, {
         ...result,
         candidates: result.candidates.map(
@@ -102,9 +123,15 @@ export async function researchHttp(options: {
         ),
       });
     } else if (task?.[1] && !task[2] && req.method === 'DELETE') {
-      send(res, 200, await research.delete(id.parse(task[1])));
+      const { revision } = z
+        .strictObject({ revision: z.number().int().positive() })
+        .parse(await body(req));
+      send(res, 200, await research.delete(id.parse(task[1]), revision));
     } else if (task?.[1] && !task[2] && req.method === 'PATCH') {
-      send(res, 200, await research.update(id.parse(task[1]), await body(req)));
+      const { revision, ...patch } = z
+        .looseObject({ revision: z.number().int().positive() })
+        .parse(await body(req));
+      send(res, 200, await research.update(id.parse(task[1]), patch, revision));
     } else if (task?.[1] && task[2] && req.method === 'POST') {
       send(res, 202, await research.start(id.parse(task[1])));
     } else if (run && !run[2] && req.method === 'GET') {

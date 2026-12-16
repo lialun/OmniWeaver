@@ -114,7 +114,7 @@ HTTP 解析保留原生标题、`base` 路径、RSS/Atom 列表和发布卡片�
 
 长期业务指标仍需观察：新源实际供稿率、独立有效事件增量、首次进入阅读页耗时、重复率和人工抽查误选率。一次本机成功不能证明全网召回率、14 天供稿率或所有站点适用。当前实现不自动学习全局质量分数、不改写自身 Skill，也不宣称已达到全局最优。
 
-主要代码：`ai/research-exploration.ts`（探索和评估）、`ai/research.ts`（阶段衔接与编写）、`research/service.ts`（权限与验证）、`persistence/research-store.ts`（账本与计划）、`topics/service.ts`（专题关联）、`research-workspace.ts`（结果与任务交互）。
+主要代码：`apps/server/applications/research/host/exploration.ts`（探索和评估）、`apps/server/applications/research/host/agent.ts`（阶段衔接与编写）、`apps/server/applications/research/host/lifecycle.ts`（权限与验证）、`persistence/research-store.ts`（账本与计划）、`topics/service.ts`（专题关联）、`research-workspace.ts`（结果与任务交互）。
 
 ## 本轮进一步优化
 

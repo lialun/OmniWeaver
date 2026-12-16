@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
+  opendir,
   readFile,
   readdir,
   rm,
@@ -8,12 +9,14 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import {
   assetWriteError,
   createFileAssetStore,
   type AssetStore,
   type AssetWrite,
   type StoredAsset,
+  SdkError,
 } from '@omniweaver/collector-sdk/host';
 
 /**
@@ -29,6 +32,8 @@ export interface TemporaryAssetStore extends AssetStore {
     ttlMs?: number;
   }): Promise<StoredAsset>;
   cleanup(): Promise<number>;
+  /** Startup only, before admitting writes to this namespace. */
+  recover(signal?: AbortSignal): Promise<void>;
 }
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -38,7 +43,8 @@ export function createTemporaryAssetStore(
   root: string,
   options: { contentAddressed?: boolean; write?: AssetWrite } = {},
 ): TemporaryAssetStore {
-  const write: AssetWrite = options.write ?? ((_bytes, operation) => operation());
+  const write: AssetWrite =
+    options.write ?? ((_bytes, operation) => operation());
   // Collection previews use the permanent AssetInfo ID format in a separate TTL namespace.
   // Login/browser assets retain random, unguessable IDs.
   const directory = join(
@@ -46,6 +52,7 @@ export function createTemporaryAssetStore(
     options.contentAddressed ? 'temporary-content' : 'temporary',
   );
   const validId = options.contentAddressed ? /^[a-f0-9]{64}$/ : UUID;
+  const files = createFileAssetStore(directory, write);
   async function save(input: {
     bytes: Buffer;
     contentType: string;
@@ -53,10 +60,18 @@ export function createTemporaryAssetStore(
     sourceUrl: string;
     ttlMs?: number;
   }): Promise<StoredAsset> {
-    const sha256 = createHash('sha256').update(input.bytes).digest('hex');
-    const id = options.contentAddressed ? sha256 : randomUUID();
-    const path = join(directory, id);
     const now = Date.now();
+    if (options.contentAddressed)
+      return files.saveStream({
+        ...input,
+        sourceId: undefined,
+        body: Readable.from([input.bytes]),
+        maxBytes: input.bytes.length,
+        expiresAt: new Date(now + (input.ttlMs ?? DEFAULT_TTL)).toISOString(),
+      });
+    const sha256 = createHash('sha256').update(input.bytes).digest('hex');
+    const id = randomUUID();
+    const path = join(directory, id);
     const asset: StoredAsset = {
       assetId: id,
       sha256,
@@ -79,35 +94,36 @@ export function createTemporaryAssetStore(
           `${path}.json`,
           JSON.stringify({
             ...asset,
-            expiresAt: new Date(now + (input.ttlMs ?? DEFAULT_TTL)).toISOString(),
+            expiresAt: new Date(
+              now + (input.ttlMs ?? DEFAULT_TTL),
+            ).toISOString(),
           }),
         );
       });
     } catch (error) {
-      if (!options.contentAddressed) {
-        await rm(path, { force: true }).catch(() => {});
-        await rm(`${path}.json`, { force: true }).catch(() => {});
-      }
+      await rm(path, { force: true }).catch(() => {});
+      await rm(`${path}.json`, { force: true }).catch(() => {});
       throw assetWriteError(error);
     }
     return asset;
   }
-  async function get(id: string) {
+  async function read(id: string, maxBytes?: number) {
     if (!validId.test(id)) return undefined;
     try {
-      const [meta, body] = await Promise.all([
-        readFile(join(directory, `${id}.json`), 'utf8'),
-        readFile(join(directory, id)),
-      ]);
-      const parsed = JSON.parse(meta) as StoredAsset & { expiresAt: string };
-      if (new Date(parsed.expiresAt).valueOf() <= Date.now()) {
+      const asset = JSON.parse(
+        await readFile(join(directory, `${id}.json`), 'utf8'),
+      ) as StoredAsset & { expiresAt: string };
+      if (Date.parse(asset.expiresAt) <= Date.now()) {
         await rm(join(directory, id), { force: true });
         await rm(join(directory, `${id}.json`), { force: true });
         return undefined;
       }
-      if (parsed.bytes !== body.length) return undefined;
-      return { asset: parsed, body };
-    } catch {
+      if (maxBytes !== undefined && asset.bytes > maxBytes)
+        throw new SdkError('ASSET_TOO_LARGE');
+      const body = await readFile(join(directory, id));
+      return body.length === asset.bytes ? { asset, body } : undefined;
+    } catch (error) {
+      if (error instanceof SdkError) throw error;
       return undefined;
     }
   }
@@ -118,24 +134,25 @@ export function createTemporaryAssetStore(
       const id = name.slice(0, -5);
       if (!validId.test(id)) continue;
       try {
-        const meta = JSON.parse(
-          await readFile(join(directory, name), 'utf8'),
-        ) as { expiresAt?: string };
-        if (
-          meta.expiresAt &&
-          new Date(meta.expiresAt).valueOf() <= Date.now()
-        ) {
-          await rm(join(directory, name), { force: true });
-          await rm(join(directory, id), { force: true });
-          removed++;
-        }
+        await files.withReferences([id], async () => {
+          const meta = JSON.parse(
+            await readFile(join(directory, name), 'utf8'),
+          ) as { expiresAt?: string };
+          if (
+            meta.expiresAt &&
+            new Date(meta.expiresAt).valueOf() <= Date.now()
+          ) {
+            await rm(join(directory, name), { force: true });
+            await rm(join(directory, id), { force: true });
+            removed++;
+          }
+        });
       } catch {
         // A concurrent cleanup or malformed sidecar is ignored.
       }
     }
     return removed;
   }
-  const files = createFileAssetStore(directory, write);
   async function metadata(id: string) {
     if (!validId.test(id)) return undefined;
     try {
@@ -153,8 +170,29 @@ export function createTemporaryAssetStore(
     }
   }
   return {
+    async recover(signal?: AbortSignal) {
+      await files.recover(signal);
+      const entries = await opendir(directory).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        },
+      );
+      if (!entries) return;
+      for await (const entry of entries) {
+        signal?.throwIfAborted();
+        if (!entry.isFile()) continue;
+        const id = entry.name.endsWith('.json')
+          ? entry.name.slice(0, -5)
+          : entry.name;
+        if (validId.test(id) && !(await metadata(id))) {
+          await rm(join(directory, id), { force: true });
+          await rm(join(directory, id + '.json'), { force: true });
+        }
+      }
+    },
     save,
-    get,
+    get: (id, maxBytes) => files.withReferences([id], () => read(id, maxBytes)),
     cleanup,
     metadata,
     ...(options.contentAddressed && {

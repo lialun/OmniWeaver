@@ -1,27 +1,9 @@
 #!/bin/sh
 set -eu
 
-# The inner daemon is private to this trusted Linux host. Never publish TCP or
-# mount the outer Docker socket. Guest containers cannot access this socket.
-# A container restart retains this file but replaces its PID namespace. A reused
-# PID must not make dockerd mistake an unrelated process for its old daemon.
-if [ -f /var/run/docker.pid ]; then
-  previous_pid=$(cat /var/run/docker.pid)
-  case "$previous_pid" in
-    ''|*[!0-9]*) ;;
-    *)
-      previous_executable=$(readlink "/proc/$previous_pid/exe" 2>/dev/null || true)
-      case "$previous_executable" in
-        */dockerd|*/dockerd\ \(deleted\))
-          echo 'SANDBOX_DAEMON_ALREADY_RUNNING' >&2
-          exit 1
-          ;;
-      esac
-      ;;
-  esac
-  rm -f /var/run/docker.pid
-fi
-dockerd --host=unix:///var/run/docker.sock > /tmp/omniweaver-dockerd.log 2>&1 &
+# The shared launcher prepares only this managed host's private budget tree.
+# It replaces its shell with dockerd, preserving the existing daemon lifecycle.
+sh packages/runtime/src/host-daemon.sh > /tmp/omniweaver-dockerd.log 2>&1 &
 daemon=$!
 application=''
 shutdown() {

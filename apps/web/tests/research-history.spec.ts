@@ -75,7 +75,7 @@ async function fixture(page: Page) {
     requests.push(req.method() + ' ' + path);
     const json = (value: unknown) => route.fulfill({ json: value });
     if (path === '/api/settings') return json({ language: 'zh' });
-    if (path === '/api/overview') return json({ sources: [], serverTime: at });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return json({ sources: [], serverTime: at });
     if (path === '/api/research/tasks') return json({ items: tasks });
     const selected = tasks.find((t) => path === '/api/research/tasks/' + t.id);
     if (selected)
@@ -127,6 +127,89 @@ async function fixture(page: Page) {
   });
   return { records, otherRuns, archive, feedback, requests, errors };
 }
+for (const width of [390, 1280, 1920])
+  for (const theme of ['light', 'dark'] as const)
+    test(`${theme} discovery switching gives its results room at ${width}px`, async ({
+      page,
+    }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ colorScheme: theme });
+      const state = await fixture(page);
+      await page.goto('/#research/' + taskId);
+      await expect(page.locator('[data-research-name]')).toHaveText(
+        tasks[0].name,
+      );
+      const browser = page.locator('[data-research-browser]');
+      const summary = browser.locator(':scope > summary');
+      if (width > 1050) await summary.click();
+      await expect(browser).not.toHaveAttribute('open');
+      const available = (await page
+        .locator('[data-research-workbench]')
+        .boundingBox())!;
+      const detail = (await page
+        .locator('[data-research-detail]')
+        .boundingBox())!;
+      expect(detail.width).toBeGreaterThanOrEqual(available.width - 2);
+      await expect(page.getByLabel('定时挖掘')).toBeHidden();
+      await summary.click();
+      await page.getByRole('searchbox', { name: '搜索发现任务' }).fill('另一');
+      await browser.locator('[data-research-topic]').click();
+      const heading = page.locator('[data-research-name]');
+      await expect(heading).toHaveText(tasks[1].name);
+      if (width <= 1050) {
+        await expect(browser).not.toHaveAttribute('open');
+        await expect(heading).toBeFocused();
+        expect((await heading.boundingBox())!.y).toBeGreaterThanOrEqual(56);
+      } else await summary.click();
+      await page.screenshot({
+        path: info.outputPath(`discovery-results-${width}-${theme}.png`),
+      });
+      await summary.click();
+      await expect(
+        page.getByRole('searchbox', { name: '搜索发现任务' }),
+      ).toHaveValue('另一');
+      await summary.click();
+      await page.locator('[data-research-settings] > summary').click();
+      await expect(page.getByLabel('定时挖掘')).toBeVisible();
+      await expect(
+        page.getByRole('combobox', { name: '发现模型', exact: true }),
+      ).toBeVisible();
+      expect(
+        state.requests.filter((request) => !request.startsWith('GET ')),
+      ).toEqual([]);
+      expect(state.errors).toEqual([]);
+    });
+
+test('a late discovery selection keeps newer focus after the compact picker closes', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fixture(page);
+  await page.goto('/#research/' + taskId);
+  await expect(page.locator('[data-research-name]')).toHaveText(tasks[0].name);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/research/tasks/' + otherId, async (route) => {
+    await gate;
+    await route.fulfill({
+      json: {
+        task: tasks[1],
+        candidates: [],
+        runs: [],
+        moreRuns: false,
+        moreCandidates: false,
+      },
+    });
+  });
+  await page.locator('[data-research-browser] > summary').click();
+  await page.locator(`[data-research-topic="${otherId}"]`).click();
+  const newer = page.getByRole('button', { name: '直接找来源', exact: true });
+  await newer.focus();
+  release();
+  await expect(page.locator('[data-research-name]')).toHaveText(tasks[1].name);
+  await expect(newer).toBeFocused();
+});
+
 for (const width of [390, 1440])
   test(`an explicit discovery run keeps its evidence, address and topic return at ${width}px`, async ({
     page,
@@ -140,7 +223,7 @@ for (const width of [390, 1440])
       new URLSearchParams({
         view: 'feed',
         q: '原始材料 & 证据',
-        panel: 'discovery',
+        panel: 'overview',
       });
     await page.goto(
       '/#research/' + taskId + '?from=' + encodeURIComponent(parent),
@@ -209,7 +292,11 @@ for (const width of [390, 1440])
     await page.goBack();
     await expect(page.locator('#research-run-select')).toHaveValue(oldId);
     await page.locator('#return-topic').click();
-    await expect(page.locator('#topics-page')).toBeVisible();
+    const management = page.locator('#topic-management');
+    await expect(management).toBeVisible();
+    await expect(
+      management.getByRole('heading', { name: '专题目标', exact: true }),
+    ).toBeVisible();
     expect(new URL(page.url()).hash).toBe(parent);
     expect(state.errors).toEqual([]);
   });

@@ -1,3 +1,4 @@
+import { openTopicManagement } from './navigation';
 import { expect, test, type Page } from '@playwright/test';
 
 const first = '11111111-1111-4111-8111-111111111111';
@@ -29,7 +30,7 @@ async function fixture(page: Page) {
     ];
     return route.fulfill({
       json:
-        path === '/api/overview'
+        (path === '/api/overview' || path === '/api/sources/catalog')
           ? { sources: [], serverTime: '2026-12-03T00:00:00Z' }
           : path === '/api/settings'
             ? { language: 'zh' }
@@ -45,7 +46,8 @@ async function fixture(page: Page) {
     });
   });
   await page.goto('/#topic/' + first);
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容', exact: true }).click();
   await expect(page.getByLabel('专题名称')).toHaveValue('专题甲');
 }
 
@@ -62,6 +64,7 @@ test('topic drafts survive another page and only an actual discard needs confirm
     .locator('#platform-topics')
     .getByRole('button', { name: '专题甲', exact: true })
     .click();
+  await openTopicManagement(page);
   await expect(page.getByLabel('专题名称')).toHaveValue('尚未保存的专题名');
   await expect(
     page.getByRole('textbox', { name: '关注目标', exact: true }),
@@ -72,12 +75,13 @@ test('topic drafts survive another page and only an actual discard needs confirm
   page.once('dialog', (prompt) => prompt.accept());
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await expect(
-    page.getByRole('button', { name: '编辑专题', exact: true }),
+    page.getByRole('button', { name: '修改关注内容', exact: true }),
   ).toBeVisible();
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容', exact: true }).click();
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await expect(
-    page.getByRole('button', { name: '编辑专题', exact: true }),
+    page.getByRole('button', { name: '修改关注内容', exact: true }),
   ).toBeVisible();
 });
 
@@ -196,7 +200,8 @@ test('browser Back cannot silently discard a topic editor', async ({
     .locator('#platform-topics')
     .getByRole('button', { name: '专题乙', exact: true })
     .click();
-  await page.getByRole('button', { name: '编辑专题', exact: true }).click();
+  await openTopicManagement(page);
+  await page.getByRole('button', { name: '修改关注内容', exact: true }).click();
   await page.getByLabel('专题名称').fill('乙的历史导航草稿');
   page.once('dialog', (prompt) => prompt.dismiss());
   await page.goBack();

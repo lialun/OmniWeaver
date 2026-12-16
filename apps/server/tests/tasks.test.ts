@@ -12,8 +12,8 @@ import { createCollectionStore } from '../src/persistence/collection-store.ts';
 import { createConversationStore } from '../src/persistence/conversation-store.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createSourceService } from '../src/source/service.ts';
-import type { RepairService } from '../src/repair/service.ts';
 import { createTaskService } from '../src/tasks/service.ts';
+import { taskDefinitionSchema } from '../src/tasks/contracts.ts';
 import { createLlmSettings } from '../src/ai/llm/settings.ts';
 import type { LlmClient } from '../src/ai/llm/client.ts';
 import {
@@ -30,12 +30,301 @@ const node = (
   body = 'return ctx.input;',
   dependsOn: string[] = [],
 ) => ({ id, name: id, dependsOn, code: code(body) });
+for (const family of ["collection", "table"] as const) {
+  for (const change of [
+    "create",
+    "activate",
+    "metadata",
+    "after-run",
+  ] as const) {
+    test(`event ${family} ${change} stays ready beyond twenty empty subscribers`, async () => {
+      const h = await harness();
+      try {
+        let idle: string, ready: string, emit: (key: string) => Promise<void>;
+        if (family === "collection") {
+          const a = await h.engine.saveSource({
+            name: "Idle",
+            type: "custom",
+            url: "https://idle.example",
+            enabled: false,
+            code: "export default async()=>[];",
+          });
+          const b = await h.engine.saveSource({
+            name: "Ready",
+            type: "custom",
+            url: "https://ready.example",
+            enabled: false,
+            code: "export default async()=>[];",
+          });
+          idle = a.id;
+          ready = b.id;
+          const collection = createCollectionStore(h.db);
+          emit = async (key) => {
+            const r = await collection.startRun(b);
+            await collection.complete(
+              r.id,
+              b.id,
+              [{ externalId: key, content: "Input " + key }],
+              [],
+            );
+          };
+        } else {
+          for (const id of ["idle_events", "ready_events"])
+            await h.tables.save({
+              id,
+              title: id,
+              schema: {
+                type: "object",
+                properties: { amount: { type: "integer" } },
+                required: ["amount"],
+              },
+            });
+          idle = "idle_events";
+          ready = "ready_events";
+          emit = async (key) => {
+            await h.tables.putRow(ready, key, { amount: 1 });
+          };
+        }
+        const scope = (id: string) =>
+          family === "collection"
+            ? { onCollection: { sourceIds: [id] } }
+            : { onTable: { tableId: id } };
+        const read = node(
+          "read",
+          "return {seen:ctx.event?.changes.length??ctx.tableEvent?.changes.length??0};",
+        );
+        for (let index = 0; index < 20; index++)
+          await h.service.save({
+            name: "Empty " + index,
+            enabled: true,
+            ...scope(idle),
+            nodes: [read],
+          });
+        await h.service.tick();
+        const definition = {
+          name: "Ready " + change,
+          enabled: change !== "activate",
+          ...scope(ready),
+          nodes: [read],
+        };
+        let saved = await h.service.save(definition);
+        const before = (await h.service.get(saved.taskId)).task;
+        if (change === "activate" || change === "metadata")
+          saved = await h.service.save(
+            { ...definition, enabled: true, description: "Metadata only" },
+            saved.taskId,
+            saved.revision,
+          );
+        const after = (await h.service.get(saved.taskId)).task;
+        assert.equal(after.collectionCursor, before.collectionCursor);
+        assert.equal(after.tableCursor, before.tableCursor);
+        await emit("first");
+        await h.service.tick();
+        const first = (await h.service.get(saved.taskId)).runs;
+        assert.equal(
+          first.length,
+          1,
+          "ready event must not inherit a periodic delay",
+        );
+        assert.equal((await h.settle(first[0].id)).run.status, "succeeded");
+        if (change === "after-run") {
+          await emit("second");
+          await h.service.tick();
+          const next = (await h.service.get(saved.taskId)).runs;
+          assert.equal(
+            next.length,
+            2,
+            "a completed event run must not postpone the next event",
+          );
+          assert.equal((await h.settle(next[0].id)).run.status, "succeeded");
+        }
+      } finally {
+        await h.close();
+      }
+    });
+  }
+}
+
+for (const family of ["collection", "table"] as const) {
+  test(`event ${family} restart clears legacy interval checks without moving ownership`, async () => {
+    const h = await harness();
+    let restarted: ReturnType<typeof createTaskService> | undefined;
+    try {
+      let idle: string, ready: string, emit: (key: string) => Promise<void>;
+      if (family === "collection") {
+        const a = await h.engine.saveSource({
+          name: "Idle",
+          type: "custom",
+          url: "https://idle.example",
+          enabled: false,
+          code: "export default async()=>[];",
+        });
+        const b = await h.engine.saveSource({
+          name: "Ready",
+          type: "custom",
+          url: "https://ready.example",
+          enabled: false,
+          code: "export default async()=>[];",
+        });
+        idle = a.id;
+        ready = b.id;
+        const collection = createCollectionStore(h.db);
+        emit = async (key) => {
+          const r = await collection.startRun(b);
+          await collection.complete(
+            r.id,
+            b.id,
+            [{ externalId: key, content: "Input " + key }],
+            [],
+          );
+        };
+      } else {
+        for (const id of ["idle_restart", "ready_restart"])
+          await h.tables.save({
+            id,
+            title: id,
+            schema: {
+              type: "object",
+              properties: { amount: { type: "integer" } },
+              required: ["amount"],
+            },
+          });
+        idle = "idle_restart";
+        ready = "ready_restart";
+        emit = async (key) => {
+          await h.tables.putRow(ready, key, { amount: 1 });
+        };
+      }
+      const scope = (id: string, priority = false) =>
+        family === "collection"
+          ? {
+              onCollection: {
+                sourceIds: [id],
+                ...(priority ? { prioritySourceIds: [id], batchSize: 1 } : {}),
+              },
+            }
+          : {
+              onTable: {
+                tableId: id,
+                ...(priority
+                  ? { recentWindowSeconds: 3600, batchSize: 1 }
+                  : {}),
+              },
+            };
+      for (let index = 0; index < 20; index++)
+        await h.service.save({
+          name: "Empty " + index,
+          enabled: true,
+          ...scope(idle),
+          nodes: [node("read", "return null;")],
+        });
+      await h.service.tick();
+      const saved = await h.service.save({
+        name: "Restart ready",
+        enabled: true,
+        ...scope(ready, true),
+        nodes: [
+          node(
+            "read",
+            "return ctx.fail('TASK_FIXTURE_RETRY','Fixture retry');",
+          ),
+        ],
+      });
+      await emit("one");
+      await emit("two");
+      await h.service.tick();
+      const failed = (
+        await h.settle((await h.service.get(saved.taskId)).runs[0].id)
+      ).run;
+      assert.equal(failed.status, "failed");
+      assert.ok(failed.retryAt);
+      const receipt =
+        family === "collection"
+          ? "collection_priority_receipts"
+          : "table_priority_receipts";
+      const receipts = () =>
+        h.db.query(
+          "SELECT sequence::text AS sequence FROM " +
+            receipt +
+            " WHERE task_id=$1 ORDER BY sequence",
+          [saved.taskId],
+        );
+      const priorReceipts = (await receipts()).rows;
+      assert.ok(priorReceipts.length > 0);
+      const before = (await h.service.get(saved.taskId)).task;
+      // Exact persisted state written by former event save/admission semantics.
+      await h.db.query(
+        "UPDATE processing_tasks SET next_run_at=clock_timestamp()+interval '1 day' WHERE id=$1",
+        [saved.taskId],
+      );
+      const interval = await h.service.save({
+        name: "Unrelated interval",
+        enabled: false,
+        intervalSeconds: 600,
+        nodes: [node("read")],
+      });
+      const intervalReady = await h.service.save(
+        { ...interval.task.definition, enabled: true },
+        interval.taskId,
+        interval.revision,
+      );
+      const calendar = await h.service.save({
+        name: "Unrelated calendar",
+        enabled: true,
+        onSchedule: { frequency: "daily", time: "23:59", timeZone: "UTC" },
+        nodes: [node("read")],
+      });
+      const intervalAt = intervalReady.task.nextRunAt,
+        calendarAt = calendar.task.nextRunAt;
+      await h.service.close();
+      const llm = {
+        chat: async () => ({ content: "fixture", model: "fixture" }),
+      };
+      restarted = createTaskService({
+        store: createTaskStore(h.db),
+        execute: fixtureExecute,
+        llm,
+        settings: h.settings,
+        tools: () => h.tools,
+      });
+      await restarted.recover();
+      const recovered = (await restarted.get(saved.taskId)).task;
+      assert.equal(recovered.collectionCursor, before.collectionCursor);
+      assert.equal(recovered.tableCursor, before.tableCursor);
+      assert.deepEqual((await receipts()).rows, priorReceipts);
+      assert.equal(
+        (await restarted.getRun(failed.id)).run.retryAt,
+        failed.retryAt,
+      );
+      assert.equal(
+        (await restarted.get(interval.taskId)).task.nextRunAt,
+        intervalAt,
+      );
+      assert.equal(
+        (await restarted.get(calendar.taskId)).task.nextRunAt,
+        calendarAt,
+      );
+      for (let index = 0; index < 2; index++) await restarted.tick();
+      assert.equal(
+        (await restarted.get(saved.taskId)).runs.length,
+        2,
+        "retained next input must be admitted after bounded empty scans",
+      );
+    } finally {
+      await restarted?.close();
+      await h.close();
+    }
+  });
+}
+
 async function harness(
   chat: LlmClient['chat'] = async () => ({
     content: '总结完成',
     model: 'fixture',
   }),
   services: Partial<PlatformServices> = {},
+  canSchedule?: Parameters<typeof createTaskService>[0]['canSchedule'],
+  maxConcurrentRuns?: number,
 ) {
   const app = await setup();
   const store = createTaskStore(app.db);
@@ -52,6 +341,12 @@ async function harness(
   const browserOwners: string[] = [];
   const service = createTaskService({
     store,
+    applicationTools:()=>services.applications?.operations().workflow??[],
+    // These event-lifecycle fixtures explicitly prune on each tick.
+    // Production separates maintenance scans from run admission.
+    pruneIntervalMs: 0,
+    canSchedule,
+    maxConcurrentRuns,
     cleanup: async (clientId) => {
       cleanupCalls.push(clientId);
     },
@@ -120,6 +415,165 @@ async function harness(
   };
 }
 
+test('default scheduler maintenance waits for its cadence instead of scanning every tick',async t=>{
+  const h=await harness();t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,11,4)});let scans=0;
+  h.store.pruneChanges=async()=>{scans++;};
+  const service=createTaskService({store:h.store,llm:{chat:async()=>({model:'fixture',content:'Unused'})},settings:h.settings,tools:()=>h.tools});
+  try{
+    await service.tick();await service.tick();assert.equal(scans,0);
+    t.mock.timers.tick(29999);await service.tick();assert.equal(scans,0);
+    t.mock.timers.tick(1);await service.tick();assert.equal(scans,1);
+    await service.tick();assert.equal(scans,1);
+  }finally{await service.close();await h.close();}
+});
+
+for (const stage of ['due', 'configuration'] as const)
+  test(`task close drains the ${stage} scheduler preparation without later writes`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const app = await harness(undefined, {}, async () => {
+      if (stage === 'configuration') {
+        entered.resolve();
+        await release.promise;
+      }
+      return false;
+    });
+    const due = app.store.due;
+    if (stage === 'due')
+      app.store.due = async () => {
+        entered.resolve();
+        await release.promise;
+        return due();
+      };
+    let deferred = 0;
+    const defer = app.store.defer;
+    app.store.defer = async (...args) => {
+      deferred++;
+      return defer(...args);
+    };
+    let tick: Promise<void> | undefined;
+    let close: Promise<void> | undefined;
+    try {
+      await app.service.save({
+        name: 'Scheduler fixture',
+        enabled: true,
+        onCollection: { sourceIds: [], contentKinds: ['document'] },
+        nodes: [node('step', 'return null;')],
+      });
+      tick = app.service.tick();
+      await entered.promise;
+      let closed = false;
+      close = app.service.close().then(() => {
+        closed = true;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(
+        closed,
+        false,
+        'close returned while an owned scheduler read was pending',
+      );
+      release.resolve();
+      await tick;
+      await close;
+      assert.equal(
+        deferred,
+        0,
+        'shutdown must not reschedule a task after its configuration read',
+      );
+    } finally {
+      release.resolve();
+      await tick;
+      await close;
+      await app.close();
+    }
+  });
+
+test('shutdown during run insertion records an interruption without starting a node', async () => {
+  const app = await harness();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const insert = app.store.insertRun;
+  app.store.insertRun = async (...args) => {
+    const value = await insert(...args);
+    entered.resolve();
+    await release.promise;
+    return value;
+  };
+  let pending: ReturnType<typeof app.start> | undefined;
+  let closing: Promise<void> | undefined;
+  try {
+    const saved = await app.service.save({
+      name: 'Insertion fixture',
+      nodes: [node('step', 'return 1;')],
+    });
+    pending = app.start(saved.taskId);
+    await Promise.race([
+      entered.promise,
+      pending.then(() => {
+        throw Error('Fixture admission did not pause');
+      }),
+    ]);
+    closing = app.service.close();
+    release.resolve();
+    const started = await pending;
+    await closing;
+    const { run } = await app.service.getRun(started.runId);
+    assert.equal(run.status, 'interrupted');
+    assert.equal(
+      run.steps[0]!.startedAt,
+      null,
+      'a committed admission after shutdown must not begin a node',
+    );
+  } finally {
+    release.resolve();
+    await pending;
+    await closing;
+    await app.close();
+  }
+});
+
+test('UUID case cannot bypass an active task deletion or cancellation', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const app = await harness(async () => {
+    entered.resolve();
+    await release.promise;
+    return { model: 'fixture', content: 'Done' };
+  });
+  const taskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  try {
+    const checked = await app.service.validate({
+      name: 'UUID identity fixture',
+      nodes: [node('step', "return ctx.ai.run('Wait for the owner');")],
+    });
+    assert.equal(checked.valid, true);
+    if (!checked.valid) throw Error('Invalid fixture');
+    await app.store.save(taskId, checked.definition);
+    const requestId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const active = await app.service.start(taskId.toUpperCase(), {
+      revision: 1,
+      requestId: requestId.toUpperCase(),
+    });
+    await entered.promise;
+    assert.equal(active.taskId, taskId);
+    assert.deepEqual(
+      await app.service.start(taskId, { revision: 1, requestId }),
+      active,
+    );
+    await assert.rejects(app.service.delete(taskId.toUpperCase(), 1), {
+      code: 'TASK_BUSY',
+    });
+    const cancelled = await app.service.cancel(active.runId.toUpperCase());
+    assert.equal(cancelled.cancellationRequested, true);
+    release.resolve();
+    await app.settle(active.runId);
+    assert.ok(await app.store.get(taskId));
+  } finally {
+    release.resolve();
+    await app.close();
+  }
+});
+
 test('task validation rejects ambiguous graphs, undeclared writes and invalid code before save', async () => {
   const h = await harness();
   try {
@@ -150,6 +604,137 @@ test('task validation rejects ambiguous graphs, undeclared writes and invalid co
     await h.close();
   }
 });
+
+test('a step drains started data writes before publishing completion to its dependent step', async () => {
+  const h = await harness();
+  const originalPut = h.store.data.put;
+  const originalGet = h.store.data.get;
+  let entered!: () => void, release!: () => void, read!: () => void;
+  const writeStarted = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const readStarted = new Promise<void>((resolve) => {
+    read = resolve;
+  });
+  try {
+    h.store.data.put = async (...args) => {
+      entered();
+      await gate;
+      return originalPut(...args);
+    };
+    h.store.data.get = async (...args) => {
+      if (args[2] === 'wait') await writeStarted;
+      else if (args[2] === 'published') read();
+      return originalGet(...args);
+    };
+    const saved = await h.service.save({
+      name: 'Owned asynchronous writes',
+      nodes: [
+        node(
+          'write',
+          "void ctx.data.put('cache','published',{title:'article',value:{text:'complete'}}); await ctx.data.get('cache','wait'); return true;",
+        ),
+        node('read', "return ctx.data.get('cache','published');", ['write']),
+      ],
+    });
+    const started = await h.start(saved.taskId);
+    await writeStarted;
+    // An existing write is held across the guest return. Give an incorrectly
+    // admitted dependent read a chance to expose the missing durable value.
+    await Promise.race([
+      readStarted,
+      new Promise((resolve) => setTimeout(resolve, 100)),
+    ]);
+    release();
+    const result = await h.settle(started.runId);
+    assert.equal(result.run.status, 'succeeded');
+    const output = result.run.steps.find((step) => step.nodeId === 'read')!
+      .output as { value?: { text?: string } } | null;
+    assert.equal(output?.value?.text, 'complete');
+    assert.ok(
+      result.run.steps.every((step) =>
+        step.events.every((event) => event.status !== 'running'),
+      ),
+    );
+  } finally {
+    release();
+    h.store.data.put = originalPut;
+    h.store.data.get = originalGet;
+    await h.close();
+  }
+});
+
+for (const mode of ['failure', 'cancel'] as const)
+  test(`started task writes remain owned until settlement after guest ${mode}`, async () => {
+    const h = await harness();
+    const originalPut = h.store.data.put;
+    const originalGet = h.store.data.get;
+    const originalProgress = h.store.progress;
+    let entered!: () => void, release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let writeSettled = false,
+      prematureCompletion = false;
+    try {
+      h.store.data.put = async (...args) => {
+        entered();
+        await gate;
+        const value = await originalPut(...args);
+        writeSettled = true;
+        return value;
+      };
+      h.store.data.get = async (...args) => {
+        await ready;
+        return originalGet(...args);
+      };
+      h.store.progress = async (run) => {
+        if (run.status !== 'running' && !writeSettled)
+          prematureCompletion = true;
+        await originalProgress(run);
+      };
+      const task = await h.service.save({
+        name: 'Interrupted owned write',
+        nodes: [
+          node(
+            'write',
+            `void ctx.data.put('cache','published',{title:'article',value:1}); await ctx.data.get('cache','wait'); ${mode === 'failure' ? "throw new Error('fixture');" : 'return await new Promise<Json>(() => {});'}`,
+          ),
+        ],
+      });
+      const started = await h.start(task.taskId);
+      await ready;
+      if (mode === 'cancel') await h.service.cancel(started.runId);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      release();
+      const result = await h.settle(started.runId);
+      assert.equal(
+        result.run.status,
+        mode === 'cancel' ? 'cancelled' : 'failed',
+      );
+      assert.equal(writeSettled, true);
+      assert.equal(prematureCompletion, false);
+      assert.equal(
+        (await originalGet(task.taskId, 'cache', 'published'))?.value,
+        1,
+      );
+      assert.ok(
+        result.run.steps[0].events.every((event) => event.status !== 'running'),
+      );
+    } finally {
+      release();
+      h.store.data.put = originalPut;
+      h.store.data.get = originalGet;
+      h.store.progress = originalProgress;
+      await h.close();
+    }
+  });
 
 test('executor uses the displayed graph edges, snapshots revisions, and deduplicates run submissions and result keys', async () => {
   const h = await harness();
@@ -368,7 +953,7 @@ test('cancellation is independent of chat; edits cannot change an active run sna
     const r = await h.start(task.taskId);
     await entry;
     await assert.rejects(h.start(task.taskId), { code: 'TASK_BUSY' });
-    await assert.rejects(h.service.delete(task.taskId), { code: 'TASK_BUSY' });
+    await assert.rejects(h.service.delete(task.taskId, task.revision), { code: 'TASK_BUSY' });
     await h.service.save(
       { ...task.task.definition, name: 'Updated during run' },
       task.taskId,
@@ -544,19 +1129,11 @@ test('restart preserves interrupted evidence and continues without replaying cla
 test('HTTP and an external MCP client create, edit, run and inspect the same durable task', async () => {
   const h = await harness();
   const token = 'task-tests-owner-token-123456789';
-  const server = createApiServer(
-    h.engine,
-    token,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    { tasks: h.service } as ApiDependencies,
-  );
+  const server = createApiServer({
+    engine: h.engine,
+    apiToken: token,
+    dependencies: { tasks: h.service } as ApiDependencies,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -1023,7 +1600,6 @@ test('deleting a source removes its data and leaves other workflow inputs and hi
     const sources = createSourceService({
       engine: h.engine,
       locks: createLockManager(),
-      repair: {} as RepairService,
     });
     assert.deepEqual(await sources.delete(removed.id), { deleted: true });
     assert.equal(await collection.getSource(removed.id), undefined);
@@ -1145,6 +1721,8 @@ test('paused collection subscriptions retain matching events and scope edits beg
     await write(source, 'Update excluded by the subscription');
     await write(other, 'Different source');
     await h.service.tick();
+    // History maintenance has its own cadence; a scheduler tick need not prune.
+    await h.store.pruneChanges();
     assert.deepEqual(
       (
         await h.db.query(
@@ -1159,6 +1737,7 @@ test('paused collection subscriptions retain matching events and scope edits beg
     await h.settle((await h.start(peer.taskId, peer.revision)).runId);
     for (let attempt = 0; attempt < 100; attempt++) {
       await h.service.tick();
+      await h.store.pruneChanges();
       const { rows } = await h.db.query(
         'SELECT source_id FROM collection_changes ORDER BY sequence',
       );
@@ -1212,6 +1791,7 @@ test('paused collection subscriptions retain matching events and scope edits beg
         BigInt(before.task.collectionCursor),
     );
     await h.service.tick();
+    await h.store.pruneChanges();
     assert.deepEqual((await h.service.get(saved.taskId)).collectionBacklog, {
       count: 0,
       hasMore: false,
@@ -1601,6 +2181,38 @@ test('contracts route real branches, bind available outputs and isolate per-item
   }
 });
 
+test('skipped step names cannot inherit an output or silently erase required bindings', async () => {
+  const h = await harness();
+  try {
+    for (const producer of ['unavailable', 'constructor']) {
+      const saved = await h.service.save({
+        name: 'Unavailable output binding fixture', input: false,
+        nodes: [
+          node('gate'),
+          { ...node(producer, 'return 42;', ['gate']), when: { nodeId: 'gate', equals: true } },
+          node('available', 'return 1;', ['gate']),
+          {
+            ...node('merge', "await ctx.data.put('checks','merge',{title:'Bound input',value:ctx.input});return ctx.input;", [producer, 'available']),
+            join: 'any', bindings: { value: { source: 'step', nodeId: producer } },
+          },
+        ],
+      });
+      const failed = await h.settle((await h.start(saved.taskId)).runId);
+      assert.equal(failed.run.status, 'failed', producer);
+      assert.equal(failed.run.errorCode, 'TASK_BINDING_MISSING');
+      assert.equal(failed.run.steps.find(s => s.nodeId === producer)?.status, 'skipped');
+      assert.equal(failed.run.steps.find(s => s.nodeId === 'merge')?.output, null);
+      assert.equal((await h.service.dataList({ taskId: saved.taskId })).items.length, 0);
+
+      // These names remain valid when their actual producer executes.
+      const completed = await h.settle((await h.start(saved.taskId, saved.revision, true)).runId);
+      assert.equal(completed.run.status, 'succeeded');
+      assert.deepEqual(completed.run.steps.find(s => s.nodeId === 'merge')?.output, { value: 42 });
+      assert.deepEqual((await h.service.dataList({ taskId: saved.taskId })).items[0]?.value, { value: 42 });
+    }
+  } finally { await h.close(); }
+});
+
 test('input/output validation and skipped dependencies have explicit execution semantics', async () => {
   const h = await harness();
   try {
@@ -1720,7 +2332,7 @@ test('table subscriptions compose independent workflows with stable snapshots, i
     );
     assert.equal(retried.run.tableEvent!.changes[0].operation, 'delete');
     assert.deepEqual(retried.run.tableEvent!.changes[0].value, { value: 3 });
-    await h.service.delete(saved.taskId);
+    await h.service.delete(saved.taskId, fixed.revision);
     assert.equal((await h.tables.get('observations')).title, '观测输入');
   } finally {
     await h.close();
@@ -2145,7 +2757,7 @@ test('runtime table creation and writes require both declared tools and resource
       (await h.tables.getRow('created_at_runtime', 'one'))!.value,
       { amount: 4 },
     );
-    await h.service.delete(saved.taskId);
+    await h.service.delete(saved.taskId, saved.revision);
     assert.ok(await h.tables.get('created_at_runtime'));
   } finally {
     await h.close();
@@ -2282,6 +2894,45 @@ test('table-triggered authenticated browsers retain explicit source and frame gr
     await h.close();
   }
 });
+
+for (const mode of ['manual-event', 'manual-retry', 'automatic-retry'] as const) {
+  test(`${mode} browsers retain the collection event source scope and canonical UUID grants`, async () => {
+    const h = await harness();
+    try {
+      const source = await h.engine.saveSource({ name: 'Event source', type: 'custom', url: 'https://event.example', code: 'export default async()=>[];' });
+      const other = await h.engine.saveSource({ name: 'Other subscribed source', type: 'custom', url: 'https://other.example', code: 'export default async()=>[];' });
+      const openNode = (sourceId: string) => ({
+        ...node('open', `return ctx.tools.call('browser_session_open',{sourceId:'${sourceId}',url:'https://event.example'});`),
+        tools: ['browser_session_open'], browserSourceIds: [source.id, other.id],
+      });
+      const original = randomUUID();
+      const outside = randomUUID();
+      const rebound = mode==='manual-retry';
+      let saved = await h.service.save({ name: 'Event browser scope', enabled: true,
+        ...(rebound ? {resourceBindings:{sources:{[original]:source.id,[outside]:other.id}}}:{}),
+        onCollection: { sourceIds: [source.id, other.id], batchSize: 1 }, nodes: [openNode(rebound?outside:other.id)] });
+      const collection = createCollectionStore(h.db);
+      const collected = await collection.startRun(source);
+      await collection.complete(collected.id, source.id, [{ externalId: 'first', title: 'Event input' }], []);
+      let started = await h.service.start(saved.taskId, { revision: saved.revision, requestId: randomUUID() }, mode === 'manual-event' ? 'manual' : 'collection');
+      let denied = (await h.settle(started.runId)).run;
+      assert.equal(denied.status, 'failed');
+      assert.equal(denied.errorCode, 'TASK_RESOURCE_DENIED');
+      if (mode !== 'manual-event') {
+        if (mode === 'automatic-retry') await h.db.query("UPDATE processing_runs SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1", [denied.id]);
+        started = await h.service.start(saved.taskId, { revision: saved.revision, requestId: randomUUID(), retryRunId: denied.id }, mode === 'automatic-retry' ? 'retry' : 'manual');
+        denied = (await h.settle(started.runId)).run;
+        assert.equal(denied.status, 'failed');
+        assert.equal(denied.errorCode, 'TASK_RESOURCE_DENIED');
+      }
+      assert.equal(h.browserOwners.length, 0, 'a declared source outside this event must never receive an authenticated session');
+      saved = await h.service.save({ ...saved.task.definition, nodes: [openNode((rebound?original:source.id).toUpperCase())] }, saved.taskId, saved.revision);
+      const allowed = (await h.settle((await h.service.start(saved.taskId, { revision: saved.revision, requestId: randomUUID(), retryRunId: denied.id })).runId)).run;
+      assert.equal(allowed.status, 'succeeded', 'the event source remains authorized, including an equivalent uppercase UUID');
+      assert.equal(h.browserOwners.length, 1);
+    } finally { await h.close(); }
+  });
+}
 
 test('source-authenticated embedded frames require both source and explicit origin grants', async () => {
   const h = await harness();
@@ -3634,7 +4285,7 @@ test('dataset handoffs validate their producer and protect retained data until c
     const run = await h.settle((await h.start(consumer.taskId)).runId);
     assert.equal(run.run.status, 'succeeded');
     assert.match(JSON.stringify(run.run.steps[0].output), /Finding/);
-    await assert.rejects(h.service.delete(producer.taskId), {
+    await assert.rejects(h.service.delete(producer.taskId, producer.revision), {
       code: 'TASK_WORKFLOW_IN_USE',
     });
     assert.equal(
@@ -3659,7 +4310,7 @@ test('dataset handoffs validate their producer and protect retained data until c
       consumer.taskId,
       consumer.revision,
     );
-    await h.service.delete(producer.taskId);
+    await h.service.delete(producer.taskId, producer.revision);
     await assert.rejects(h.service.get(producer.taskId), {
       code: 'TASK_NOT_FOUND',
     });
@@ -3856,6 +4507,185 @@ test('due calendar work is not starved by the scan limit and idle event subscrip
     await h.close();
   }
 });
+
+test('concurrent workflow admission reserves capacity before asynchronous preparation', async () => {
+  let releaseModel!: () => void;
+  const modelGate = new Promise<void>((resolve) => {
+    releaseModel = resolve;
+  });
+  const h = await harness(async () => {
+    await modelGate;
+    return { content: 'done', model: 'fixture' };
+  });
+  let releasePreparation!: () => void;
+  const preparationGate = new Promise<void>((resolve) => {
+    releasePreparation = resolve;
+  });
+  let ready!: () => void;
+  const fourPreparing = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const originalGet = h.store.get;
+  try {
+    // Rejected preparation must release its reservation without allocating a run.
+    for (let i = 0; i < 5; i++)
+      await assert.rejects(h.start(randomUUID()), { code: 'TASK_NOT_FOUND' });
+    const tasks = [];
+    for (let i = 0; i < 5; i++)
+      tasks.push(
+        await h.service.save({
+          name: 'Concurrent ' + i,
+          nodes: [node('work', "return ctx.ai.run('bounded work');")],
+        }),
+      );
+    let preparing = 0;
+    h.store.get = async (id) => {
+      if (++preparing === 4) ready();
+      await preparationGate;
+      return originalGet(id);
+    };
+    const requests = tasks.map(() => ({
+      revision: 1,
+      requestId: randomUUID(),
+    }));
+    const starts = Promise.allSettled(
+      tasks.map((t, i) => h.service.start(t.taskId, requests[i])),
+    );
+    await fourPreparing;
+    releasePreparation();
+    const outcomes = await starts;
+    const accepted = outcomes.filter((r) => r.status === 'fulfilled');
+    const rejected = outcomes.filter((r) => r.status === 'rejected');
+    assert.equal(accepted.length, 4);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason.code, 'TASK_CAPACITY');
+    assert.equal(
+      (await h.db.query('SELECT id FROM processing_runs')).rows.length,
+      4,
+    );
+    // A confirmed request can still be read idempotently while every slot is occupied.
+    const index = outcomes.findIndex((r) => r.status === 'fulfilled');
+    assert.deepEqual(
+      await h.service.start(tasks[index].taskId, requests[index]),
+      accepted[0].value,
+    );
+    releaseModel();
+    for (const result of accepted) await h.settle(result.value.runId);
+    const waiting = outcomes.findIndex((r) => r.status === 'rejected');
+    await h.settle(
+      (await h.service.start(tasks[waiting].taskId, requests[waiting])).runId,
+    );
+  } finally {
+    releasePreparation();
+    releaseModel();
+    h.store.get = originalGet;
+    await h.close();
+  }
+});
+
+test('an edit in progress cannot consume a due automatic retry', async () => {
+  const h = await harness();
+  const originalSave = h.store.save;
+  let entered!: () => void, release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let saving: Promise<unknown> | undefined;
+  try {
+    const task = await h.service.save({
+      name: 'Retry through edit',
+      enabled: true,
+      nodes: [node('work', "throw new Error('fixture fault');")],
+    });
+    await h.service.tick();
+    const failed = (await h.service.get(task.taskId)).runs[0];
+    assert.equal((await h.settle(failed.id)).run.status, 'failed');
+    await h.db.query(
+      "UPDATE processing_runs SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+      [failed.id],
+    );
+    h.store.save = async (...args) => {
+      entered();
+      await gate;
+      return originalSave(...args);
+    };
+    saving = h.service.save(
+      { ...task.task.definition, nodes: [node('work', "return 'recovered';")] },
+      task.taskId,
+      task.revision,
+    );
+    void saving.catch(() => {});
+    await ready;
+    await h.service.tick();
+    assert.ok(
+      (await h.service.getRun(failed.id)).run.retryAt,
+      'a temporary edit lock must retain the pending retry',
+    );
+    release();
+    await saving;
+    await h.service.tick();
+    const history = (await h.service.get(task.taskId)).runs;
+    assert.equal(history.length, 2);
+    assert.equal((await h.settle(history[0].id)).run.status, 'succeeded');
+  } finally {
+    release();
+    await Promise.allSettled([saving]);
+    h.store.save = originalSave;
+    await h.close();
+  }
+});
+
+for (const gated of [false, true])
+  test(`idle table subscriptions yield bounded scans to later table and interval work${gated ? ' while configuration is gated' : ''}`, async () => {
+    const h = await harness(
+      undefined,
+      {},
+      gated
+        ? async (task) => !task.definition.name.startsWith('Idle ')
+        : undefined,
+    );
+    try {
+      for (const id of ['idle_scan_inputs', 'ready_scan_inputs'])
+        await h.tables.save({ id, title: id, schema: { type: 'object' } });
+      for (let i = 0; i < 21; i++) {
+        const idle = await h.service.save({
+          name: 'Idle ' + i,
+          enabled: true,
+          onTable: { tableId: 'idle_scan_inputs' },
+          nodes: [node('read')],
+        });
+        await h.db.query(
+          "UPDATE processing_tasks SET next_run_at='2000-01-01' WHERE id=$1",
+          [idle.taskId],
+        );
+      }
+      const table = await h.service.save({
+        name: 'Ready table',
+        enabled: true,
+        onTable: { tableId: 'ready_scan_inputs' },
+        nodes: [node('read', 'return ctx.tableEvent;')],
+      });
+      const interval = await h.service.save({
+        name: 'Ready interval',
+        enabled: true,
+        nodes: [node('work')],
+      });
+      await h.tables.putRow('ready_scan_inputs', 'ready', { value: 1 });
+      await h.service.tick();
+      assert.equal((await h.service.get(table.taskId)).runs.length, 0);
+      await h.service.tick();
+      for (const task of [table, interval]) {
+        const history = (await h.service.get(task.taskId)).runs;
+        assert.equal(history.length, 1, task.task.definition.name);
+        assert.equal((await h.settle(history[0].id)).run.status, 'succeeded');
+      }
+    } finally {
+      await h.close();
+    }
+  });
 
 test('dynamic workflow calls route independently and owner task/step overrides supersede authored needs', async () => {
   const models: string[] = [];
@@ -4161,7 +4991,7 @@ test('automatic table retries are durable, bounded and alternate with new conten
     assert.equal(failed.status, 'failed');
     assert.ok(failed.retryAt);
     assert.ok(
-      Date.parse(failed.retryAt) - Date.parse(failed.finishedAt!) >= 59_000,
+      Date.parse(failed.retryAt) - Date.parse(failed.finishedAt!) >= 299_000,
     );
     await h.service.tick();
     const good = (
@@ -4189,7 +5019,7 @@ test('automatic table retries are durable, bounded and alternate with new conten
     assert.equal(retry1.status, 'failed');
     assert.ok(retry1.retryAt);
     assert.ok(
-      Date.parse(retry1.retryAt) - Date.parse(retry1.finishedAt!) >= 299_000,
+      Date.parse(retry1.retryAt) - Date.parse(retry1.finishedAt!) >= 1_499_000,
     );
     assert.equal((await h.service.getRun(failed.id)).run.retryAt, null);
     assert.equal((await h.service.get(saved.taskId)).task.tableCursor, cursor);
@@ -4425,7 +5255,7 @@ test('restart retains the remaining automatic retry budget and incompatible scop
     assert.ok(recovered.retryAt);
     assert.ok(
       Date.parse(recovered.retryAt) - Date.parse(recovered.finishedAt!) >=
-        299_000,
+        1_499_000,
     );
     await h.db.query(
       "UPDATE processing_runs SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1",
@@ -4484,6 +5314,73 @@ test('changing the automatic trigger family cancels stale retry admission instea
   }
 });
 
+test('a retry backlog cannot monopolize the only execution slot ahead of another subscriber', async () => {
+  const h = await harness(undefined, {}, undefined, 1);
+  try {
+    await h.tables.save({
+      id: 'fair_inputs',
+      title: 'Inputs',
+      schema: { type: 'object' },
+    });
+    const waiting = await h.service.save({
+      name: 'Waiting subscriber',
+      enabled: false,
+      onTable: { tableId: 'fair_inputs', batchSize: 1 },
+      nodes: [node('read', 'return ctx.tableEvent;')],
+    });
+    const busy = await h.service.save({
+      name: 'Retrying subscriber',
+      enabled: true,
+      onTable: { tableId: 'fair_inputs', batchSize: 1 },
+      nodes: [
+        node(
+          'read',
+          "if(!ctx.retryOfRunId)return ctx.fail('TASK_SAMPLE_FAILED','Retry later');return 'retried';",
+        ),
+      ],
+    });
+    await h.tables.putRow('fair_inputs', 'pending', {});
+    await h.service.tick();
+    const failed = (
+      await h.settle((await h.service.get(busy.taskId)).runs[0].id)
+    ).run;
+    assert.equal(failed.trigger, 'table');
+    const current = (await h.service.get(waiting.taskId)).task;
+    await h.service.save(
+      { ...current.definition, enabled: true },
+      waiting.taskId,
+      current.revision,
+    );
+    await h.db.query(
+      "UPDATE processing_runs SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+      [failed.id],
+    );
+    await h.db.query(
+      "UPDATE processing_tasks SET next_run_at='2020-01-01' WHERE id=$1",
+      [waiting.taskId],
+    );
+    await h.service.tick();
+    const served = (await h.service.get(waiting.taskId)).runs[0];
+    assert.ok(
+      served,
+      'the waiting subscriber must be admitted before the busy retry',
+    );
+    assert.equal((await h.settle(served.id)).run.status, 'succeeded');
+    assert.equal((await h.service.get(waiting.taskId)).tableBacklog!.count, 0);
+    assert.equal((await h.service.get(busy.taskId)).runs.length, 1);
+    // Fairness must retain, rather than cancel or lose, the due retry.
+    await h.service.tick();
+    const retried = (
+      await h.settle((await h.service.get(busy.taskId)).runs[0].id)
+    ).run;
+    assert.equal(retried.trigger, 'retry');
+    assert.equal(retried.status, 'succeeded');
+    assert.equal(retried.retryOfRunId, failed.id);
+  } finally {
+    await h.close();
+  }
+});
+
 test('due retries are not starved by the scan limit and idle event subscriptions', async () => {
   const h = await harness();
   try {
@@ -4522,6 +5419,9 @@ test('due retries are not starved by the scan limit and idle event subscriptions
       [failed.id],
     );
     await h.service.tick();
+    // Empty subscribers rotate out of the bounded scan without an absolute
+    // retry priority that could starve unrelated runnable workflows.
+    await h.service.tick();
     const retry = (
       await h.settle((await h.service.get(saved.taskId)).runs[0].id)
     ).run;
@@ -4530,4 +5430,536 @@ test('due retries are not starved by the scan limit and idle event subscriptions
   } finally {
     await h.close();
   }
+});
+
+for (const failingNode of ['read', 'transform']) {
+  test(`automatic retry of ${failingNode} continues dependent nodes and triggers the downstream subscriber`, async () => {
+    const h = await harness();
+    try {
+      await h.tables.save({
+        id: 'retry_chain_inputs',
+        title: 'Inputs',
+        schema: { type: 'object' },
+      });
+      await h.tables.save({
+        id: 'retry_chain_outputs',
+        title: 'Outputs',
+        schema: { type: 'object' },
+      });
+      const consumer = await h.service.save({
+        name: 'Consume finished output',
+        enabled: true,
+        onTable: { tableId: 'retry_chain_outputs', batchSize: 1 },
+        nodes: [
+          node(
+            'consume',
+            "return ctx.results.save('received','Received',ctx.tableEvent);",
+          ),
+        ],
+      });
+      const failure = (id: string) =>
+        id === failingNode
+          ? "if(!ctx.retryOfRunId)return ctx.fail('TASK_SAMPLE_FAILED','Temporary execution failure');"
+          : '';
+      const producer = await h.service.save({
+        name: 'Retry the complete chain',
+        enabled: true,
+        onTable: { tableId: 'retry_chain_inputs', batchSize: 1 },
+        nodes: [
+          node(
+            'read',
+            failure('read') +
+              'return {value:ctx.tableEvent?.changes[0].value ?? null};',
+          ),
+          node(
+            'transform',
+            failure('transform') +
+              'return {value:ctx.steps.read,transformed:true};',
+            ['read'],
+          ),
+          {
+            ...node(
+              'publish',
+              "await ctx.tools.call('table_rows_put',{tableId:'retry_chain_outputs',key:'result',value:{ready:true,content:ctx.steps.transform}});return {published:true};",
+              ['transform'],
+            ),
+            tools: ['table_rows_put'],
+            tables: [{ id: 'retry_chain_outputs', access: 'write' }],
+          },
+        ],
+      });
+      await h.tables.putRow('retry_chain_inputs', 'input', {
+        text: 'original',
+      });
+      await h.service.tick();
+      const failed = (
+        await h.settle((await h.service.get(producer.taskId)).runs[0].id)
+      ).run;
+      assert.equal(failed.status, 'failed');
+      assert.equal(
+        failed.steps.find((s) => s.nodeId === failingNode)!.status,
+        'failed',
+      );
+      assert.equal(
+        failed.steps.find((s) => s.nodeId === 'publish')!.status,
+        'skipped',
+      );
+      assert.equal((await h.service.get(consumer.taskId)).runs.length, 0);
+      assert.equal(
+        Date.parse(failed.retryAt!) - Date.parse(failed.finishedAt!),
+        300_000,
+      );
+      const cursor = (await h.service.get(producer.taskId)).task.tableCursor;
+      await h.db.query(
+        "UPDATE processing_runs SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        [failed.id],
+      );
+      await h.service.tick();
+      const retry = (
+        await h.settle((await h.service.get(producer.taskId)).runs[0].id)
+      ).run;
+      assert.equal(retry.trigger, 'retry');
+      assert.equal(retry.retryOfRunId, failed.id);
+      assert.equal(retry.status, 'succeeded');
+      assert.deepEqual(
+        retry.steps.map((s) => [s.nodeId, s.status]),
+        [
+          ['read', 'succeeded'],
+          ['transform', 'succeeded'],
+          ['publish', 'succeeded'],
+        ],
+      );
+      assert.equal(
+        (
+          (await h.tables.getRow('retry_chain_outputs', 'result'))!.value as {
+            ready: boolean;
+          }
+        ).ready,
+        true,
+      );
+      assert.equal(
+        (await h.service.get(producer.taskId)).task.tableCursor,
+        cursor,
+      );
+      // Exercise ordinary automatic dispatch after the retry's committed output.
+      for (
+        let i = 0;
+        i < 20 && !(await h.service.get(consumer.taskId)).runs.length;
+        i++
+      )
+        await h.service.tick();
+      const downstream = (
+        await h.settle((await h.service.get(consumer.taskId)).runs[0].id)
+      ).run;
+      assert.equal(downstream.trigger, 'table');
+      assert.equal(downstream.status, 'succeeded');
+      assert.equal(
+        (downstream.tableEvent!.changes[0].value as { ready: boolean }).ready,
+        true,
+      );
+      assert.equal((await h.service.getRun(failed.id)).run.status, 'failed');
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+for (const order of ['prune-first', 'expand-first'] as const)
+  test(
+    `collection scope and pruning serialize observed backlog: ${order}`,
+    { skip: !process.env.OMNIWEAVER_POSTGRES_SMOKE_ADMIN },
+    async () => {
+      const app = await setup();
+      const query = app.db.query.bind(app.db);
+      let gate = true;
+      const wrap =
+        (query: typeof app.db.query) => (sql: string, params?: unknown[]) => {
+          if (gate && sql.includes('WITH subscribers AS MATERIALIZED')) {
+            gate = false;
+            sql = sql.replace(
+              /FROM collection_changes(\s+)WHERE sequence/,
+              'FROM collection_changes CROSS JOIN (SELECT pg_sleep(2)) AS audit_pruning_gate$1WHERE sequence',
+            );
+          }
+          return query(sql, params);
+        };
+      const store = createTaskStore({
+        ...app.db,
+        query: wrap(query),
+        transaction: (fn) =>
+          app.db.transaction((tx) =>
+            fn({ ...tx, query: wrap(tx.query.bind(tx)) }),
+          ),
+      });
+      const pending = async (sourceId: string) =>
+        Number(
+          (
+            await query(
+              'SELECT count(*) AS n FROM collection_changes WHERE source_id=$1',
+              [sourceId],
+            )
+          ).rows[0].n,
+        );
+      try {
+        const source = await app.engine.saveSource({
+          name: 'Existing source',
+          type: 'custom',
+          url: 'https://existing.example/',
+          enabled: false,
+          code: 'export default async()=>[];',
+        });
+        const other = await app.engine.saveSource({
+          name: 'Additional source',
+          type: 'custom',
+          url: 'https://additional.example/',
+          enabled: false,
+          code: 'export default async()=>[];',
+        });
+        const id = randomUUID();
+        const definition = taskDefinitionSchema.parse({
+          name: 'Paused subscriber',
+          enabled: false,
+          onCollection: { sourceIds: [source.id] },
+          nodes: [
+            {
+              id: 'read',
+              name: 'Read event',
+              code: 'export default async(ctx)=>ctx.event;',
+            },
+          ],
+        });
+        const saved = await store.save(id, definition);
+        const collectionRun = await app.store.startRun(other);
+        await app.store.complete(
+          collectionRun.id,
+          other.id,
+          [{ externalId: 'retained', title: 'Newly covered event' }],
+          [],
+        );
+        assert.equal(await pending(other.id), 1);
+        const expand = () =>
+          store.save(
+            id,
+            {
+              ...definition,
+              onCollection: { ...definition.onCollection!, sourceIds: [] },
+            },
+            saved!.revision,
+          );
+        const firstExpansion =
+          order === 'expand-first' ? await expand() : undefined;
+        const pruning = store.pruneChanges();
+        let waiting = false;
+        for (let i = 0; i < 200; i++) {
+          waiting = !!(
+            await query(
+              "SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND query LIKE '%audit_pruning_gate%' AND wait_event='PgSleep'",
+            )
+          ).rows.length;
+          if (waiting) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.ok(
+          waiting,
+          'The actual prune statement must be inside its existing snapshot',
+        );
+        const expanded = firstExpansion ?? (await expand());
+        assert.equal(expanded!.collectionCursor, saved!.collectionCursor);
+        const before = await pending(other.id);
+        assert.ok(before === 0 || before === 1);
+        await pruning;
+        const after = await pending(other.id);
+        if (order === 'expand-first') assert.equal(after, 1);
+        assert.equal(
+          after,
+          before,
+          'Confirmed subscription backlog cannot disappear when older pruning completes',
+        );
+        await store.pruneChanges();
+        assert.equal(await pending(other.id), after);
+        await store.save(id, definition, expanded!.revision);
+        await store.pruneChanges();
+        assert.equal(await pending(other.id), 0);
+      } finally {
+        await app.db.close();
+      }
+    },
+  );
+
+test('rolled-back history cleanup retries its original scan window', async () => {
+  const app = await setup();
+  let rollback = false;
+  const store = createTaskStore(
+    {
+      ...app.db,
+      transaction: (fn) =>
+        app.db.transaction(async (tx) => {
+          const value = await fn(tx);
+          if (rollback) {
+            rollback = false;
+            throw new Error('fixture cleanup rollback');
+          }
+          return value;
+        }),
+    },
+    1,
+  );
+  try {
+    const source = await app.engine.saveSource({
+      name: 'Subscribed source',
+      type: 'custom',
+      url: 'https://subscribed.example/',
+      enabled: false,
+      code: 'export default async()=>[];',
+    });
+    const other = await app.engine.saveSource({
+      name: 'Unmatched source',
+      type: 'custom',
+      url: 'https://unmatched.example/',
+      enabled: false,
+      code: 'export default async()=>[];',
+    });
+    const id = randomUUID();
+    await store.save(
+      id,
+      taskDefinitionSchema.parse({
+        name: 'Paused subscription',
+        enabled: false,
+        onCollection: { sourceIds: [source.id] },
+        nodes: [
+          {
+            id: 'read',
+            name: 'Read',
+            code: 'export default async(ctx)=>ctx.event;',
+          },
+        ],
+      }),
+    );
+    const run = await app.store.startRun(other);
+    await app.store.complete(
+      run.id,
+      other.id,
+      [
+        { externalId: 'first', title: 'First' },
+        { externalId: 'second', title: 'Second' },
+      ],
+      [],
+    );
+    const read = async () =>
+      (
+        await app.db.query(
+          'SELECT sequence::text AS sequence FROM collection_changes ORDER BY sequence',
+        )
+      ).rows.map((r) => String(r.sequence));
+    const original = await read();
+    assert.equal(original.length, 2);
+    rollback = true;
+    await assert.rejects(store.pruneChanges(), /fixture cleanup rollback/);
+    assert.deepEqual(await read(), original);
+    await store.pruneChanges();
+    assert.deepEqual(await read(), [original[1]]);
+    await store.pruneChanges();
+    assert.deepEqual(await read(), []);
+  } finally {
+    await app.db.close();
+  }
+});
+
+test('per-node capability budgets support long segmented work and preserve the default admission limit', async () => {
+  const h = await harness();
+  try {
+    const body =
+      "for(let index=0;index<70;index++)await ctx.data.get('cache','piece-'+index);return {complete:true};";
+    const ordinary = await h.service.save({
+      name: 'Default call budget',
+      nodes: [node('read', body)],
+    });
+    const limited = await h.settle((await h.start(ordinary.taskId)).runId);
+    assert.equal(limited.run.status, 'failed');
+    assert.equal(limited.run.steps[0].events.length, 64);
+    const extended = await h.service.save({
+      name: 'Segmented call budget',
+      nodes: [{ ...node('read', body), maxCalls: 128 }],
+    });
+    const complete = await h.settle((await h.start(extended.taskId)).runId);
+    assert.equal(complete.run.status, 'succeeded');
+    assert.deepEqual(complete.run.steps[0].output, { complete: true });
+    assert.equal(
+      taskDefinitionSchema.safeParse({
+        name: 'Excessive',
+        nodes: [{ ...node('read'), maxCalls: 513 }],
+      }).success,
+      false,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('task model business text stays faithful while known credentials remain protected', async () => {
+  const credential = 'fixture-task-known-model-credential';
+  const business =
+    'Bearer bonds are debt securities. Public JSON {"password":"example","token":42,"secret":false} is ordinary business data.';
+  const h = await harness(async () => ({
+    content: business + ' ' + credential,
+    model: 'fixture',
+  }));
+  try {
+    await h.settings.update({ apiKey: credential });
+    const task = await h.service.save({
+      name: 'Faithful model response',
+      nodes: [
+        node(
+          'agent',
+          "const text = await ctx.ai.run('Explain the public example', {useTools:false}); await ctx.data.put('examples','one',{title:'Original explanation',value:{text}}); await ctx.results.save('explanation','Explanation',text); return text;",
+        ),
+      ],
+    });
+    const result = await h.settle((await h.start(task.taskId)).runId);
+    const expected = business + ' [redacted]';
+    assert.equal(result.run.status, 'succeeded');
+    assert.equal(result.run.steps[0].output, expected);
+    assert.equal(result.results[0].content, expected);
+    const saved = await h.service.dataGet(task.taskId, 'examples', 'one');
+    assert.deepEqual(saved?.value, { text: expected });
+    assert.equal(JSON.stringify(result).includes(credential), false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('imported HTTP account bindings resolve only for granted nodes and still enforce the destination policy',async()=>{
+  const original=randomUUID(),local=randomUUID(),other=randomUUID();
+  const lookups:string[]=[];
+  let calls=0;
+  const h=await harness(undefined,{
+    authStore:{getConnection:async(id:string)=>{
+      lookups.push(id);
+      return {id,policy:{network:[{id:'read',origin:'https://prices.example',pathPrefix:'/prices',methods:['GET'],publicResponsePaths:['/total']}]},credentialTargets:[{secretName:'session',format:'secret'}]};
+    }},
+    auth:{resolveCredential:async(id:string)=>{assert.equal(id,local);return 'fixture-only'}},
+    taskRequest:async(url:string)=>{calls++;return {url,status:200,headers:{},setCookies:[],body:Buffer.from('{"total":4}')}} ,
+  } as unknown as PlatformServices);
+  try{
+    const execute=async(origin:string,allowed:boolean)=>{
+      const saved=await h.service.save({
+        name:'Read prices',resourceBindings:{http:{[original]:local}},
+        nodes:[{...node('grant'),tools:['http_request'],httpAuthConnectionIds:[local]},
+        {...node('call',`return ctx.tools.call('http_request',{url:'https://${origin}/prices',method:'GET',auth:{connectionId:'${original}',grant:'read',secretName:'session'}});`,['grant']),tools:['http_request'],httpAuthConnectionIds:[allowed?local:other]}],
+      });
+      return (await h.settle((await h.start(saved.taskId,1,{})).runId)).run;
+    };
+    assert.equal((await execute('prices.example',false)).errorCode,'TASK_RESOURCE_DENIED');
+    assert.deepEqual(lookups,[]);
+    assert.equal((await execute('other.example',true)).errorCode,'AUTH_REQUEST_DENIED');
+    assert.equal((await execute('prices.example',true)).status,'succeeded');
+    assert.deepEqual(lookups,[local,local]);
+    assert.equal(calls,1);
+  }finally{await h.close();}
+});
+
+test('workflow retry minutes apply to failures and restart, withdrawing retries preserves later input', async()=>{
+  const h=await harness();
+  try{
+    const fail=node('check',"return ctx.fail('TASK_SAMPLE_FAILED','fixture');");
+    const definition={name:'Retry timing',enabled:true,intervalSeconds:3600,nodes:[fail]};
+    for(const retryMinutes of [[1],[50,25,10],[-1],[5.1],[1441]])
+      assert.equal((await h.service.validate({...definition,retryMinutes})).valid,false);
+    const saved=await h.service.save({...definition,retryMinutes:[15]});
+    const launch=async(revision:number)=>{
+      const run=await h.service.start(saved.taskId,{requestId:randomUUID(),revision},'schedule');
+      return (await h.settle(run.runId)).run;
+    };
+    const failed=await launch(saved.revision);
+    assert.equal(failed.status,'failed');
+    assert.equal(failed.retryLimit,1);
+    assert.equal(Date.parse(failed.retryAt!)-Date.parse(failed.finishedAt!),15*60000);
+    assert.equal((await h.service.get(saved.taskId)).runs[0].retryLimit,1);
+    assert.equal((await h.service.list()).find(t=>t.id===saved.taskId)?.lastAutomaticRun?.retryLimit,1);
+    await h.db.query("UPDATE processing_runs SET status='running',finished_at=NULL,retry_at=NULL WHERE id=$1",[failed.id]);
+    await h.store.recover();
+    const interrupted=(await h.service.getRun(failed.id)).run;
+    assert.equal(interrupted.status,'interrupted');
+    assert.ok(Math.abs(Date.parse(interrupted.retryAt!)-Date.parse(interrupted.finishedAt!)-15*60000)<100);
+    const next=await h.service.save({...definition,retryMinutes:[]},saved.taskId,saved.revision);
+    assert.equal((await h.service.getRun(failed.id)).run.retryAt,null);
+    // A previously admitted run can finish after an operator withdrew retries.
+    await h.db.query("UPDATE processing_runs SET status='running',finished_at=NULL WHERE id=$1",[failed.id]);
+    await h.store.recover();
+    assert.equal((await h.service.getRun(failed.id)).run.retryAt,null);
+    await h.db.query("UPDATE processing_tasks SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1",[saved.taskId]);
+    const later=await launch(next.revision);
+    assert.equal(later.status,'failed');
+    assert.equal(later.retryAt,null);
+    await h.db.query("UPDATE processing_runs SET status='running',finished_at=NULL WHERE id=$1",[later.id]);
+    await h.store.recover();
+    assert.equal((await h.service.getRun(later.id)).run.retryAt,null);
+  }finally{await h.close();}
+});
+
+test('topic workflow creation attaches the starter atomically and refuses a stale topic', async t => {
+  const h=await harness();
+  t.after(h.close);
+  const {createTopicService}=await import('../src/topics/service.ts');
+  const {readBundled}=await import('../src/applications/packages.ts');
+  const topics=createTopicService(h.db);
+  const saved=await topics.save({definition:{name:'Orders'}});
+  const topic={id:saved.id,revision:saved.revision};
+  const {manifest}=await readBundled('workflows');
+  for (const starter of manifest.starters!) {
+    const definition={name:starter.title,input:{rows:[]},nodes:[{id:'start',name:starter.title,tools:[],code:starter.code}]};
+    const args={definition,topic};
+    const {taskId}=await h.tools.invoke('tasks_save',args) as {taskId:string};
+    const next=await topics.get(topic.id);
+    assert.equal(next.taskIds.at(-1),taskId);
+    assert.equal(next.revision,topic.revision+1);
+    await assert.rejects(h.tools.invoke('tasks_save',args),{code:'TOPIC_REVISION_CONFLICT'});
+    assert.equal((await h.service.list()).length,next.taskIds.length);
+    topic.revision=next.revision;
+  }
+});
+
+test('application compute tools need an explicit grant at both ends and withdrawal gates a published workflow',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const base=await setup();
+  t.after(()=>base.db.close());
+  const apps=await openApplications(base.db);
+  const h=await harness(undefined,{applications:apps,operationExecutor:fixtureExecute});
+  t.after(h.close);
+  const name='topics__calculate_amount';
+  const contract=async()=> (await h.tools.invoke('tasks_contract',{}) as {platformTools:string[]}).platformTools;
+  const define=(workflow:boolean,multiplier=3)=>apps.changeOperation({
+    id:'topics',revision:apps.list().revision,action:'save',operation:{
+      name,title:'Calculate amount',description:'Compute a total',group:'topics',
+      handler:{kind:'compute',workflow,input:{units:'integer'},code:`export default ({input}:import('@omniweaver/operation').Input)=>Number(input.units)*${multiplier}`},
+    }
+  });
+  const code=`import type {TaskContext} from '@omniweaver/task';
+    export default async (ctx:TaskContext)=>ctx.tools.call('${name}',{units:7});`;
+  const definition={name:'Local computation',nodes:[{id:'calc',name:'Calculation',tools:[name],code}]};
+  await define(false);
+  assert.ok(!(await contract()).includes(name));
+  await assert.rejects(h.service.save(definition),{code:'TASK_TOOL_DENIED'});
+  await define(true);
+  assert.ok((await contract()).includes(name));
+  const components=await h.tools.invoke('platform_components',{}) as {components:{id:string;runtime:string[];authoring:string[]}[]};
+  const owner=components.components.find(component=>component.id==='topics')!;
+  assert.ok(owner.authoring.includes(name)&&owner.runtime.includes(name));
+  const denied=await h.service.save({...definition,nodes:[{...definition.nodes[0],tools:[]}]});
+  const ungranted=await h.settle((await h.start(denied.taskId)).runId);
+  assert.equal(ungranted.run.status,'failed');
+  const saved=await h.service.save({...definition,input:{},nodes:[{...definition.nodes[0],outputSchema:{type:'object'}}],service:{name:'biz_compute_amount',outputNode:'calc',description:'Calculate total'},inputSchema:{type:'object'}});
+  const run=async()=> (await h.settle((await h.start(saved.taskId)).runId)).run;
+  const first=await run();
+  assert.equal(first.status,'succeeded');
+  assert.deepEqual(first.steps[0].output,{result:21});
+  await define(true,4);
+  assert.deepEqual((await run()).steps[0].output,{result:28});
+  await define(false);
+  assert.equal(h.service.publications().length,0);
+  await assert.rejects(run(),{code:'APPLICATION_DISABLED'});
+  await define(true);
+  assert.equal(h.service.publications()[0].name,'biz_compute_amount');
+  await apps.change({id:'topics',action:'disable',revision:apps.list().revision});
+  await assert.rejects(run(),{code:'APPLICATION_DISABLED'});
 });

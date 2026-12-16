@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
+import { SdkError } from './errors.ts';
 import {
   link,
   mkdir,
   open,
+  opendir,
   readFile,
   readdir,
   rename,
@@ -36,7 +38,8 @@ export interface AssetStore {
       expectedHash?: string;
     },
   ): Promise<StoredAsset>;
-  get(id: string): Promise<{ asset: StoredAsset; body: Buffer } | undefined>;
+  /** Host callers that serialize bytes must bound reads before allocation. */
+  get(id: string, maxBytes?: number): Promise<{ asset: StoredAsset; body: Buffer } | undefined>;
   metadata?(id: string): Promise<StoredAsset | undefined>;
   open?(
     id: string,
@@ -98,7 +101,7 @@ function safeContentType(value: string | undefined): string {
     : 'application/octet-stream';
 }
 
-function rasterContentType(prefix: Buffer): string | undefined {
+export function rasterContentType(prefix: Buffer): string | undefined {
   if (
     prefix.length >= 3 &&
     prefix[0] === 0xff &&
@@ -120,12 +123,47 @@ function rasterContentType(prefix: Buffer): string | undefined {
     return 'image/webp';
 }
 
+/** Read only enough of an untyped response to recognize a raster, then replay it. */
+export async function readRasterStream(body: AsyncIterable<Buffer>) {
+  const iterator = body[Symbol.asyncIterator]();
+  const initial: Buffer[] = [];
+  let bytes = 0;
+  while (bytes < 12) {
+    const next = await iterator.next();
+    if (next.done) break;
+    initial.push(next.value);
+    bytes += next.value.length;
+  }
+  const contentType = rasterContentType(Buffer.concat(initial, Math.min(bytes, 12)));
+  if (!contentType) {
+    await iterator.return?.();
+    return undefined;
+  }
+  return {
+    contentType,
+    body: (async function* () {
+      try {
+        yield* initial;
+        while (true) {
+          const next = await iterator.next();
+          if (next.done) break;
+          yield next.value;
+        }
+      } finally {
+        await iterator.return?.();
+      }
+    })(),
+  };
+}
+
 interface AssetInput {
   contentType: string;
   sourceId?: string;
   sourceUrl: string;
   /** Host-owned report files may be reclaimed after all receipt and item references end. */
   reportOwned?: boolean;
+  /** Trusted owner journals reclamation before publishing a file. Never exposed to guests. */
+  beforeStore?: (assetId: string) => Promise<void>;
 }
 
 type FileAsset = StoredAsset & { scoped?: boolean; expiresAt?: string };
@@ -182,6 +220,16 @@ export function createFileAssetStore(
     }
   }
 
+  async function listSourceAssetIds(sourceId: string) {
+    const names = await readdir(directory(sourceId)).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      },
+    );
+    return names.filter((id) => idPattern.test(id));
+  }
+
   async function writeMetadata(item: FileAsset) {
     const path = join(root, item.assetId + '.json');
     const temporary = path + '.' + randomUUID();
@@ -193,28 +241,39 @@ export function createFileAssetStore(
     }
   }
 
-  async function release(sourceId: string, id: string, keepFile = false, reclaimUnscoped = false) {
+  async function release(
+    sourceId: string | undefined,
+    id: string,
+    keepFile: boolean | (() => Promise<boolean>) = false,
+    reclaimUnscoped = false,
+  ) {
     if (!idPattern.test(id)) return;
-    const path = join(directory(sourceId), id);
+    const path = sourceId ? join(directory(sourceId), id) : undefined;
     await exclusive(id, async () => {
       let removedLink = false;
       try {
-        await rm(path);
-        removedLink = true;
+        if (path) await rm(path);
+        removedLink = path !== undefined;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
-      if (!removedLink && !reclaimUnscoped) return;
+      if (sourceId !== undefined && !removedLink && !reclaimUnscoped) return;
       const item = await metadata(id);
       if (!item) {
-        const file = await stat(join(root,id)).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return undefined;
-          throw error;
-        });
-        if (!file) await rm(join(root,id + '.json'), { force: true });
+        const file = await stat(join(root, id)).catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          },
+        );
+        if (!file) await rm(join(root, id + '.json'), { force: true });
         return;
       }
-      if ((!item.scoped && !reclaimUnscoped) || keepFile) return;
+      if (
+        (!item.scoped && !reclaimUnscoped) ||
+        (typeof keepFile === 'function' ? await keepFile() : keepFile)
+      )
+        return;
       const file = await stat(item.storagePath);
       if (file.nlink === 1) {
         await rm(item.storagePath, { force: true });
@@ -263,6 +322,7 @@ export function createFileAssetStore(
       if (input.expectedHash && input.expectedHash !== id)
         throw new Error('ASSET_HASH_MISMATCH');
       return await exclusive(id, async () => {
+        await input.beforeStore?.(id);
         const previous = await metadata(id);
         const detectedType = rasterContentType(prefix);
         const item = previous ?? {
@@ -282,10 +342,13 @@ export function createFileAssetStore(
         if (detectedType) item.contentType = detectedType;
         if (!input.sourceId && !input.reportOwned) item.scoped = false;
         if (input.expiresAt) item.expiresAt = input.expiresAt;
-        if (!previous) await rename(temporary, item.storagePath);
         try {
+          // Metadata precedes the final file publication. A process death can
+          // leave staging bytes or metadata without a file, never an owned
+          // published file whose reclamation metadata has not been written.
           if (!previous || !input.sourceId || repairedType || input.expiresAt)
             await writeMetadata(item);
+          if (!previous) await rename(temporary, item.storagePath);
           if (input.sourceId) await linkSource(id, input.sourceId);
         } catch (error) {
           if (!previous) {
@@ -304,6 +367,27 @@ export function createFileAssetStore(
   }
 
   return {
+    /** Startup only, before admitting writers in this single-process directory. */
+    async recover(signal?: AbortSignal): Promise<void> {
+      signal?.throwIfAborted();
+      const entries = await opendir(root).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        },
+      );
+      if (!entries) return;
+      for await (const entry of entries) {
+        signal?.throwIfAborted();
+        if (
+          entry.isFile() &&
+          /^(?:\.incoming-|[0-9a-f]{64}\.json\.)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(
+            entry.name,
+          )
+        )
+          await rm(join(root, entry.name), { force: true });
+      }
+    },
     save(input: AssetInput & { bytes: Buffer }) {
       return saveStream({
         ...input,
@@ -312,8 +396,19 @@ export function createFileAssetStore(
       });
     },
     saveStream,
+    /** Host persistence and reclamation share these locks; take multiple IDs in one order. */
+    async withReferences<T>(ids: string[], operation: () => Promise<T>): Promise<T> {
+      const ordered = [...new Set(ids.filter((id) => idPattern.test(id)))].sort();
+      function take(index: number): Promise<T> {
+        return index === ordered.length
+          ? operation()
+          : exclusive(ordered[index], () => take(index + 1));
+      }
+      return take(0);
+    },
     metadata,
     release,
+    listSourceAssetIds,
     async claim(sourceId: string, id: string) {
       if (!idPattern.test(id)) return false;
       return exclusive(id, async () => {
@@ -329,31 +424,42 @@ export function createFileAssetStore(
         () => false,
       );
     },
-    async inspectSource(sourceId: string, largest = 0) {
+    async inspectSource(
+      sourceId: string,
+      largest = 0,
+      referencedAssetIds?: AsyncIterable<string>,
+    ) {
       const path = directory(sourceId);
-      const names = await readdir(path).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT') return [];
-          throw error;
-        },
-      );
+      const names = await listSourceAssetIds(sourceId);
+      const seen = referencedAssetIds ? new Set<string>() : undefined;
       let count = 0;
       let bytes = 0;
       const files: { assetId: string; bytes: number }[] = [];
+      function measure(assetId: string, size: number) {
+        count++;
+        bytes += size;
+        if (!largest || (files.length === largest && size < files.at(-1)!.bytes))
+          return;
+        files.push({ assetId, bytes: size });
+        files.sort((a, b) => b.bytes - a.bytes || a.assetId.localeCompare(b.assetId));
+        if (files.length > largest) files.pop();
+      }
       for (const assetId of names) {
-        if (!idPattern.test(assetId)) continue;
         const file = await stat(join(path, assetId)).catch((error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT') return undefined;
           throw error;
         });
         if (!file?.isFile()) continue;
-        count++;
-        bytes += file.size;
-        if (!largest || (files.length === largest && file.size < files.at(-1)!.bytes))
-          continue;
-        files.push({ assetId, bytes: file.size });
-        files.sort((a, b) => b.bytes - a.bytes || a.assetId.localeCompare(b.assetId));
-        if (files.length > largest) files.pop();
+        seen?.add(assetId);
+        measure(assetId, file.size);
+      }
+      if (referencedAssetIds && seen) {
+        for await (const assetId of referencedAssetIds) {
+          if (seen.has(assetId)) continue;
+          seen.add(assetId);
+          const asset = await metadata(assetId);
+          if (asset) measure(assetId, asset.bytes);
+        }
       }
       return { count, bytes, files };
     },
@@ -374,16 +480,14 @@ export function createFileAssetStore(
     },
     async deleteSource(sourceId: string) {
       const path = directory(sourceId);
-      const ids = await readdir(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return [];
-        throw error;
-      });
+      const ids = await listSourceAssetIds(sourceId);
       for (const id of ids) await release(sourceId, id);
       await rm(path, { recursive: true, force: true });
     },
-    async get(id: string) {
+    async get(id: string, maxBytes = MAX_MEDIA_ASSET_BYTES) {
       const asset = await metadata(id);
       if (!asset) return undefined;
+      if (asset.bytes > maxBytes) throw new SdkError('ASSET_TOO_LARGE');
       try {
         const body = await readFile(asset.storagePath);
         return body.length === asset.bytes ? { asset, body } : undefined;

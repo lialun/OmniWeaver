@@ -42,3 +42,5 @@ Final repair record contains the original failure code/message, the AI diagnosis
 the model used, and one final status: `succeeded` (verified repair), `no_change` (unchanged formal collection verified),
 `maintenance` (diagnosis completed, platform/shared artifact still blocks collection),
 `needs_user`, `unfixable` or `failed` (investigation/verification did not complete). A `needs_user` diagnosis names the prerequisite and how to complete it.
+
+When editing or deleting a source, use the exact updatedAt from the reviewed `sources_get` response as expectedUpdatedAt. A conflict means another edit won. Inspect the current definition and reconcile the intended change. Never retry a stale deletion by updating the token alone.

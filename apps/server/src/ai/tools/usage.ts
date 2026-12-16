@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { CollectionError } from '@omniweaver/collector-engine';
 import { usageQuery } from '../usage.ts';
 import type { PlatformServices, ToolAdder } from './index.ts';
@@ -27,5 +28,6 @@ export function registerUsageTools(options: PlatformServices, add: ToolAdder) {
         if (!options.aiUsage) throw new CollectionError('AI_USAGE_UNAVAILABLE');
         return options.aiUsage[method](input);
       },
+      z.looseObject({}),
     );
 }

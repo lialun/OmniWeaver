@@ -1,3 +1,4 @@
+import type { Input as RetryFacts, Decision as RetryDecision } from '../policies/contracts/report-retry.ts';
 import type { createSecretBox } from '../persistence/secrets.ts';
 import {
   createHash,
@@ -29,7 +30,10 @@ import type { LockManager } from '../persistence/locks.ts';
 export const maxReportBodyBytes = 256 * 1024;
 const maxReportAttempts = 8;
 const dynamicReportTimeoutMs = 5000;
-const activeReceipt = `(status IN ('pending','processing') OR (status='failed' AND attempts < ${maxReportAttempts}))`;
+// A stopped receipt keeps its actual attempts. The non-null deadline is
+// infinite until a manual retry reserves capacity and resets it.
+const canRetry = `(attempts < ${maxReportAttempts} AND isfinite(next_attempt_at))`;
+const activeReceipt = `(status IN ('pending','processing') OR (status='failed' AND ${canRetry}))`;
 const maxReportHeaderBytes = 1024;
 const maxReportParserHeaders = 8;
 const contentTypeSchema = z.string().max(256);
@@ -215,6 +219,9 @@ function endpoint(row: Record<string, unknown>): ReportEndpoint {
   };
 }
 export function createReportService(options: {
+  enabled?: () => boolean;
+  dispatchEnabled?: () => boolean;
+  retryDelay?: (facts:RetryFacts,signal:AbortSignal)=>Promise<RetryDecision | undefined>;
   db: Database;
   engine: CollectorEngine;
   locks: LockManager;
@@ -227,6 +234,8 @@ export function createReportService(options: {
   let processing: Promise<void> | undefined;
   let closing = false;
   let activeHandlers = 0;
+  const lifetime = new AbortController();
+  const intake = new Set<Promise<unknown>>();
   const rates = new Map<string, { minute: number; count: number }>();
   const get = async (id: string) => {
     const row = (
@@ -234,6 +243,31 @@ export function createReportService(options: {
     ).rows[0];
     return row ? endpoint(row) : undefined;
   };
+  async function retainReceiptAssets(tx: SqlSession, normalized: string) {
+    await tx.query(
+      `DELETE FROM media_cleanup WHERE source_id IS NULL AND asset_id IN (
+        SELECT value[1] FROM regexp_matches($1::text, '[0-9a-f]{64}', 'g') AS found(value)
+      )`,
+      [normalized],
+    );
+  }
+  async function retireReceipts(tx: SqlSession, endpointId?: string) {
+    await tx.query(
+      `WITH retired AS (
+        DELETE FROM report_receipts WHERE
+          ($1::uuid IS NOT NULL AND endpoint_id=$1) OR
+          ($1::uuid IS NULL AND (
+            (status='succeeded' AND received_at < clock_timestamp()-interval '7 days') OR
+            (status='failed' AND NOT ${canRetry} AND received_at < clock_timestamp()-interval '30 days')
+          )) RETURNING normalized
+      ) INSERT INTO media_cleanup(source_id,asset_id)
+        SELECT NULL, found.value[1] FROM retired
+        CROSS JOIN LATERAL regexp_matches(retired.normalized::text, '[0-9a-f]{64}', 'g') AS found(value)
+        ON CONFLICT DO NOTHING`,
+      [endpointId ?? null],
+    );
+  }
+
   async function enqueue(
     tx: SqlSession,
     endpointId: string,
@@ -246,17 +280,7 @@ export function createReportService(options: {
       response?: ReportResponse;
     } = {},
   ) {
-    if (
-      receipt.items?.length !== 0 &&
-      Number(
-        (
-          await tx.query(
-            `SELECT count(*) AS n FROM report_receipts WHERE ${activeReceipt}`,
-          )
-        ).rows[0].n,
-      ) >= 10000
-    )
-      throw new CollectionError('REPORT_BACKLOG_FULL');
+    if (receipt.items?.length !== 0) await requireBacklogSpace(tx);
     const receiptId = randomUUID();
     await tx.query(
       `INSERT INTO report_receipts(id,endpoint_id,body,request,parser_code,reprocessed_from,idempotency_key_hash,normalized,response,status)
@@ -274,6 +298,7 @@ export function createReportService(options: {
         receipt.items?.length === 0 ? 'succeeded' : 'pending',
       ],
     );
+    if (receipt.items) await retainReceiptAssets(tx, JSON.stringify(receipt.items));
     if (receipt.items?.length !== 0)
       await tx.query(
         `INSERT INTO report_deliveries(receipt_id,source_id,filter_code)
@@ -287,12 +312,25 @@ export function createReportService(options: {
       ...(receipt.response ? { response: receipt.response } : {}),
     };
   }
+  async function requireBacklogSpace(tx: SqlSession) {
+    // Different endpoints share this finite queue, including exhausted retries.
+    await tx.query(
+      "SELECT pg_advisory_xact_lock(hashtext('report-backlog-admission'))",
+    );
+    const result = await tx.query(
+      `SELECT count(*) AS n FROM report_receipts WHERE ${activeReceipt}`,
+    );
+    if (Number(result.rows[0].n) >= 10000)
+      throw new CollectionError('REPORT_BACKLOG_FULL');
+  }
+
   async function priorReceipt(
     tx: SqlSession,
     id: string,
     keyHash: string | undefined,
     request: IncomingReport,
     dynamic: boolean,
+    parserHeaders: string[],
   ) {
     if (!keyHash) return;
     const existing = (
@@ -303,9 +341,12 @@ export function createReportService(options: {
     ).rows[0];
     if (!existing) return;
     const previous = existing.request as ReportRequest;
+    const headerNames = [
+      ...new Set([...Object.keys(previous.headers), ...parserHeaders]),
+    ];
     const captured = captureRequest(
       request,
-      Object.keys(previous.headers),
+      headerNames,
       dynamic || previous.bodyBase64 !== undefined,
     );
     if (
@@ -316,8 +357,8 @@ export function createReportService(options: {
       (previous.contentEncoding ?? 'identity') !==
         (captured.contentEncoding ?? 'identity') ||
       previous.contentType !== captured.contentType ||
-      Object.entries(previous.headers).some(
-        ([name, value]) => captured.headers[name] !== value,
+      headerNames.some(
+        (name) => captured.headers[name] !== previous.headers[name],
       )
     )
       throw new CollectionError('REPORT_IDEMPOTENCY_CONFLICT');
@@ -329,16 +370,18 @@ export function createReportService(options: {
         : {}),
     };
   }
+  const accepting = () => !closing && options.enabled?.() !== false;
+  const dispatching = () => accepting() && options.dispatchEnabled?.() !== false;
   async function tick() {
-    if (closing || processing) return;
+    if (!dispatching() || processing) return;
     processing = (async () => {
-      for (let n = 0; n < 10 && !closing; n++) {
+      for (let n = 0; n < 10 && dispatching(); n++) {
         const row = await db.transaction(async (tx) => {
           const candidate = (
             await tx.query(`SELECT id FROM report_receipts WHERE status IN ('pending','failed')
             AND attempts < ${maxReportAttempts} AND next_attempt_at <= clock_timestamp() ORDER BY received_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`)
           ).rows[0];
-          if (!candidate) return;
+          if (!candidate || !dispatching()) return;
           return (
             await tx.query(
               `UPDATE report_receipts SET status='processing',attempts=attempts+1 WHERE id=$1 RETURNING *`,
@@ -347,6 +390,7 @@ export function createReportService(options: {
           ).rows[0];
         });
         if (!row) break;
+        let phase:RetryFacts['phase']='parse';
         let failed = false;
         let processingError: string | undefined;
         try {
@@ -360,11 +404,14 @@ export function createReportService(options: {
                 await options.capabilities?.(false),
               )
             ).items;
-          if (!row.normalized)
-            await db.query(
-              'UPDATE report_receipts SET normalized=$2::jsonb WHERE id=$1',
-              [row.id, JSON.stringify(items)],
-            );
+          if (!row.normalized) {
+            const normalized = JSON.stringify(items);
+            await db.transaction(async tx => {
+              await tx.query('UPDATE report_receipts SET normalized=$2::jsonb WHERE id=$1', [row.id, normalized]);
+              await retainReceiptAssets(tx, normalized);
+            });
+          }
+          phase='delivery';
           const deliveries = (
             await db.query(
               "SELECT * FROM report_deliveries WHERE receipt_id=$1 AND status IN ('pending','failed') ORDER BY source_id",
@@ -392,7 +439,10 @@ export function createReportService(options: {
             } catch (error) {
               failed = true;
               const code = failureCode(error, 'REPORT_DELIVERY_FAILED');
-              processingError ??= code;
+              // If any delivery needs disk space, protect the whole receipt
+              // from a policy stop regardless of target ordering.
+              if (!processingError || code === MEDIA_STORAGE_LOW)
+                processingError = code;
               // Guest input and parser failures may contain message text; persist only a safe code.
               await db.query(
                 "UPDATE report_deliveries SET status='failed',error=$3 WHERE receipt_id=$1 AND source_id=$2",
@@ -406,28 +456,198 @@ export function createReportService(options: {
           failed = true;
           processingError = failureCode(error, 'REPORT_PROCESSING_FAILED');
         }
+        // Never hold a source lock or a DB transaction while evaluating a policy.
+        // A bad rule must not strand an already claimed receipt in processing.
+        const attempt = Number(row.attempts);
+        let delay: number | null = Math.min(3600, 5 * 2 ** attempt);
+        if (failed && processingError !== MEDIA_STORAGE_LOW && attempt < maxReportAttempts && options.retryDelay) {
+          try {
+            const selected = await options.retryDelay({ phase, attempt }, lifetime.signal);
+            if (selected === 'stop') delay = null;
+            else if (typeof selected === 'number' && Number.isInteger(selected) && selected >= 10 && selected <= 3600)
+              delay = selected;
+          } catch {
+            if (!closing) console.error('Report retry rule unavailable. Using the original delay.');
+          }
+        }
         await db.query(
           `UPDATE report_receipts SET status=$2,error=$3,
            attempts=CASE WHEN $3=$4 THEN greatest(0,attempts-1) ELSE attempts END,
-           next_attempt_at=clock_timestamp()+
-           (CASE WHEN $3=$4 THEN 60 ELSE LEAST(3600,POWER(2,attempts)*5) END)*interval '1 second'
+           next_attempt_at=CASE
+             WHEN $3=$4 THEN clock_timestamp()+interval '60 seconds'
+             WHEN $5::integer IS NULL THEN 'infinity'::timestamptz
+             ELSE clock_timestamp()+$5::integer*interval '1 second' END
            WHERE id=$1`,
           [
             row.id,
             failed ? 'failed' : 'succeeded',
             failed ? (processingError ?? 'REPORT_PROCESSING_FAILED') : null,
             MEDIA_STORAGE_LOW,
+            delay,
           ],
         );
       }
-      await db.query(`DELETE FROM report_receipts WHERE
-        (status='succeeded' AND received_at < clock_timestamp()-interval '7 days') OR
-        (status='failed' AND attempts >= ${maxReportAttempts} AND received_at < clock_timestamp()-interval '30 days')`);
+      if (dispatching()) await db.transaction(tx => retireReceipts(tx));
     })();
     try {
       await processing;
     } finally {
       processing = undefined;
+    }
+  }
+  async function accept(
+    id: string,
+    request: IncomingReport,
+    signal?: AbortSignal,
+  ) {
+    if (closing) throw new CollectionError('SERVICE_RESTARTED');
+    signal = signal
+      ? AbortSignal.any([signal, lifetime.signal])
+      : lifetime.signal;
+    signal.throwIfAborted();
+    const identity = z.string().uuid().toLowerCase().safeParse(id);
+    if (!identity.success) throw new CollectionError('REPORT_UNAUTHORIZED');
+    id = identity.data;
+    if (request.body.length > maxReportBodyBytes)
+      throw new CollectionError('BODY_TOO_LARGE');
+    const minute = Math.floor(Date.now() / 60000);
+    const admission = await db.transaction(async (tx) => {
+      if (!accepting()) throw new CollectionError('APPLICATION_DISABLED');
+      const row = (
+        await tx.query(
+          'SELECT * FROM report_endpoints WHERE id=$1 FOR UPDATE',
+          [id],
+        )
+      ).rows[0];
+      if (!row || !row.enabled)
+        throw new CollectionError('REPORT_UNAUTHORIZED');
+      if (row.auth_mode !== 'none') {
+        let supplied: string, expected: string;
+        if (row.auth_mode === 'hmac-sha1') {
+          const secret = options.tokenBox.decrypt(
+            String(row.secret_ciphertext ?? ''),
+          );
+          if (!secret) throw new CollectionError('REPORT_UNAUTHORIZED');
+          expected =
+            'sha1=' +
+            createHmac('sha1', secret).update(request.body).digest('hex');
+          supplied = request.signature ?? '';
+        } else if (row.auth_mode === 'bearer') {
+          expected = String(row.token_hash);
+          supplied = hash(
+            request.authorization?.startsWith('Bearer ')
+              ? request.authorization.slice(7)
+              : '',
+          );
+        } else throw new CollectionError('REPORT_UNAUTHORIZED');
+        if (
+          !timingSafeEqual(
+            Buffer.from(hash(supplied)),
+            Buffer.from(hash(expected)),
+          )
+        )
+          throw new CollectionError('REPORT_UNAUTHORIZED');
+      }
+      const dynamic = row.mode === 'dynamic';
+      if (!dynamic && (request.method ?? 'POST') !== 'POST')
+        throw new CollectionError('REPORT_METHOD_NOT_ALLOWED');
+      const key = request.idempotencyKey;
+      if (key !== undefined && !/^[\x21-\x7e]{1,128}$/.test(key))
+        throw new CollectionError('INVALID_REPORT_IDEMPOTENCY_KEY');
+      const keyHash = key === undefined ? undefined : hash(key);
+      const existing = await priorReceipt(
+        tx,
+        id,
+        keyHash,
+        request,
+        dynamic,
+        row.parser_headers as string[],
+      );
+      if (existing) return existing;
+      const input = {
+        request: captureRequest(
+          request,
+          row.parser_headers as string[],
+          dynamic,
+        ),
+      };
+      const context = parserInput(input, !dynamic);
+      const rate = rates.get(id);
+      if (rate?.minute === minute && rate.count >= 120)
+        throw new CollectionError('REPORT_RATE_LIMIT');
+      rates.set(id, {
+        minute,
+        count: rate?.minute === minute ? rate.count + 1 : 1,
+      });
+      if (rates.size > 1000)
+        for (const [key, entry] of rates)
+          if (entry.minute !== minute) rates.delete(key);
+      const code = String(row.code);
+      if (!dynamic) return enqueue(tx, id, input, code, { keyHash });
+      return {
+        input,
+        context,
+        code,
+        keyHash,
+        revision: row.revision,
+        parserHeaders: row.parser_headers as string[],
+        tokenHash: row.token_hash,
+      };
+    });
+    if ('receiptId' in admission) return admission;
+    signal.throwIfAborted();
+    if (activeHandlers >= 8) throw new CollectionError('REPORT_HANDLER_BUSY');
+    activeHandlers++;
+    try {
+      const capabilities = await options.capabilities?.(false);
+      signal.throwIfAborted();
+      const result = await parseReport(
+        admission.code,
+        admission.context,
+        options.execute,
+        capabilities,
+        dynamicReportTimeoutMs,
+        signal,
+      ).catch((error: unknown) => {
+        throw new CollectionError(
+          error instanceof CollectionError &&
+            (error.code === 'REPORT_RESPONSE_INVALID' ||
+              error.code === MEDIA_STORAGE_LOW)
+            ? error.code
+            : 'REPORT_HANDLER_FAILED',
+        );
+      });
+      signal.throwIfAborted();
+      return await db.transaction(async (tx) => {
+        const current = (
+          await tx.query(
+            'SELECT revision,token_hash,enabled FROM report_endpoints WHERE id=$1 FOR UPDATE',
+            [id],
+          )
+        ).rows[0];
+        if (
+          !current?.enabled ||
+          current.revision !== admission.revision ||
+          current.token_hash !== admission.tokenHash
+        )
+          throw new CollectionError('INPUT_CONFLICT');
+        const existing = await priorReceipt(
+          tx,
+          id,
+          admission.keyHash,
+          request,
+          true,
+          admission.parserHeaders,
+        );
+        if (existing) return existing;
+        return enqueue(tx, id, admission.input, admission.code, {
+          keyHash: admission.keyHash,
+          items: result.items,
+          response: result.response,
+        });
+      });
+    } finally {
+      activeHandlers--;
     }
   }
   return {
@@ -520,30 +740,33 @@ export function createReportService(options: {
         return { endpoint: endpoint(row), ...(token ? { token } : {}) };
       });
     },
-    async rotateToken(id: string) {
+    async rotateToken(id: string, expectedRevision?:number) {
       const token = randomBytes(32).toString('base64url');
-      if (
-        !(
-          await db.query(
-            "UPDATE report_endpoints SET token_hash=$2,secret_ciphertext=$3,updated_at=clock_timestamp() WHERE id=$1 AND auth_mode <> 'none' RETURNING id",
-            [id, hash(token), options.tokenBox.encrypt(token)],
-          )
-        ).rows.length
-      )
-        throw new CollectionError(
-          (await get(id))
-            ? 'REPORT_TOKEN_NOT_REQUIRED'
-            : 'REPORT_ENDPOINT_NOT_FOUND',
-        );
-      return { token };
+      const [saved]=(await db.query(
+        `UPDATE report_endpoints SET token_hash=$2,secret_ciphertext=$3,
+         revision=revision+1,updated_at=clock_timestamp()
+         WHERE id=$1 AND auth_mode <> 'none' AND ($4::integer IS NULL OR revision=$4)
+         RETURNING revision`,
+        [id,hash(token),options.tokenBox.encrypt(token),expectedRevision??null],
+      )).rows;
+      if (!saved) {
+        const current=await get(id);
+        if(!current)throw new CollectionError('REPORT_ENDPOINT_NOT_FOUND');
+        if(expectedRevision!==undefined && current.revision!==expectedRevision)
+          throw new CollectionError('INPUT_CONFLICT');
+        throw new CollectionError('REPORT_TOKEN_NOT_REQUIRED');
+      }
+      return { token, revision:Number(saved.revision) };
     },
-    async delete(id: string) {
+    async delete(id: string, expectedRevision?:number) {
       return db.transaction(async (tx) => {
-        // All source references are validated by the service; a database lock serializes deletion with intake.
-        await tx.query(
-          'SELECT id FROM report_endpoints WHERE id=$1 FOR UPDATE',
+        const [row]=(await tx.query(
+          'SELECT revision FROM report_endpoints WHERE id=$1 FOR UPDATE',
           [id],
-        );
+        )).rows;
+        if(!row)throw new CollectionError('REPORT_ENDPOINT_NOT_FOUND');
+        if(expectedRevision!==undefined && row.revision!==expectedRevision)
+          throw new CollectionError('INPUT_CONFLICT');
         if (
           (
             await tx.query(
@@ -562,9 +785,7 @@ export function createReportService(options: {
           ).rows.length
         )
           throw new CollectionError('REPORT_ENDPOINT_IN_USE');
-        await tx.query('DELETE FROM report_receipts WHERE endpoint_id=$1', [
-          id,
-        ]);
+        await retireReceipts(tx, id);
         const result = await tx.query(
           'DELETE FROM report_endpoints WHERE id=$1 RETURNING id',
           [id],
@@ -574,171 +795,77 @@ export function createReportService(options: {
         return { deleted: true as const };
       });
     },
-    async sample(id: string, input: { body: unknown } | { request: unknown }) {
-      const value = await get(id);
-      if (!value) throw new CollectionError('REPORT_ENDPOINT_NOT_FOUND');
-      const dynamic = value.mode === 'dynamic';
-      let payload: ReceiptInput;
-      if ('request' in input) {
-        const sample = reportRequestSampleSchema.parse(input.request);
-        payload = {
-          request: captureRequest(
-            {
-              ...sample,
-              body:
-                sample.bodyBase64 === undefined
-                  ? Buffer.from(sample.rawText ?? '')
-                  : Buffer.from(sample.bodyBase64, 'base64'),
-            },
-            value.parserHeaders,
-            dynamic,
-          ),
-        };
-      } else payload = { body: jsonSchema.parse(input.body) };
-      const result = await parseReport(
-        value.code,
-        parserInput(payload, !dynamic),
-        options.execute,
-        await options.capabilities?.(true),
-        dynamic ? dynamicReportTimeoutMs : undefined,
-      );
-      return dynamic ? result : { items: result.items };
-    },
-    async accept(id: string, request: IncomingReport, signal?: AbortSignal) {
-      if (!z.string().uuid().safeParse(id).success)
-        throw new CollectionError('REPORT_UNAUTHORIZED');
-      if (request.body.length > maxReportBodyBytes)
-        throw new CollectionError('BODY_TOO_LARGE');
-      const minute = Math.floor(Date.now() / 60000);
-      const admission = await db.transaction(async (tx) => {
-        const row = (
-          await tx.query(
-            'SELECT * FROM report_endpoints WHERE id=$1 FOR UPDATE',
-            [id],
-          )
-        ).rows[0];
-        if (!row || !row.enabled)
-          throw new CollectionError('REPORT_UNAUTHORIZED');
-        if (row.auth_mode !== 'none') {
-          let supplied: string, expected: string;
-          if (row.auth_mode === 'hmac-sha1') {
-            const secret = options.tokenBox.decrypt(
-              String(row.secret_ciphertext ?? ''),
-            );
-            if (!secret) throw new CollectionError('REPORT_UNAUTHORIZED');
-            expected =
-              'sha1=' +
-              createHmac('sha1', secret).update(request.body).digest('hex');
-            supplied = request.signature ?? '';
-          } else if (row.auth_mode === 'bearer') {
-            expected = String(row.token_hash);
-            supplied = hash(
-              request.authorization?.startsWith('Bearer ')
-                ? request.authorization.slice(7)
-                : '',
-            );
-          } else throw new CollectionError('REPORT_UNAUTHORIZED');
-          if (
-            !timingSafeEqual(
-              Buffer.from(hash(supplied)),
-              Buffer.from(hash(expected)),
-            )
-          )
-            throw new CollectionError('REPORT_UNAUTHORIZED');
-        }
-        const dynamic = row.mode === 'dynamic';
-        if (!dynamic && (request.method ?? 'POST') !== 'POST')
-          throw new CollectionError('REPORT_METHOD_NOT_ALLOWED');
-        const key = request.idempotencyKey;
-        if (key !== undefined && !/^[\x21-\x7e]{1,128}$/.test(key))
-          throw new CollectionError('INVALID_REPORT_IDEMPOTENCY_KEY');
-        const keyHash = key === undefined ? undefined : hash(key);
-        const existing = await priorReceipt(tx, id, keyHash, request, dynamic);
-        if (existing) return existing;
-        const input = {
-          request: captureRequest(
-            request,
-            row.parser_headers as string[],
-            dynamic,
-          ),
-        };
-        const context = parserInput(input, !dynamic);
-        const rate = rates.get(id);
-        if (rate?.minute === minute && rate.count >= 120)
-          throw new CollectionError('REPORT_RATE_LIMIT');
-        rates.set(id, {
-          minute,
-          count: rate?.minute === minute ? rate.count + 1 : 1,
-        });
-        if (rates.size > 1000)
-          for (const [key, entry] of rates)
-            if (entry.minute !== minute) rates.delete(key);
-        const code = String(row.code);
-        if (!dynamic) return enqueue(tx, id, input, code, { keyHash });
-        return {
-          input,
-          context,
-          code,
-          keyHash,
-          revision: row.revision,
-          tokenHash: row.token_hash,
-        };
-      });
-      if ('receiptId' in admission) return admission;
-      if (activeHandlers >= 8) throw new CollectionError('REPORT_HANDLER_BUSY');
-      activeHandlers++;
+    async sample(
+      id: string,
+      input: { body: unknown } | { request: unknown },
+      signal?: AbortSignal,
+    ) {
+      if (closing) throw new CollectionError('SERVICE_RESTARTED');
+      signal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      const check = () => {
+        if (closing) throw new CollectionError('SERVICE_RESTARTED');
+        if (signal.aborted) throw new CollectionError('EXECUTION_CANCELLED');
+      };
+      check();
+      const completion = Promise.withResolvers<void>();
+      intake.add(completion.promise);
       try {
+        const value = await get(id);
+        check();
+        if (!value) throw new CollectionError('REPORT_ENDPOINT_NOT_FOUND');
+        const dynamic = value.mode === 'dynamic';
+        let payload: ReceiptInput;
+        if ('request' in input) {
+          const sample = reportRequestSampleSchema.parse(input.request);
+          payload = {
+            request: captureRequest(
+              {
+                ...sample,
+                body:
+                  sample.bodyBase64 === undefined
+                    ? Buffer.from(sample.rawText ?? '')
+                    : Buffer.from(sample.bodyBase64, 'base64'),
+              },
+              value.parserHeaders,
+              dynamic,
+            ),
+          };
+        } else payload = { body: jsonSchema.parse(input.body) };
+        const capabilities = await options.capabilities?.(true);
+        check();
         const result = await parseReport(
-          admission.code,
-          admission.context,
+          value.code,
+          parserInput(payload, !dynamic),
           options.execute,
-          await options.capabilities?.(false),
-          dynamicReportTimeoutMs,
+          capabilities,
+          dynamic ? dynamicReportTimeoutMs : undefined,
           signal,
-        ).catch((error: unknown) => {
-          throw new CollectionError(
-            error instanceof CollectionError &&
-              (error.code === 'REPORT_RESPONSE_INVALID' || error.code === MEDIA_STORAGE_LOW)
-              ? error.code
-              : 'REPORT_HANDLER_FAILED',
-          );
-        });
-        return await db.transaction(async (tx) => {
-          const current = (
-            await tx.query(
-              'SELECT revision,token_hash,enabled FROM report_endpoints WHERE id=$1 FOR UPDATE',
-              [id],
-            )
-          ).rows[0];
-          if (
-            !current?.enabled ||
-            current.revision !== admission.revision ||
-            current.token_hash !== admission.tokenHash
-          )
-            throw new CollectionError('INPUT_CONFLICT');
-          const existing = await priorReceipt(
-            tx,
-            id,
-            admission.keyHash,
-            request,
-            true,
-          );
-          if (existing) return existing;
-          return enqueue(tx, id, admission.input, admission.code, {
-            keyHash: admission.keyHash,
-            items: result.items,
-            response: result.response,
-          });
-        });
+        );
+        check();
+        return dynamic ? result : { items: result.items };
+      } catch (error) {
+        check();
+        throw error;
       } finally {
-        activeHandlers--;
+        intake.delete(completion.promise);
+        completion.resolve();
       }
+    },
+    accept(id: string, request: IncomingReport, signal?: AbortSignal) {
+      const pending = accept(id, request, signal);
+      intake.add(pending);
+      pending.then(
+        () => intake.delete(pending),
+        () => intake.delete(pending),
+      );
+      return pending;
     },
     async receipts(id: string) {
       return (
         await db.query(
-          `SELECT id,endpoint_id,status,attempts,error,received_at,next_attempt_at,reprocessed_from,
-        status='failed' AND attempts < ${maxReportAttempts} AS retry_scheduled,
+          `SELECT id,endpoint_id,status,attempts,error,received_at,
+        NULLIF(next_attempt_at,'infinity'::timestamptz) AS next_attempt_at,reprocessed_from,
+        status='failed' AND ${canRetry} AS retry_scheduled,
         jsonb_array_length(normalized) AS parsed_count,
         (SELECT count(*) FROM report_deliveries d WHERE d.receipt_id=r.id AND d.status='succeeded') AS delivered,
         (SELECT jsonb_agg(jsonb_build_object('sourceId',d.source_id,'sourceName',s.name,
@@ -788,6 +915,15 @@ export function createReportService(options: {
         );
         if (!endpoint.rows.length)
           throw new CollectionError('REPORT_RECEIPT_NOT_RETRYABLE');
+        const receipt = (
+          await tx.query(
+            `SELECT status,${canRetry} AS retry_scheduled FROM report_receipts WHERE id=$1 FOR UPDATE`,
+            [id],
+          )
+        ).rows[0];
+        if (receipt?.status !== 'failed')
+          throw new CollectionError('REPORT_RECEIPT_NOT_RETRYABLE');
+        if (!receipt.retry_scheduled) await requireBacklogSpace(tx);
         const result = await tx.query(
           `UPDATE report_receipts SET status='pending',attempts=0,error=NULL,next_attempt_at=clock_timestamp()
            WHERE id=$1 AND status='failed' RETURNING id`,
@@ -806,9 +942,11 @@ export function createReportService(options: {
       );
     },
     tick,
-    mediaBusy: () => Boolean(processing) || activeHandlers > 0,
+    mediaBusy: () => Boolean(processing) || intake.size > 0,
     async close() {
       closing = true;
+      lifetime.abort(new CollectionError('SERVICE_RESTARTED'));
+      await Promise.allSettled([...intake]);
       await processing;
     },
   };

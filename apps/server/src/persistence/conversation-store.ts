@@ -2,6 +2,7 @@ import { CollectionError } from '@omniweaver/collector-engine';
 import { redact } from '../ai/redaction.ts';
 import { randomUUID } from 'node:crypto';
 import type { Database } from './database.ts';
+import { withoutAssetReferences, type PreserveAssetReferences } from './asset-references.ts';
 import type { RepairStatus, RepairReport } from './repair-store.ts';
 
 type Row = Record<string, unknown>;
@@ -89,29 +90,31 @@ function message(row: Row): ConversationMessage {
   };
 }
 
-export function createConversationStore(db: Database) {
+export function createConversationStore(db: Database, preserveReferences: PreserveAssetReferences = withoutAssetReferences,
+  repairEnabled: () => boolean = () => true) {
   // Repair outcomes describe collection. Conversation status describes the transcript.
-  const conversationSummaries = `
+  const conversationSummaries = () => `
     SELECT c.*,s.name AS source_name,count(m.id)::int AS message_count,
       coalesce(bool_or(m.role IN ('user','tool') OR m.content ? 'uiMessage'),false) AS execution_started,
       CASE WHEN bool_or(m.role='user' AND m.content->'uiMessage'->'metadata'->>'purpose'='topic') THEN 'topic' END AS purpose,
       r.outcome AS recorded_repair_outcome,
       bool_or(m.role='assistant' AND (m.content->>'text') ~ '^(## 调查因服务重启中断|SERVICE_RESTARTED|修复因服务重启中断)') AS restart_notice
     FROM agent_conversations c
-    LEFT JOIN sources s ON s.id=c.source_id
+    ${repairEnabled() ? "LEFT JOIN sources s ON s.id=c.source_id" : "CROSS JOIN (SELECT NULL::text AS name) s"}
     LEFT JOIN agent_messages m ON m.conversation_id=c.id
-    LEFT JOIN LATERAL (
+    ${repairEnabled() ? `LEFT JOIN LATERAL (
       SELECT CASE WHEN status <> 'failed' THEN status
-        WHEN report->>'reason' IN ('interrupted','model_interrupted','verification_failed') THEN report->>'reason'
+        WHEN report->>'reason' IN ('interrupted','model_interrupted','model_unavailable','verification_failed') THEN report->>'reason'
         WHEN diagnosis ~ '^(修复因服务重启中断|## 调查因服务重启中断|## 结论[[:space:]]+本轮调查因平台后端重启|## Conclusion[[:space:]]+A platform backend restart)' THEN 'interrupted'
         WHEN committed THEN 'verification_failed'
+        WHEN diagnosis ~ '^修复失败：LLM_NOT_CONFIGURED([[:space:]:]|$)' THEN 'model_unavailable'
         WHEN diagnosis ~ '^(AI 模型调用失败|AI model call failed|修复失败：(LLM_|REPAIR_OUTPUT_INVALID|REPAIR_PATCH_INVALID))'
           OR diagnosis ~ '^## (结论|Conclusion)[[:space:]]+(本轮 AI 诊断未完成|模型在提交完整修复方案前|AI diagnosis did not finish|AI verification did not finish|The model exhausted)' THEN 'model_interrupted'
         ELSE 'failed' END AS outcome
       FROM source_repairs
       WHERE c.kind='auto_repair' AND conversation_id=c.id
       ORDER BY created_at DESC,id DESC LIMIT 1
-    ) r ON true`;
+    ) r ON true` : "CROSS JOIN (SELECT NULL::text AS outcome) r"}`;
   const withRepairOutcome = (where: string) => `
     SELECT entry.*,
       CASE WHEN kind <> 'auto_repair' THEN NULL
@@ -122,12 +125,13 @@ export function createConversationStore(db: Database) {
         WHEN status='failed' THEN 'failed'
       END AS repair_outcome
     FROM (
-      ${conversationSummaries}
+      ${conversationSummaries()}
       ${where}
       GROUP BY c.id,s.name,r.outcome
     ) entry`;
   async function persist(conversationId: string, role: ConversationMessage['role'], content: unknown, id: string) {
-    await db.transaction(async tx => {
+    const safe = redact(content);
+    await preserveReferences(safe, () => db.transaction(async tx => {
       const conversation = await tx.query('SELECT id FROM agent_conversations WHERE id=$1 FOR UPDATE', [conversationId]);
       if (!conversation.rows.length) throw new CollectionError('CONVERSATION_NOT_FOUND');
       const previous = await tx.query('SELECT sequence FROM agent_messages WHERE id=$1 AND conversation_id=$2 AND role=$3', [id, conversationId, role]);
@@ -135,10 +139,10 @@ export function createConversationStore(db: Database) {
       const written = await tx.query(`INSERT INTO agent_messages(id,conversation_id,sequence,role,content)
         VALUES($1,$2,$3,$4,$5::jsonb) ON CONFLICT(id) DO UPDATE SET content=EXCLUDED.content
         WHERE agent_messages.conversation_id=EXCLUDED.conversation_id AND agent_messages.role=EXCLUDED.role RETURNING id`,
-        [id, conversationId, sequence, role, JSON.stringify(redact(content))]);
+        [id, conversationId, sequence, role, JSON.stringify(safe)]);
       if (!written.rows.length) throw new CollectionError('CONVERSATION_MESSAGE_CONFLICT');
       await tx.query('UPDATE agent_conversations SET updated_at=clock_timestamp() WHERE id=$1', [conversationId]);
-    });
+    }));
   }
   return {
     /** A previous process cannot still own a live interactive generation. */
@@ -170,19 +174,27 @@ export function createConversationStore(db: Database) {
         });
     },
     async create(input: {
+      /** A client turn can reserve its first conversation before an acknowledgement. */
+      id?: string;
       kind: ConversationSummary['kind'];
       sourceId?: string | null;
       title: string;
     }) {
-      const id = randomUUID();
+      const id = input.id ?? randomUUID();
       const row = (
         await db.query(
           `INSERT INTO agent_conversations(id,kind,source_id,status,title)
-           VALUES($1,$2,$3,'running',$4) RETURNING *`,
+           VALUES($1,$2,$3,'running',$4) ON CONFLICT(id) DO NOTHING RETURNING *`,
           [id, input.kind, input.sourceId ?? null, input.title],
         )
       ).rows[0];
+      if (!row) throw new CollectionError('CONVERSATION_ALREADY_EXISTS');
       return summary({ ...row, message_count: 0 });
+    },
+    /** UI turn identity is independent of the message row's storage UUID. */
+    async getUiMessage(conversationId: string, id: string) {
+      const { rows } = await db.query("SELECT * FROM agent_messages WHERE conversation_id=$1 AND content->'uiMessage'->>'id'=$2 ORDER BY sequence LIMIT 1", [conversationId, id]);
+      return rows[0] ? message(rows[0]) : undefined;
     },
     async append(conversationId: string, role: ConversationMessage['role'], content: unknown) {
       await persist(conversationId, role, content, randomUUID());

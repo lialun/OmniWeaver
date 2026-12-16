@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { CapabilityError, defaultLimits } from '../src/contracts.ts';
+import { CapabilityError, ExecutionError, defaultLimits } from '../src/contracts.ts';
 import type {
   ExecuteOptions,
   JsonValue,
@@ -11,11 +11,11 @@ export async function execute(options: ExecuteOptions): Promise<JsonValue> {
   const limits = { ...defaultLimits, ...options.limits };
   for (const value of Object.values(limits)) {
     if (!Number.isSafeInteger(value) || value <= 0)
-      throw new Error('INVALID_LIMIT');
+      throw new ExecutionError('INVALID_LIMIT');
   }
-  if (options.signal?.aborted) throw new Error('EXECUTION_CANCELLED');
+  if (options.signal?.aborted) throw new ExecutionError('EXECUTION_CANCELLED');
   const inputJson = JSON.stringify(options.input);
-  if (inputJson.length > limits.maxMessageChars) throw new Error('INPUT_LIMIT');
+  if (inputJson.length > limits.maxMessageChars) throw new ExecutionError('INPUT_LIMIT');
   const input: WorkerInput = {
     code: options.prepared.code,
     inputJson,
@@ -35,6 +35,7 @@ export async function execute(options: ExecuteOptions): Promise<JsonValue> {
   worker.stdout.resume();
   worker.stderr.resume();
   const abort = new AbortController();
+  const activeCalls = new Set<Promise<unknown>>();
   let calls = 0;
   let timer: NodeJS.Timeout | undefined;
   let cancel = () => {};
@@ -44,44 +45,39 @@ export async function execute(options: ExecuteOptions): Promise<JsonValue> {
         abort.abort();
         reject(error);
       };
-      cancel = () => fail(new Error('EXECUTION_CANCELLED'));
+      cancel = () => fail(new ExecutionError('EXECUTION_CANCELLED'));
       options.signal?.addEventListener('abort', cancel, { once: true });
       if (options.signal?.aborted) {
         cancel();
         return;
       }
       timer = setTimeout(
-        () => fail(new Error('SANDBOX_TIMEOUT')),
+        () => fail(new ExecutionError('SANDBOX_TIMEOUT')),
         limits.timeoutMs,
       );
-      worker.on('error', (error) =>
-        fail(
-          new Error(
-            `SANDBOX_WORKER_FAILED: ${error instanceof Error ? error.message : 'unknown'}`,
-          ),
-        ),
-      );
-      worker.on('exit', () => fail(new Error('SANDBOX_WORKER_EXITED')));
+      worker.on('error', () => fail(new ExecutionError('SANDBOX_WORKER_FAILED')));
+      worker.on('exit', () => fail(new ExecutionError('SANDBOX_WORKER_EXITED')));
       worker.on('message', (message: WorkerMessage) => {
         if (abort.signal.aborted) return;
         if (message.type === 'result') {
           try {
             if (message.json.length > limits.maxMessageChars)
-              throw new Error('OUTPUT_LIMIT');
+              throw new ExecutionError('OUTPUT_LIMIT');
             const value = JSON.parse(message.json);
             abort.abort();
             resolve(value);
           } catch {
-            fail(new Error('OUTPUT_INVALID'));
+            fail(new ExecutionError('OUTPUT_INVALID'));
           }
-        } else if (message.type === 'error') fail(new Error(message.message));
+        } else if (message.type === 'error') fail(new ExecutionError(message.message));
         else if (message.type === 'call') {
           if (++calls > limits.maxCalls) {
-            fail(new Error('CALL_LIMIT'));
+            fail(new ExecutionError('CALL_LIMIT'));
             return;
           }
-          void Promise.resolve()
+          const invocation = Promise.resolve()
             .then(async () => {
+              if (abort.signal.aborted) return;
               if (!Object.hasOwn(options.capabilities, message.name))
                 throw new CapabilityError('CAPABILITY_DENIED');
               if (message.argsJson.length > limits.maxMessageChars)
@@ -111,6 +107,11 @@ export async function execute(options: ExecuteOptions): Promise<JsonValue> {
                 message: safeError,
               });
             });
+          activeCalls.add(invocation);
+          invocation.then(
+            () => activeCalls.delete(invocation),
+            () => activeCalls.delete(invocation),
+          );
         }
       });
     });
@@ -119,5 +120,6 @@ export async function execute(options: ExecuteOptions): Promise<JsonValue> {
     options.signal?.removeEventListener('abort', cancel);
     abort.abort();
     await worker.terminate();
+    await Promise.allSettled([...activeCalls]);
   }
 }

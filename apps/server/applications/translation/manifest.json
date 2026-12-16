@@ -1,0 +1,87 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "translation",
+  "version": "1.5.2",
+  "title": "内容翻译",
+  "englishTitle": "Content translation",
+  "description": "翻译采集到的文档类内容，保留原文并可切换译文。",
+  "requires": [
+    "collection"
+  ],
+  "views": [
+    "settings.translation"
+  ],
+  "policies": [],
+  "prompts": [
+    "chat-translation"
+  ],
+  "methods": [
+    "method-article-translation"
+  ],
+  "workflowTools": [
+    "task_article_translation_input",
+    "task_article_translation_save",
+    "items_translation_status",
+    "items_translation_statuses"
+  ],
+  "workflow": {
+    "name": "biz_translate_article",
+    "version": "1.1.0",
+    "afterInstall": {
+      "zh": "请在下方恢复应用并开启自动运行，再到「应用 → 已安装 → 内容翻译」选择此工作流并确认开启。只翻译之后新入库的文档。",
+      "en": "Resume the app below and enable automatic runs. Then select and enable it under Apps → Installed → Content translation. Only newly collected documents will be translated."
+    }
+  },
+  "operations": [
+    {
+      "name": "settings_translation_set",
+      "title": "Set automatic article translation",
+      "description": "Bind a collection-triggered translation task and enable or disable automatic translation into the platform language. Omit taskId to keep the current binding.",
+      "group": "settings",
+      "handler": {
+        "kind": "binding",
+        "key": "settings_translation_set"
+      }
+    },
+    {
+      "name": "items_translation_status",
+      "title": "Read article translation status",
+      "description": "Inspect translation readiness for an exact collected version. The bound task may handle only new documents or also handle source revisions, according to its collection trigger.",
+      "group": "runs-items",
+      "handler": {
+        "kind": "binding",
+        "key": "items_translation_status"
+      }
+    },
+    {
+      "name": "items_translation_statuses",
+      "title": "Read article translation statuses",
+      "description": "Inspect readiness for 1–100 exact collected versions in one read. Results preserve input order and duplicate versions. Missing items or changed versions are stale. For at most 20 versions, optionally include the target language, skip reason, translated title and a bounded translated excerpt for completed records.",
+      "group": "runs-items",
+      "handler": {
+        "kind": "binding",
+        "key": "items_translation_statuses"
+      }
+    },
+    {
+      "name": "task_article_translation_input",
+      "title": "Read translation input",
+      "description": "Read normalized article text, detected/target language and source revision. maxCharacters bounds the excerpt (default 120000, at most 200000 Unicode characters); long articles are truncated at a nearby boundary rather than rejected. sourceCharacters, includedCharacters and truncated disclose coverage. Explicit replaceCompleted allows reading an already completed translation for refresh. Available only in the bound task and its host-validated article scope.",
+      "group": "tasks",
+      "handler": {
+        "kind": "binding",
+        "key": "task_article_translation_input"
+      }
+    },
+    {
+      "name": "task_article_translation_save",
+      "title": "Save article translation result",
+      "description": "Record validated text, a skip reason or a failure for an eligible committed article in the configured translation task. The host checks the event or explicit manual document scope, activation, source revision and target language. Successful reading copies are preserved unless replaceCompleted is explicitly set under that same scope.",
+      "group": "tasks",
+      "handler": {
+        "kind": "binding",
+        "key": "task_article_translation_save"
+      }
+    }
+  ]
+}

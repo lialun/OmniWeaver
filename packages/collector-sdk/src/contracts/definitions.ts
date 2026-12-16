@@ -166,6 +166,8 @@ export interface AssetDownloadOptions {
   /** Upper bound for the downloaded file. The host still applies its own limit. */
   maxBytes?: number;
   timeoutMs?: number;
+  /** Require the declared media type or a recognizable raster signature for generic binary images. */
+  expectedMediaType?: 'image' | 'audio' | 'video';
 }
 export interface AssetInfo {
   /** Content-addressed asset ID. Use it in extra fields; do not build host paths. */
@@ -185,6 +187,8 @@ export interface ArticleOptions {
   encoding?: string;
   maxBytes?: number;
   timeoutMs?: number;
+  /** For public collection, reject articles whose structured data declares a paywall. */
+  requirePublicFullText?: boolean;
 }
 export interface ArticleResult {
   url: string;

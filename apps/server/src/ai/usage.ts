@@ -172,7 +172,7 @@ const aggregates = `count(*)::int AS requests, count(DISTINCT operation_id)::int
   percentile_cont(0.5) WITHIN GROUP(ORDER BY duration_ms) AS latency_p50_ms,
   percentile_cont(0.95) WITHIN GROUP(ORDER BY duration_ms) AS latency_p95_ms`;
 
-export function createAiUsageService(db: Database) {
+export function createAiUsageService(db: Database, apps?: import('../applications/catalog.ts').Applications) {
   // Shared validation for HTTP and MCP. Parameterized SQL only.
   function filter(input: unknown) {
     const parsed = usageQuery.safeParse(input ?? {});
@@ -303,37 +303,37 @@ export function createAiUsageService(db: Database) {
           '无法创建 AI 用量记录，本次没有发送模型请求。',
         );
       }
-      let finished = false;
+      let finishing: Promise<void> | undefined;
       return {
-        async finish(value: UsageFinish) {
-          if (finished) return;
-          const t = value.tokens;
-          await db.query(
-            `UPDATE ai_model_calls SET status=$2,finished_at=clock_timestamp(),duration_ms=$3,
+        finish(value: UsageFinish) {
+          return (finishing ??= (async () => {
+            const t = value.tokens;
+            await db.query(
+              `UPDATE ai_model_calls SET status=$2,finished_at=clock_timestamp(),duration_ms=$3,
             input_tokens=$4,output_tokens=$5,reported_total_tokens=$6,uncached_tokens=$7,cache_read_tokens=$8,cache_write_tokens=$9,
             reasoning_tokens=$10,text_tokens=$11,usage_details=$12::jsonb,actual_model=$13,finish_reason=$14,request_id=$15,error_code=$16,first_output_ms=$17
             WHERE id=$1 AND status='running'`,
-            [
-              id,
-              value.status,
-              Math.round(performance.now() - started),
-              t.input,
-              t.output,
-              t.reportedTotal,
-              t.uncached,
-              t.cacheRead,
-              t.cacheWrite,
-              t.reasoning,
-              t.text,
-              JSON.stringify(t.details),
-              value.actualModel ?? null,
-              value.finishReason ?? null,
-              value.requestId ?? null,
-              value.errorCode ?? null,
-              value.firstOutputMs ?? null,
-            ],
-          );
-          finished = true;
+              [
+                id,
+                value.status,
+                Math.round(performance.now() - started),
+                t.input,
+                t.output,
+                t.reportedTotal,
+                t.uncached,
+                t.cacheRead,
+                t.cacheWrite,
+                t.reasoning,
+                t.text,
+                JSON.stringify(t.details),
+                value.actualModel ?? null,
+                value.finishReason ?? null,
+                value.requestId ?? null,
+                value.errorCode ?? null,
+                value.firstOutputMs ?? null,
+              ],
+            );
+          })());
         },
       };
     },
@@ -354,14 +354,14 @@ export function createAiUsageService(db: Database) {
         source: "coalesce(context->>'sourceId','unassigned')",
       }[q.groupBy];
       // Names are resolved from host-owned business records; never require an owner to enter UUIDs.
-      const taskName = `coalesce((SELECT definition->>'name' FROM processing_runs WHERE id::text=c.context->>'runId'),(SELECT definition->>'name' FROM processing_tasks WHERE id::text=c.context->>'taskId'),(SELECT definition->>'name' FROM research_tasks WHERE id::text=c.context->>'taskId'),'')`;
+      const taskName = `coalesce((SELECT definition->>'name' FROM processing_runs WHERE id::text=c.context->>'runId'),(SELECT definition->>'name' FROM processing_tasks WHERE id::text=c.context->>'taskId'),${apps?.enabled('research') === false ? "NULL" : "(SELECT definition->>'name' FROM research_tasks WHERE id::text=c.context->>'taskId')"},'')`;
       const label = {
         module: 'c.key',
         phase: 'c.key',
         model: 'c.key',
         task: taskName,
         source:
-          "coalesce((SELECT name FROM sources WHERE id::text=c.context->>'sourceId'),'')",
+          apps?.enabled('collection') === false ? "''::text" : "coalesce((SELECT name FROM sources WHERE id::text=c.context->>'sourceId'),'')",
         node: `coalesce((SELECT node->>'name' FROM processing_runs r CROSS JOIN LATERAL jsonb_array_elements(r.definition->'nodes') node WHERE r.id::text=c.context->>'runId' AND node->>'id'=c.context->>'nodeId' LIMIT 1),(SELECT node->>'name' FROM processing_tasks t CROSS JOIN LATERAL jsonb_array_elements(t.definition->'nodes') node WHERE t.id::text=c.context->>'taskId' AND node->>'id'=c.context->>'nodeId' LIMIT 1),'')`,
         operation: `coalesce(nullif(${taskName},''),(SELECT title FROM agent_conversations WHERE id::text=c.context->>'conversationId'),'')`,
       }[q.groupBy];

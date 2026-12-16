@@ -160,7 +160,10 @@ async function setup(independentVerification = false) {
       };
     },
   });
-  const login = await auth.start('rotating-account', 'native', 'fixture');
+  const login = await auth.start('rotating-account', {
+    method: 'native',
+    clientId: 'fixture',
+  });
   assert.equal(login.status, 'succeeded');
   return {
     auth,
@@ -324,7 +327,10 @@ test('a newly authorized bundle is not blocked by an older failed-refresh cooldo
     );
     x.fail(false);
     assert.equal(
-      (await x.auth.start('rotating-account', 'native', 'fixture')).status,
+      (await x.auth.start('rotating-account', {
+        method: 'native',
+        clientId: 'fixture',
+      })).status,
       'succeeded',
     );
     assert.equal(
@@ -342,6 +348,47 @@ test('a newly authorized bundle is not blocked by an older failed-refresh cooldo
     await x.db.close();
   }
 });
+
+for (const metadata of [
+  'not-json',
+  'null',
+  '{"refresh":null,"notBefore":"invalid"}',
+  '{"notBefore":"2099-01-01T00:00:00Z"}',
+]) {
+  test(`invalid stored custom renewal metadata fails explicitly without rotating or exposing it: ${metadata.slice(0, 12)}`, async () => {
+    const x = await setup();
+    const read = x.store.getCredentialBundle;
+    x.store.getCredentialBundle = async (...args) => {
+      const entry = await read(...args);
+      return entry ? { ...entry, metadata } : entry;
+    };
+    try {
+      await assert.rejects(
+        x.auth.resolveCredential(
+          'rotating-account',
+          'cookies',
+          'https://login.example.com/profile',
+          'cookie_header',
+        ),
+        (error) => {
+          assert.equal(
+            (error as { code: string }).code,
+            'AUTH_REAUTH_REQUIRED',
+          );
+          assert.doesNotMatch(
+            (error as Error).message,
+            /not-json|notBefore|refresh/,
+          );
+          return true;
+        },
+      );
+      assert.equal(x.rotations(), 0);
+    } finally {
+      await x.auth.close();
+      await x.db.close();
+    }
+  });
+}
 
 test('native verification and due renewal use independent computation capacity without weakening credential checks', async () => {
   const x = await setup(true);

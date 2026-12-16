@@ -3,11 +3,17 @@ import type { Database } from './database.ts';
 export type RepairStatus = 'succeeded' | 'no_change' | 'maintenance' | 'needs_user' | 'unfixable' | 'failed';
 export type RepairViewStatus = 'running' | RepairStatus;
 export interface RepairReport {
+  flow?: {
+    revision:string;
+    checks:string[];
+    investigate:boolean;
+    decisions:string[];
+  };
   summary?: string;
   nextStep?: string;
   /** The attempt had access to the host's shared-adapter repair path. */
   sharedAdapterScope?: true;
-  reason?: 'model_interrupted' | 'interrupted' | 'verification_failed' | 'proxy';
+  reason?: 'model_interrupted' | 'model_unavailable' | 'interrupted' | 'verification_failed' | 'proxy';
 }
 
 export interface RepairRecord {
@@ -38,7 +44,7 @@ export interface RepairLesson {
 }
 
 export interface RepairStore {
-  list(sourceId: string, limit: number): Promise<RepairRecord[]>;
+  list(sourceId: string, limit: number, offset?:number): Promise<RepairRecord[]>;
   /** Previous diagnoses for every source on the same site, newest first. */
   lessons(host: string, limit: number): Promise<RepairLesson[]>;
   get(id: string): Promise<RepairRecord | undefined>;
@@ -135,12 +141,12 @@ export function createRepairStore(db: Database): RepairStore & {
           await tx.query('DELETE FROM agent_conversations WHERE id=ANY($1::uuid[])', [conversationIds]);
       });
     },
-    async list(sourceId, limit) {
+    async list(sourceId, limit, offset=0) {
       return (
         await db.query(
           `SELECT * FROM source_repairs WHERE source_id=$1
-           ORDER BY started_at DESC,id DESC LIMIT $2`,
-          [sourceId, limit],
+           ORDER BY started_at DESC,id DESC LIMIT $2 OFFSET $3`,
+          [sourceId, limit, offset],
         )
       ).rows.map(record);
     },

@@ -19,7 +19,7 @@ async function fixture(page: Page) {
       json:
         path === '/api/settings'
           ? { language: 'zh' }
-          : path === '/api/overview'
+          : (path === '/api/overview' || path === '/api/sources/catalog')
             ? { sources: [], serverTime: '2026-12-03T00:00:00Z' }
             : path === '/api/research/search-provider'
               ? { provider: { connectionId: 'alpha', toolName: 'lookup' } }
@@ -37,6 +37,47 @@ async function open(page: Page) {
   await page.locator('[data-search-configuration] > summary').click();
   return page.locator('[data-search-settings]');
 }
+
+test('language discard protects an unsaved search binding while its tools load', async ({ page }) => {
+  const writes = await fixture(page);
+  const form = await open(page);
+  await expect(form.locator('[data-search-tool]')).toHaveValue('lookup');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/task-mcp/beta/tools', async route => {
+    await gate;
+    await route.fulfill({json:{items:[tool('lookup')]}});
+  });
+  await form.locator('[data-search-connection]').selectOption('beta');
+  let confirmations = 0;
+  page.on('dialog', async dialog => { confirmations++; await dialog.dismiss(); });
+  await page.locator('#nav-language').selectOption('en');
+  await expect.poll(() => confirmations).toBe(1);
+  release();
+  await expect(form.locator('[data-search-tool]')).toHaveValue('lookup');
+  await expect(form.locator('[data-search-connection]')).toHaveValue('beta');
+  expect(writes).toEqual([]);
+});
+
+test('language discard retains a discovery proposal after leaving the discovery workspace', async ({ page }) => {
+  const writes = await fixture(page);
+  const draft = {name:'待采用的发现计划', objective:'继续保留当前关注方向', guidance:'只采用有原始出处的材料。'};
+  await page.route('**/api/research/guidance', route => route.fulfill({json:{reply:'请审阅这份草案。',draft}}));
+  await page.goto('/#research');
+  await page.locator('[data-research-action="new"]').click();
+  await page.locator('#research-guide-message').fill('帮我拟一个发现计划');
+  await page.locator('[data-guide-send]').click();
+  await expect(page.locator('#research-guide-draft')).toHaveValue(draft.guidance);
+  await page.locator('#nav-settings').click();
+  let confirmations = 0;
+  page.on('dialog', async dialog => { confirmations++; await dialog.dismiss(); });
+  await page.locator('#nav-language').selectOption('en');
+  await expect.poll(() => confirmations).toBe(1);
+  await page.locator('#nav-research').click();
+  await page.locator('[data-research-action="new"]').click();
+  await expect(page.locator('#research-guide-draft')).toHaveValue(draft.guidance);
+  expect(writes).toEqual([]);
+});
 
 test('search configuration locks unknown initial values and retries a failed inventory in place', async ({
   page,

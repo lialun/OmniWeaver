@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { Ajv } from 'ajv';
 import { CollectionError } from '@omniweaver/collector-engine';
+import { configureJsonAssertions } from '../json-schema.ts';
 
 // A deliberately bounded JSON Schema vocabulary, shared by node contracts and
 // user tables. Unknown keywords fail rather than silently weakening validation.
@@ -34,6 +36,19 @@ const keywords = new Set([
   'allOf',
   'not',
 ]);
+const validator = new Ajv({
+  // inspect below owns the existing bounded schema vocabulary and its limits.
+  // Do not add stricter meta-schema rules (for example rejecting duplicate enums).
+  validateSchema: false,
+  strict: false,
+  strictNumbers: true,
+  ownProperties: true,
+  coerceTypes: false,
+  useDefaults: false,
+  removeAdditional: false,
+  logger: false,
+});
+configureJsonAssertions(validator);
 export function compileJsonSchema(input: unknown) {
   let count = 0;
   function inspect(value: unknown, depth = 0) {
@@ -118,9 +133,20 @@ export function compileJsonSchema(input: unknown) {
     }
   }
   try {
-    if (JSON.stringify(input).length > 32_768) throw new Error('limit');
+    const encoded = JSON.stringify(input);
+    if (typeof encoded !== 'string' || encoded.length > 32_768)
+      throw new Error('limit');
     inspect(input);
-    return z.fromJSONSchema(input as Parameters<typeof z.fromJSONSchema>[0]);
+    if (input === true) return z.unknown();
+    if (input === false) return z.never();
+    const schema: Record<string, unknown> = JSON.parse(encoded);
+    try {
+      const validate = validator.compile<unknown>(schema);
+      return z.custom<unknown>((value) => validate(value) === true);
+    } finally {
+      // Keep only validators owned by callers, not every historical schema object.
+      validator.removeSchema(schema);
+    }
   } catch {
     throw new CollectionError(
       'DATA_SCHEMA_INVALID',

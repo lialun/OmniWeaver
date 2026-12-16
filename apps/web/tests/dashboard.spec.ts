@@ -9,6 +9,9 @@ const source = {
   id,
   name: '财联社 · A股',
   type: 'api',
+  description: '',
+  contentKind: 'document',
+  dependencies: {},
   url: 'https://www.cls.cn/depth?id=1003',
   config: {},
   useProxy: false,
@@ -127,7 +130,7 @@ async function mock(
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     let result: unknown;
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       result = { sources: sourceDeleted ? [] : [data], serverTime: now };
     else if (
       url.pathname === '/api/auth/connections' ||
@@ -490,7 +493,7 @@ test('source configuration preserves arbitrary adapter options through the share
     nested: { window: 5 },
     flags: ['one', 'two'],
   };
-  let saved: unknown;
+  let saved: Record<string, unknown> | undefined;
   await page.route(`**/api/sources/${id}`, async (route) => {
     if (route.request().method() === 'PUT')
       saved = route.request().postDataJSON();
@@ -501,7 +504,10 @@ test('source configuration preserves arbitrary adapter options through the share
         config,
         description: 'Fixture source',
         browserProvider: 'obscura',
+        scheduleGroup: 'existing-group',
         dependencies: {},
+        ...(saved ?? {}),
+        updatedAt: saved ? new Date(Date.parse(now) + 1000).toISOString() : now,
       },
     });
   });
@@ -509,6 +515,9 @@ test('source configuration preserves arbitrary adapter options through the share
   await page.locator('#source-management-toggle').click();
   await page.locator('#source-config').click();
   const dialog = page.locator('#source-config-dialog');
+  const schedule = dialog.getByLabel('采集错峰组');
+  await expect(schedule).toHaveValue('existing-group');
+  await schedule.fill('shared-budget');
   await dialog.getByText('高级配置', { exact: true }).click();
   await expect(dialog.getByLabel('config JSON')).toHaveValue(
     JSON.stringify(config, null, 2),
@@ -520,9 +529,11 @@ test('source configuration preserves arbitrary adapter options through the share
   await dialog.getByLabel('config JSON').fill(JSON.stringify(next));
   await dialog.getByRole('button', { name: '保存配置', exact: true }).click();
   await expect(dialog).not.toBeVisible();
+  await expect(page.locator('#source-detail')).toContainText('Fixture source');
   expect(saved).toEqual({
     config: next,
     browserProvider: 'chrome',
+    scheduleGroup: 'shared-budget',
     description: 'Fixture source',
     contentKind: 'document',
     dependencies: {},
@@ -585,7 +596,7 @@ test('collecting one source does not mark another source as collecting', async (
     name: 'Reddit · r/rust',
     url: 'https://www.reddit.com/r/rust/',
   };
-  await page.route('**/api/overview', (route) =>
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({ json: { sources: [source, other], serverTime: now } }),
   );
   let releaseRun!: () => void;
@@ -969,7 +980,7 @@ test('confirms source deletion, shows deletion progress and removes the source w
 test('empty sources and unavailable backend have honest states', async ({
   page,
 }) => {
-  await page.route('**/api/overview', (route) =>
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({ json: { sources: [], serverTime: now } }),
   );
   await page.route('**/api/settings', (route) =>
@@ -987,12 +998,12 @@ test('empty sources and unavailable backend have honest states', async ({
   );
   await page.goto('/#sources');
   await expect(page.getByText('还没有数据源')).toBeVisible();
-  await page.unroute('**/api/overview');
-  await page.route('**/api/overview', (route) =>
+  await page.unroute('**/api/{overview,sources/catalog}*');
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({ status: 503, json: { error: 'unavailable' } }),
   );
   await page.getByRole('button', { name: '刷新数据' }).click();
-  await expect(page.getByText('暂时无法连接采集服务')).toBeVisible();
+  await expect(page.getByText('采集概览暂时不可用')).toBeVisible();
 });
 
 test('local proxy rejects cross-origin requests and requests without the UI header', async ({
@@ -1181,7 +1192,7 @@ test('everyday and advanced assignments and extensible rules save together and s
     { usage: `task:${taskId}:node:translate`, selection: 'general' },
   ];
   await page.goto('/#settings/llm');
-  await expect(page.getByLabel('日常模型', { exact: true })).toHaveValue(
+  await expect(page.getByLabel('日常模型 · 选择来源', { exact: true })).toHaveValue(
     general,
   );
   await expect(
@@ -1207,8 +1218,8 @@ test('everyday and advanced assignments and extensible rules save together and s
   await page.evaluate(() => {
     document.documentElement.dataset.theme = 'light';
   });
-  await expect(page.getByLabel('高能力模型', { exact: true })).toHaveValue('');
-  await page.getByLabel('高能力模型', { exact: true }).selectOption(advanced);
+  await expect(page.getByLabel('高能力模型 · 选择来源', { exact: true })).toHaveValue('');
+  await page.getByLabel('高能力模型 · 选择来源', { exact: true }).selectOption(advanced);
   await page.getByText('为个别任务指定模型', { exact: true }).click();
   await expect(page.locator('#llm-routing-rules input')).toHaveCount(0);
   await page.getByLabel('使用模型', { exact: true }).selectOption('advanced');
@@ -1219,7 +1230,7 @@ test('everyday and advanced assignments and extensible rules save together and s
     rules: [{ usage: `task:${taskId}:node:translate`, selection: 'advanced' }],
   });
   await page.reload();
-  await expect(page.getByLabel('高能力模型', { exact: true })).toHaveValue(
+  await expect(page.getByLabel('高能力模型 · 选择来源', { exact: true })).toHaveValue(
     advanced,
   );
   await page.getByText('为个别任务指定模型', { exact: true }).click();
@@ -1281,7 +1292,7 @@ test('everyday and advanced assignments and extensible rules save together and s
   for (const role of ['general', 'advanced', 'decision'])
     await page.locator(`[data-reasoning-reset="${role}"]`).click();
   // Both assignments use one provider connection and its discovered models.
-  await page.getByLabel('高能力模型', { exact: true }).selectOption(general);
+  await page.getByLabel('高能力模型 · 选择来源', { exact: true }).selectOption(general);
   await expect(page.locator('#llm-advanced-models [role=option]')).toHaveCount(3);
   await page
     .getByLabel('日常使用的模型', { exact: true })
@@ -1545,4 +1556,194 @@ test('automatic repair settings expose accessible switches and guidance', async 
   await page.goto('/#settings/repair');
   await expect(page.locator('#repair-form button[type=submit]')).toBeEnabled();
   await auditAcrossThemes(page, info, 'repair-settings');
+});
+
+test('a bare instance can permit workflow models without opening or enabling repair',async({page})=>{
+  await mock(page);
+  const writes:unknown[]=[];
+  let backgroundEnabled=false;
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[],workspace:[]}}));
+  await page.route('**/api/settings/llm',route=>{
+    if(route.request().method()==='PUT'){
+      const value=route.request().postDataJSON();
+      writes.push(value);
+      backgroundEnabled=value.backgroundEnabled;
+    }
+    return route.fulfill({json:{llm:{enabled:false,autoRepair:false,backgroundEnabled,profiles:[],activeProfileId:null}}});
+  });
+  await page.goto('/#settings/llm');
+  const button=page.locator('#background-model-toggle');
+  await expect(button).toBeEnabled();
+  page.once('dialog',dialog=>dialog.dismiss());
+  await button.click();
+  expect(writes).toEqual([]);
+  page.once('dialog',dialog=>dialog.accept());
+  await button.click();
+  await expect(button).toHaveText('关闭应用模型调用');
+  await button.click();
+  await expect(button).toHaveText('允许应用调用模型');
+  expect(writes).toEqual([{backgroundEnabled:true},{backgroundEnabled:false}]);
+});
+
+test('a visible repair action never navigates to a hidden history tab',async({page})=>{
+  await mock(page,true,'needs_user');
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[
+    {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+    {id:'repair',title:'AI 修复',state:'enabled',views:['source.repair'],sourceAction:{view:'source.repair',operation:'sources_repair',when:'failed',title:'核对异常来源'},hiddenViews:['source.repair-history'],requires:['collection']},
+  ]}}));
+  await page.goto('/#sources');
+  await expect(page.locator('#tab-repairs')).toBeHidden();
+  await page.locator('#tab-runs').click();
+  const action=page.getByRole('button',{name:'核对异常来源'});
+  await action.click();
+  await expect(page.locator('#toast')).toContainText('需要人工处理');
+  await expect(page.locator('#tab-runs')).toHaveAttribute('aria-selected','true',{timeout:1500});
+  expect(new URL(page.url()).hash).not.toContain('view=repairs');
+});
+
+for(const failed of [true,false])test('a source action uses its declared label and latest status, failed='+failed,async({page})=>{
+  await mock(page,failed);
+  const action=(when:string)=>({name:'biz_'+when,target:'source',title:'Service '+when,release:id+':1',sourceAction:{when,title:'<b>'+when+'</b>'}});
+  await page.route('**/api/services?target=source**',route=>route.fulfill({json:{items:['failed','succeeded','neverRun','always'].map(action),nextOffset:null}}));
+  await page.goto('/#sources');
+  const root=page.locator('[data-source-actions]');
+  await expect(root.getByRole('button')).toHaveCount(2);
+  await expect(root.getByRole('button',{name:'<b>always</b>'})).toBeVisible();
+  await expect(root.getByRole('button',{name:'<b>'+(failed?'failed':'succeeded')+'</b>'})).toBeVisible();
+  await expect(root.locator('b')).toHaveCount(0);
+});
+
+test('a release explicitly withdrawing a repair action keeps history without rebinding the legacy button',async({page})=>{
+  await mock(page,true,'needs_user');
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[
+    {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+    {id:'repair',title:'AI 修复',state:'enabled',views:['source.repair','source.repair-history'],sourceAction:null,requires:['collection']},
+  ]}}));
+  await page.goto('/#sources');
+  await expect(page.locator('#tab-repairs')).toBeVisible();
+  await expect(page.locator('#run-source')).toBeVisible();
+  await expect(page.locator('#repair-source')).toHaveCount(0);
+});
+
+test('a source repair layout can omit diagnostic details without hiding the outcome or changing chat history',async({page})=>{
+  await mock(page,true);
+  const view='source.repair-history';
+  const defaults=['summary','nextStep','diagnosis','actions'];
+  let revision=1;
+  let sections=defaults;
+  await page.route('**/api/applications',route=>{
+    if(route.request().method()==='POST'){
+      const input=route.request().postDataJSON();
+      expect(input).toEqual({id:'repair',action:'arrange',view,revision,sections:revision===1?['nextStep','summary','actions']:null});
+      revision++;
+      sections=input.sections??defaults;
+    }
+    return route.fulfill({json:{revision,items:[
+      {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+      {id:'repair',title:'AI 修复',state:'enabled',views:[view,'chat.repairs'],requires:['collection'],layouts:{[view]:{available:defaults,defaults,sections,customized:revision===2}}},
+    ]}});
+  });
+  const settings=async()=>{
+    await page.goto('/#applications');
+    const panel=page.locator('#application-manager .application-row').filter({hasText:'AI 修复'});
+    await panel.getByText('显示入口').click();
+    await panel.getByText('数据源修复记录 · 调整记录内容').click();
+    return panel;
+  };
+  const panel=await settings();
+  await panel.getByRole('button',{name:'上移 · 下一步'}).click();
+  await panel.getByRole('checkbox',{name:'诊断详情'}).uncheck();
+  await panel.getByRole('button',{name:'保存排列'}).click();
+  await expect.poll(()=>revision).toBe(2);
+  await page.goto('/#sources');
+  await page.locator('#tab-repairs').click();
+  await expect(page.locator('.repair-entry')).toContainText('本轮未恢复');
+  await expect(page.locator('.repair-entry details')).toHaveCount(0);
+  await page.reload();
+  const restored=await settings();
+  await restored.getByRole('button',{name:'恢复默认排列'}).click();
+  await expect.poll(()=>revision).toBe(3);
+  await page.goto('/#sources');
+  await page.locator('#tab-repairs').click();
+  await expect(page.locator('.repair-entry details')).toHaveCount(1);
+});
+
+test('collection card fields follow the application layout and leave failures visible', async ({page}) => {
+  await mock(page,true);
+  const view = 'source.list';
+  const defaults = ['sourceType','origin'];
+  const available = [...defaults,'interval','itemCount'];
+  let sections = defaults;
+  let revision = 1;
+  await page.route('**/api/applications',route=>{
+    if(route.request().method()==='POST'){
+      const input=route.request().postDataJSON();
+      expect(input).toEqual({id:'collection',action:'arrange',view,revision,sections:['itemCount','sourceType']});
+      sections=input.sections;
+      revision++;
+    }
+    return route.fulfill({json:{revision,items:[{
+      id:'collection',title:'数据采集',state:'enabled',views:[view],requires:[],
+      layouts:{[view]:{available,defaults,sections,customized:revision>1}},
+    }]}});
+  });
+  await page.goto('/#applications');
+  const panel = page.locator('#application-manager .application-row').filter({hasText:'数据采集'});
+  await panel.getByText('显示入口').click();
+  await panel.getByText('数据中心 · 调整记录内容').click();
+  await panel.getByRole('checkbox',{name:'来源站点'}).uncheck();
+  await panel.getByRole('checkbox',{name:'内容数量'}).check();
+  for(let i=0;i<3;i++) await panel.getByRole('button',{name:'上移 · 内容数量'}).click();
+  await panel.getByRole('button',{name:'保存排列'}).click();
+  await expect.poll(()=>revision).toBe(2);
+  await page.goto('/#sources');
+  const card=page.locator('.source-card');
+  await expect(card.locator('p')).toHaveText(/32.*·.*API/);
+  await expect(card).not.toContainText('cls.cn');
+  await expect(card.locator('.badge')).toBeVisible();
+});
+
+test('a retained authenticated source is visibly paused when its accounts application is unavailable',async({page})=>{
+  await mock(page);
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:2,items:[
+    {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+    {id:'accounts',title:'外部账号与连接',state:'disabled',views:[],requires:[]},
+  ]}}));
+  await page.route('**/api/sources/catalog*', route=>route.fulfill({json:{sources:[{...source,auth:{connectionId:'saved',driverKey:'demo'}}],serverTime:now}}));
+  await page.goto('/#sources');
+  await expect(page.locator('.source-card .badge')).toHaveText('账号应用未启用');
+  await expect(page.locator('#source-login')).toHaveCount(0);
+  await expect(page.locator('#source-config')).toHaveCount(1);
+});
+
+for(const width of [390,1280])test('a declared read-only operation binds the selected source and rejects a stale form at '+width,async({page})=>{
+  await page.setViewportSize({width,height:860});
+  await mock(page,true,'needs_user');
+  const entry={name:'collection__recent',title:'最近运行统计',target:'source',release:'collection@1.7.0',when:'failed'};
+  const requests:unknown[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:2,sourceActionsRevision:'fixture',items:[
+    {id:'collection',title:'数据采集',state:'enabled',views:['source.list'],requires:[]},
+  ],operationEntries:[entry,{...entry,name:'collection__hidden',when:'succeeded'}]}}));
+  await page.route('**/api/services?target=source**',route=>route.fulfill({json:{items:[]}}));
+  await page.route('**/api/applications/operations/collection__recent',route=>{
+    const req=route.request();
+    if(req.method()==='GET')return route.fulfill({json:{...entry,description:'查看本来源最近运行',inputSchema:{type:'object',required:['sourceId','limit'],properties:{sourceId:{type:'string'},limit:{title:'记录数量',type:'integer'}}}}});
+    requests.push(req.postDataJSON());
+    return requests.length===1?route.fulfill({json:{result:'<b>42</b>'}}):route.fulfill({status:409,json:{error:'APPLICATION_CONFLICT'}});
+  });
+  await page.goto('/#sources');
+  await page.locator('[data-source-actions]').getByRole('button',{name:entry.title}).click();
+  const form=page.locator('dialog.topic-service');
+  await expect(form).toContainText(source.name);
+  await expect(form.getByLabel('sourceId')).toHaveCount(0);
+  expect(requests).toHaveLength(0);
+  await form.getByLabel('记录数量').fill('2');
+  await form.getByRole('button',{name:'运行工具'}).click();
+  await expect(form.locator('dd')).toHaveText('<b>42</b>');
+  await expect(form.locator('dd b')).toHaveCount(0);
+  expect(requests).toEqual([{release:entry.release,input:{sourceId:id,limit:2}}]);
+  await form.getByRole('button',{name:'运行工具'}).click();
+  await expect(form).toContainText('工具已变更');
+  await expect(form.getByRole('button',{name:'运行工具'})).toHaveCount(0);
+  await expect(form.locator('dd')).toHaveCount(0);
 });

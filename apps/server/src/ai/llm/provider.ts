@@ -1,10 +1,73 @@
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { wrapLanguageModel } from 'ai';
+import { APICallError, wrapLanguageModel } from 'ai';
+import { CollectionError } from '@omniweaver/collector-engine';
 import { modelFetch, type ModelNetworkSettings } from './transport.ts';
 
 export const llmProtocols = ['chat-completions', 'responses'] as const;
 export type LlmProtocol = (typeof llmProtocols)[number];
+
+function modelFailure(error: unknown) {
+  return APICallError.isInstance(error) &&
+    error.cause instanceof CollectionError
+    ? error.cause
+    : error;
+}
+const hostFailureMiddleware: Exclude<
+  NonNullable<Parameters<typeof wrapLanguageModel>[0]['middleware']>,
+  unknown[]
+> = {
+  specificationVersion: 'v4',
+  wrapGenerate: async ({ doGenerate }) => {
+    try {
+      return await doGenerate();
+    } catch (error) {
+      throw modelFailure(error);
+    }
+  },
+  wrapStream: async ({ doStream }) => {
+    try {
+      const result = await doStream();
+      const reader = result.stream.getReader();
+      let ended = false;
+      const stream: typeof result.stream = new ReadableStream({
+        async pull(controller) {
+          if (ended) return;
+          try {
+            const next = await reader.read();
+            if (ended) return;
+            if (next.done) {
+              ended = true;
+              reader.releaseLock();
+              controller.close();
+            } else
+              controller.enqueue(
+                next.value.type === 'error'
+                  ? { ...next.value, error: modelFailure(next.value.error) }
+                  : next.value,
+              );
+          } catch (error) {
+            if (ended) return;
+            ended = true;
+            reader.releaseLock();
+            controller.error(modelFailure(error));
+          }
+        },
+        async cancel(reason) {
+          ended = true;
+          try {
+            await reader.cancel(reason);
+          } finally {
+            reader.releaseLock();
+          }
+        },
+      });
+      return { ...result, stream };
+    } catch (error) {
+      throw modelFailure(error);
+    }
+  },
+};
 
 interface ModelConnection extends ModelNetworkSettings {
   endpoint: string;
@@ -16,7 +79,10 @@ interface ModelConnection extends ModelNetworkSettings {
 }
 
 export function modelEndpointBase(endpoint: string): string {
-  return endpoint.trim().replace(/\/+$/, '').replace(/\/(chat\/completions|responses|models|embeddings)$/, '');
+  return endpoint
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(chat\/completions|responses|models|embeddings)$/, '');
 }
 
 /**
@@ -40,19 +106,9 @@ function isHost(host: string, domain: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
-/**
- * Channel-specific request metadata, keyed by the endpoint host (and, for
- * OpenRouter, the model family). Each rule exists because that relay rejects or
- * degrades requests without it; nothing here is a general vendor registry:
- *
- * - OpenCode (Hermes `agent/opencode_affinity.py`, OpenCode Go docs): the relay
- *   returns 400 MissingSessionID without `x-opencode-session`.
- * - Kimi Coding Plan (`api.kimi.com`, pi issue #3585, Hermes PR #46001): the
- *   endpoint only serves whitelisted coding-agent user agents.
- * - xAI / Grok (Hermes `openrouter/__init__.py`): `x-grok-conv-id` pins the
- *   provider-side prompt cache to one backend.
- * - Azure OpenAI / Foundry key auth uses `api-key` instead of a bearer token.
- */
+// Input compatibility for pre-adapter model libraries only. This is read
+// by the legacy settings decoder with a placeholder, never by the transport.
+// New protocols are authored as instance data, never added to this decoder.
 export function channelHeaders(
   endpoint: string,
   model: string,
@@ -89,28 +145,22 @@ export function channelHeaders(
   return headers;
 }
 
-/**
- * One shared provider construction used by chat, compaction, repair and the
- * connection test. Channel headers are derived from the endpoint host;
- * `settings.headers` (admin/MCP only, never shown in the UI) remains an
- * escape hatch for a proxy that needs something non-standard.
- */
-export function modelRequestHeaders(settings: ModelConnection, sessionId: string) {
-  const extra: Record<string, string> = { 'user-agent': 'OmniWeaver/0.1', ...channelHeaders(
-    settings.endpoint,
-    settings.model,
-    settings.apiKey,
-    sessionId,
-  ) };
+// Both SDK and raw calls get identical connection-owned headers. Protocol
+// adapters add public metadata at the host boundary after conversion.
+export function modelRequestHeaders(
+  settings: ModelConnection,
+  sessionId: string,
+) {
+  const extra: Record<string, string> = {
+    'user-agent': 'OmniWeaver/0.1',
+    ...sessionHeaders(sessionId),
+  };
   if (settings.headers) {
     try {
       const parsed = JSON.parse(settings.headers) as Record<string, unknown>;
       for (const [name, headerValue] of Object.entries(parsed)) {
         if (typeof headerValue === 'string')
-          extra[name] = headerValue.replace(
-            /\{conversationId\}/g,
-            sessionId,
-          );
+          extra[name] = headerValue.replace(/\{conversationId\}/g, sessionId);
       }
     } catch {
       // settings.headers is validated at save time; malformed data degrades
@@ -120,7 +170,11 @@ export function modelRequestHeaders(settings: ModelConnection, sessionId: string
   return extra;
 }
 
-export function sessionModel(settings: ModelConnection, sessionId: string, fetcher?: typeof fetch) {
+export function sessionModel(
+  settings: ModelConnection,
+  sessionId: string,
+  fetcher?: typeof fetch,
+) {
   const send = modelFetch(settings, fetcher);
   const connection = {
     baseURL: modelEndpointBase(settings.endpoint),
@@ -129,7 +183,8 @@ export function sessionModel(settings: ModelConnection, sessionId: string, fetch
       const effort = settings.reasoningEffort;
       if (effort && effort !== 'auto' && typeof init?.body === 'string') {
         const body = JSON.parse(init.body);
-        if (settings.protocol === 'responses') body.reasoning = { ...body.reasoning, effort };
+        if (settings.protocol === 'responses')
+          body.reasoning = { ...body.reasoning, effort };
         else body.reasoning_effort = effort;
         return send(input, { ...init, body: JSON.stringify(body) });
       }
@@ -149,23 +204,27 @@ export function sessionModel(settings: ModelConnection, sessionId: string, fetch
     });
     return wrapLanguageModel({
       model: provider.responses(settings.model),
-      middleware: {
-        specificationVersion: 'v4',
-        transformParams: async ({ params }) => ({
-          ...params,
-          temperature: undefined,
-          providerOptions: {
-            ...params.providerOptions,
-            openai: { store: false, ...params.providerOptions?.openai },
-          },
-        }),
-      },
+      middleware: [
+        hostFailureMiddleware,
+        {
+          specificationVersion: 'v4',
+          transformParams: async ({ params }) => ({
+            ...params,
+            temperature: undefined,
+            providerOptions: {
+              ...params.providerOptions,
+              openai: { store: false, ...params.providerOptions?.openai },
+            },
+          }),
+        },
+      ],
     });
   }
-  return createOpenAICompatible({
+  const model = createOpenAICompatible({
     ...connection,
     name: 'omniweaver',
     ...(settings.apiKey ? { apiKey: settings.apiKey } : {}),
     includeUsage: true,
   }).chatModel(settings.model);
+  return wrapLanguageModel({ model, middleware: hostFailureMiddleware });
 }

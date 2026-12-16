@@ -14,7 +14,11 @@ export function createLockManager() {
           ? 'AUTH_BUSY'
           : key.startsWith('source:')
             ? 'SOURCE_BUSY'
-            : 'RESOURCE_BUSY';
+            : key.startsWith('task:')
+              ? 'TASK_BUSY'
+              : key.startsWith('research:')
+                ? 'RESEARCH_BUSY'
+                : 'RESOURCE_BUSY';
         throw new CollectionError(
           code,
           `resource is busy with ${current.action}`,
@@ -32,6 +36,9 @@ export function createLockManager() {
     },
     has(key: string) {
       return held.has(key);
+    },
+    keys() {
+      return [...held.keys()];
     },
     describe(key: string) {
       return held.get(key);

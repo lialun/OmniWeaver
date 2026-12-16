@@ -180,7 +180,7 @@ for (const dedicated of [false, true])
           enabled: false,
           intervalSeconds: 600,
         });
-        const started = await auth.start('compute-auth', 'password');
+        const started = await auth.start('compute-auth', { method: 'password' });
         const interaction = (
           started as Extract<typeof started, { status: 'waiting_user' }>
         ).interaction!;
@@ -294,7 +294,7 @@ test('cancelling a login aborts queued sandbox admission without committing cred
       defaultMethod: 'password',
       useProxy: false,
     });
-    const starting = auth.start('queued-login', 'password');
+    const starting = auth.start('queued-login', { method: 'password' });
     await queued;
     await auth.close();
     assert.equal((await starting).status, 'cancelled');

@@ -1,3 +1,6 @@
+import { reviewResearchContent } from '../src/ai/research-content-review.ts';
+import { createLlmSettings } from '../src/ai/llm/settings.ts';
+import { setup } from './helpers.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { reviewCollector } from '../src/ai/research-collector-review.ts';
@@ -152,4 +155,86 @@ test('an empty output-limited review retries only formatting with the same code 
       ?.target,
     'OUTPUT_LIMIT',
   );
+});
+
+
+test('content review sends complete Unicode characters and truthful head/tail offsets to the model', async () => {
+  const app = await setup();
+  const content =
+    's'.repeat(17999) + '😀' + 's'.repeat(1998) + '😃' + 's'.repeat(5999);
+  const run: ResearchRun = {
+    id: 'review-fixture',
+    taskId: 'task-fixture',
+    trigger: 'manual',
+    status: 'running',
+    summary: '',
+    errorCode: null,
+    toolCalls: 0,
+    tokens: 0,
+    usageEstimated: false,
+    sourceIds: [],
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    details: { steps: [] },
+  };
+  const settings = createLlmSettings(app.settingsStore, {
+    chat: async () => {
+      throw Error('No setup inference is authorized');
+    },
+  });
+  try {
+    await settings.update({
+      enabled: true,
+      endpoint: 'https://model.example',
+      model: 'fixture',
+      apiKey: 'review-fixture-only-key',
+    });
+    let calls = 0;
+    await reviewResearchContent({
+      prompt: 'Compare only the provided fixture evidence.',
+      objective: 'Preserve characters.',
+      run,
+      sample: {
+        externalId: 'fixture',
+        url: 'https://fixture.example/collected',
+        content,
+        contentHtml: 'h'.repeat(5999) + '😀tail',
+      },
+      original: {
+        url: 'https://fixture.example/original',
+        title: 'Fixture',
+        text: 'o'.repeat(9999) + '😀tail',
+        html: 'h'.repeat(15999) + '😀tail',
+        links: [],
+      },
+      settings: await settings.getPrivate(),
+      signal: new AbortController().signal,
+      deadline: Date.now() + 5000,
+      progress: async () => {},
+      llm: {
+        chat: async (request) => {
+          calls++;
+          const evidence = JSON.parse(request.messages[1]!.content);
+          assert.equal(evidence.collected.text.isWellFormed(), true);
+          assert.equal(evidence.collected.text.length, 17999);
+          assert.equal(evidence.collected.textTail.offset, 20001);
+          assert.equal(evidence.collected.textTail.text, content.slice(20001));
+          assert.equal(evidence.collected.html.isWellFormed(), true);
+          assert.equal(evidence.original.text.isWellFormed(), true);
+          assert.equal(evidence.original.html.isWellFormed(), true);
+          return {
+            model: 'fixture',
+            content: JSON.stringify({
+              verdict: 'pass',
+              reason: 'Fixture transfer only, not semantic acceptance.',
+            }),
+          };
+        },
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(content.length, 26000);
+  } finally {
+    await app.db.close();
+  }
 });

@@ -1,3 +1,6 @@
+import {fixturePolicy} from './helpers.ts';
+import {createPolicies} from '../src/policies/service.ts';
+import {fixtureExecute} from '@omniweaver/runtime/testing';
 import { test } from 'node:test';
 import {
   channelReviewFixture,
@@ -11,9 +14,9 @@ import { createApiServer, type ApiDependencies } from '../src/http/server.ts';
 import { setup } from './helpers.ts';
 import { createResearchStore } from '../src/persistence/research-store.ts';
 import { createTableService } from '../src/tables/service.ts';
-import { authorSources, discoverSources } from '../src/ai/research.ts';
-import { createResearchService } from '../src/research/service.ts';
-import { candidateInput, researchUrl } from '../src/research/contracts.ts';
+import { authorSources, discoverSources } from '../applications/research/host/agent.ts';
+import { createResearchService } from '../applications/research/host/lifecycle.ts';
+import { candidateInput, researchUrl,researchTaskInput } from '../src/research/contracts.ts';
 import { CollectionError } from '@omniweaver/collector-engine';
 import { createSourceService } from '../src/source/service.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
@@ -28,7 +31,6 @@ import type {
   LlmChatRequest,
   LlmChatResponse,
 } from '../src/ai/llm/client.ts';
-import type { RepairService } from '../src/repair/service.ts';
 import type { ResearchTask } from '../src/research/contracts.ts';
 
 const taskDefinition = (task: ResearchTask) => ({
@@ -84,7 +86,27 @@ test('first discovery keeps a wider default after an empty attempt and narrows o
     async () => ({
       ...done,
       content: JSON.stringify({
-        decisions: admit ? [{url:'https://publisher.example/news',name:'Original reports',kind:'channel',verdict:'accept',reason:'Observed recurring publications',quotes:[{pageUrl:'https://publisher.example/news',text:'Ongoing original publications'}],samples:[1,2].map(i=>({url:'https://publisher.example/news/'+i,title:'Report '+i}))}] : [],
+        decisions: admit
+          ? [
+              {
+                url: 'https://publisher.example/news',
+                name: 'Original reports',
+                kind: 'channel',
+                verdict: 'accept',
+                reason: 'Observed recurring publications',
+                quotes: [
+                  {
+                    pageUrl: 'https://publisher.example/news',
+                    text: 'Ongoing original publications',
+                  },
+                ],
+                samples: [1, 2].map((i) => ({
+                  url: 'https://publisher.example/news/' + i,
+                  title: 'Report ' + i,
+                })),
+              },
+            ]
+          : [],
         reads: [],
         gaps: [],
         complete: admit,
@@ -115,13 +137,15 @@ test('first discovery keeps a wider default after an empty attempt and narrows o
       status: 200,
       headers: { 'content-type': 'text/html' },
       setCookies: [],
-      body: Buffer.from('<main>Ongoing original publications<a href="/news/1">Report 1</a><a href="/news/2">Report 2</a></main>'),
+      body: Buffer.from(
+        '<main>Ongoing original publications<a href="/news/1">Report 1</a><a href="/news/2">Report 2</a></main>',
+      ),
     }),
     undefined,
     discoverSources,
   );
   try {
-    await app.service.update(app.task.id, { mode: 'find' });
+    await app.service.update(app.task.id, { mode: 'find' }, (await app.store.get(app.task.id))!.revision);
     for (let i = 0; i < 2; i++)
       await app.settle((await app.service.start(app.task.id)).id);
     assert.deepEqual(observed, [
@@ -133,21 +157,29 @@ test('first discovery keeps a wider default after an empty attempt and narrows o
     const saved = (await app.service.get(app.task.id)).task;
     await app.service.save(
       { ...taskDefinition(saved), sourceIds: [source.id] },
-      saved.id,
+      saved.id, (await app.store.get(saved.id))!.revision,
     );
     await app.settle((await app.service.start(app.task.id)).id);
-    assert.deepEqual(observed.at(-1), {pass:'initial',remainingSearches:12});
+    assert.deepEqual(observed.at(-1), {
+      pass: 'initial',
+      remainingSearches: 12,
+    });
     admit = true;
-    const completed = await app.settle((await app.service.start(app.task.id)).id);
+    const completed = await app.settle(
+      (await app.service.start(app.task.id)).id,
+    );
     assert.equal(completed.details.exploration?.coverage?.complete, true);
     await app.settle((await app.service.start(app.task.id)).id);
-    assert.deepEqual(observed.at(-1), {pass:'incremental',remainingSearches:6});
+    assert.deepEqual(observed.at(-1), {
+      pass: 'incremental',
+      remainingSearches: 6,
+    });
     await app.service.save(
       {
         ...taskDefinition((await app.service.get(saved.id)).task),
         budget: { timeoutSeconds: 600, newSources: 0, searches: 3 },
       },
-      saved.id,
+      saved.id, (await app.store.get(saved.id))!.revision,
     );
     await app.settle((await app.service.start(app.task.id)).id);
     assert.deepEqual(observed.at(-1), {
@@ -238,33 +270,27 @@ async function harness(
                   }))
                 : chat(request),
   };
-  const settings = createLlmSettings(app.settingsStore, llm);
+  const settings = createLlmSettings(
+    app.settingsStore,
+    llm,
+    undefined,
+    undefined,
+    (id) => store.modelProfileInUse(id),
+  );
   await settings.update({
     enabled: true,
     endpoint: 'https://model.example/v1',
     model: 'fixture',
   });
-  const repair: RepairService = {
-    close: async () => {},
-    list: async () => [],
-    get: async () => undefined,
-    start: async () => {
-      throw new Error('not used');
-    },
-    repair: async () => {
-      throw new Error('not used');
-    },
-    pruneExpiredSnapshots: () => {},
-    maybeRepair: async () => undefined,
-  };
   const sources = createSourceService({
     engine: app.engine,
     locks: createLockManager(),
-    repair,
   });
   let tools: OmniToolRegistry;
   const cleanups: string[] = [];
+  const policies = createPolicies(app.settingsStore,fixtureExecute,fixturePolicy);
   const service = createResearchService({
+    policies,
     // These regressions isolate the collector-authoring loop and host commits.
     discover: discovery,
     store,
@@ -279,6 +305,7 @@ async function harness(
     },
   });
   tools = createPlatformTools({
+    policies,
     engine: app.engine,
     research: service,
     sources,
@@ -335,6 +362,332 @@ async function harness(
     settle,
   };
 }
+
+test('a saved research model selection protects its connection from deletion', async () => {
+  const app = await harness(async () => done);
+  try {
+    const created = await app.settings.manage({
+      action: 'save',
+      name: 'Pinned research fixture',
+      endpoint: 'https://model.example/v1',
+      model: 'fixture',
+    });
+    const profileId = created.savedProfileId!;
+    await app.service.save(
+      { ...taskDefinition(app.task), modelProfileId: profileId },
+      app.task.id, (await app.store.get(app.task.id))!.revision,
+    );
+    await assert.rejects(
+      app.settings.manage({ action: 'delete', id: profileId }),
+      { code: 'LLM_PROFILE_IN_USE' },
+    );
+    await app.service.update(app.task.id, { modelProfileId: null }, (await app.store.get(app.task.id))!.revision);
+    await app.settings.manage({ action: 'delete', id: profileId });
+    assert.equal(
+      (await app.settings.get()).profiles.some(
+        (profile) => profile.id === profileId,
+      ),
+      false,
+    );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+for (const first of ['binding', 'deletion'] as const)
+  test(`research model reference commits serialize when ${first} starts first`, async () => {
+    const app = await harness(async () => done);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let binding: Promise<unknown> | undefined;
+    let deletion: Promise<unknown> | undefined;
+    try {
+      const created = await app.settings.manage({
+        action: 'save',
+        name: 'Concurrent pin fixture',
+        endpoint: 'https://model.example/v1',
+        model: 'fixture',
+      });
+      const profileId = created.savedProfileId!;
+      if (first === 'binding') {
+        const save = app.store.save;
+        app.store.save = async (...args) => {
+          entered.resolve();
+          await release.promise;
+          return save(...args);
+        };
+        binding = app.service.save(
+          { ...taskDefinition(app.task), modelProfileId: profileId },
+          app.task.id, app.task.revision,
+        );
+        await entered.promise;
+        let finished = false;
+        deletion = app.settings
+          .manage({ action: 'delete', id: profileId })
+          .then(
+            (value) => {
+              finished = true;
+              return { value };
+            },
+            (error) => {
+              finished = true;
+              return { error };
+            },
+          );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(finished, false);
+        release.resolve();
+        await binding;
+        const result = (await deletion) as { error?: { code?: string } };
+        assert.equal(result.error?.code, 'LLM_PROFILE_IN_USE');
+        assert.equal(
+          (await app.store.get(app.task.id))?.modelProfileId,
+          profileId,
+        );
+      } else {
+        const referenced = app.store.modelProfileInUse;
+        app.store.modelProfileInUse = async (id) => {
+          entered.resolve();
+          await release.promise;
+          return referenced(id);
+        };
+        deletion = app.settings.manage({ action: 'delete', id: profileId });
+        await entered.promise;
+        binding = app.service
+          .save(
+            { ...taskDefinition(app.task), modelProfileId: profileId },
+            app.task.id, app.task.revision,
+          )
+          .then(
+            (value) => ({ value }),
+            (error) => ({ error }),
+          );
+        release.resolve();
+        await deletion;
+        const result = (await binding) as { error?: { code?: string } };
+        assert.equal(result.error?.code, 'LLM_PROFILE_NOT_FOUND');
+        assert.equal((await app.store.get(app.task.id))?.modelProfileId, null);
+      }
+    } finally {
+      release.resolve();
+      await binding;
+      await deletion;
+      await app.service.close();
+      await app.db.close();
+    }
+  });
+
+test('a research definition write prevents a pass from reading its previous version', async () => {
+  const app = await harness(async () => done);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const save = app.store.save;
+  app.store.save = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return save(...args);
+  };
+  let writing: Promise<unknown> | undefined;
+  try {
+    writing = app.service.save(
+      { ...taskDefinition(app.task), objective: 'Updated fixture objective' },
+      app.task.id, (await app.store.get(app.task.id))!.revision,
+    );
+    await entered.promise;
+    await assert.rejects(app.service.start(app.task.id), {
+      code: 'RESEARCH_BUSY',
+    });
+    release.resolve();
+    await writing;
+    assert.equal(
+      (await app.store.get(app.task.id))?.objective,
+      'Updated fixture objective',
+    );
+  } finally {
+    release.resolve();
+    await writing;
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('shutdown during research execution preparation retains the interruption cause', async () => {
+  let calls = 0;
+  const app = await harness(async () => {
+    calls++;
+    return done;
+  });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const get = app.settings.getPrivate;
+  let reads = 0;
+  app.settings.getPrivate = async (...args) => {
+    if (++reads === 2) {
+      entered.resolve();
+      await release.promise;
+      throw new CollectionError('RESEARCH_LLM_DISABLED');
+    }
+    return get(...args);
+  };
+  let closing: Promise<void> | undefined;
+  try {
+    const run = await app.service.start(app.task.id);
+    await entered.promise;
+    closing = app.service.close();
+    release.resolve();
+    await closing;
+    const saved = await app.service.getRun(run.id);
+    assert.equal(saved.status, 'interrupted');
+    assert.equal(saved.errorCode, 'RESEARCH_INTERRUPTED');
+    assert.equal(calls, 0);
+  } finally {
+    release.resolve();
+    await closing;
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('discovery shutdown drains its scheduler lookup and prevents overlapping scans', async () => {
+  const app = await harness(async () => done);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  app.store.nextDue = async () => {
+    calls++;
+    entered.resolve();
+    await release.promise;
+    return undefined;
+  };
+  let tick: Promise<void> | undefined,
+    second: Promise<void> | undefined,
+    closing: Promise<void> | undefined;
+  try {
+    tick = app.service.tick();
+    await entered.promise;
+    second = app.service.tick();
+    let closed = false;
+    closing = app.service.close().then(() => {
+      closed = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(
+      closed,
+      false,
+      'a scheduler lookup remains owned until it settles',
+    );
+    assert.equal(calls, 1, 'a pending lookup cannot admit a second scan');
+    release.resolve();
+    await tick;
+    await second;
+    await closing;
+    await app.service.tick();
+    assert.equal(calls, 1);
+  } finally {
+    release.resolve();
+    await tick;
+    await second;
+    await closing;
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('discovery shutdown drains model admission and prevents a late run from starting', async () => {
+  const app = await harness(async () => done);
+  const original = app.settings.getPrivate;
+  let entered!: () => void, release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let pending: Promise<unknown> | undefined, closing: Promise<void> | undefined;
+  try {
+    app.settings.getPrivate = async (...args) => {
+      entered();
+      await gate;
+      return original(...args);
+    };
+    pending = app.service.start(app.task.id);
+    void pending.catch(() => {});
+    await ready;
+    await assert.rejects(app.service.start(app.task.id), {
+      code: 'RESEARCH_BUSY',
+    });
+    await assert.rejects(app.service.delete(app.task.id,app.task.revision), {
+      code: 'RESEARCH_BUSY',
+    });
+    let closed = false;
+    closing = app.service.close().then(() => {
+      closed = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(
+      closed,
+      false,
+      'close must wait for preparation before the database can be closed',
+    );
+    release();
+    await assert.rejects(pending, { code: 'RESEARCH_BUSY' });
+    await closing;
+    assert.equal((await app.store.runs(app.task.id)).length, 0);
+    await assert.rejects(app.service.start(app.task.id), {
+      code: 'RESEARCH_BUSY',
+    });
+  } finally {
+    release();
+    await Promise.allSettled([pending, closing]);
+    app.settings.getPrivate = original;
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('shutdown during discovery persistence retains interrupted evidence without executing the pass', async () => {
+  let modelCalls = 0;
+  const app = await harness(async () => {
+    modelCalls++;
+    return done;
+  });
+  const originalStart = app.store.start;
+  let entered!: () => void, release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let pending: Promise<unknown> | undefined, closing: Promise<void> | undefined;
+  try {
+    app.store.start = async (...args) => {
+      const run = await originalStart(...args);
+      entered();
+      await gate;
+      return run;
+    };
+    pending = app.service.start(app.task.id);
+    void pending.catch(() => {});
+    await ready;
+    closing = app.service.close();
+    release();
+    await Promise.all([pending, closing]);
+    const runs = await app.store.runs(app.task.id);
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].status, 'interrupted');
+    assert.equal(runs[0].errorCode, 'RESEARCH_INTERRUPTED');
+    assert.equal(modelCalls, 0);
+    assert.deepEqual(app.cleanups, []);
+  } finally {
+    release();
+    await Promise.allSettled([pending, closing]);
+    app.store.start = originalStart;
+    await app.service.close();
+    await app.db.close();
+  }
+});
 
 test('a malformed model plan is corrected before any external research executes', async () => {
   let attempts = 0;
@@ -439,7 +792,7 @@ test('a discovery task pins its selected model for planning, authoring and check
     });
     const selected = saved.savedProfileId!;
     assert.equal((await app.settings.get()).model, 'fixture');
-    await app.service.update(app.task.id, { modelProfileId: selected });
+    await app.service.update(app.task.id, { modelProfileId: selected }, (await app.store.get(app.task.id))!.revision);
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.status, 'succeeded', JSON.stringify(run.details.steps));
     assert.equal(run.details.model, 'quality-model');
@@ -450,7 +803,7 @@ test('a discovery task pins its selected model for planning, authoring and check
     );
     assert.equal((await app.settings.get()).model, 'new-default');
     await assert.rejects(
-      app.service.update(app.task.id, { modelProfileId: randomUUID() }),
+      app.service.update(app.task.id, { modelProfileId: randomUUID() }, (await app.store.get(app.task.id))!.revision),
       { code: 'LLM_PROFILE_NOT_FOUND' },
     );
   } finally {
@@ -474,7 +827,7 @@ test('approved guidance and prior experience reach the model with obsolete usage
     const feedback =
       'When selecting sources, prioritize direct descriptions of unmet customer needs. Keep selected feeds unfiltered.';
     const saved = (await app.tools.invoke('research_tasks_save', {
-      taskId: app.task.id,
+      taskId: app.task.id,revision:app.task.revision,
       input: {
         ...taskDefinition(app.task),
         guidance: feedback,
@@ -532,13 +885,13 @@ test('feedback can be saved during a run and is read on its next pass; budget ch
       guidance: 'Select channels with original problem evidence.',
     };
     await app.tools.invoke('research_tasks_save', {
-      taskId: app.task.id,
+      taskId: app.task.id,revision:app.task.revision,
       patch: { guidance: input.guidance },
     });
     await assert.rejects(
       app.service.save(
         { ...input, budget: { ...input.budget, newSources: 0 } },
-        app.task.id,
+        app.task.id, (await app.store.get(app.task.id))!.revision,
       ),
       { code: 'RESEARCH_BUSY' },
     );
@@ -604,19 +957,11 @@ test('the research workbench reads authenticated history and candidate evidence 
     return done;
   });
   const token = 'test-only-token-not-for-real-deployment';
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    { research: app.service } as ApiDependencies,
-  );
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    dependencies: { research: app.service } as ApiDependencies,
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/research`;
@@ -654,15 +999,20 @@ test('the research workbench reads authenticated history and candidate evidence 
     });
     await app.service.update(app.task.id, {
       contextTables: ['discovery_context'],
-    });
+    }, (await app.store.get(app.task.id))!.revision);
     const listed = await (await request('/tasks')).json();
     assert.equal(listed.items[0].lastRun.status, 'succeeded');
     assert.deepEqual(listed.items[0].contextTables, ['discovery_context']);
     const guidance =
       'Look for a continuing list of first-hand demand evidence.';
-    assert.equal((await request(path, 'PATCH', { guidance })).status, 200);
+    const reviewed=listed.items[0].revision;
+    assert.equal((await request(path,'PATCH',{guidance})).status,400);
+    const saved=await request(path,'PATCH',{revision:reviewed,guidance});
+    assert.equal(saved.status,200);
+    assert.equal((await request(path,'PATCH',{revision:reviewed,enabled:false})).status,409);
+    assert.equal((await request(path,'DELETE',{revision:reviewed})).status,409);
     const paused = await (
-      await request(path, 'PATCH', { enabled: false })
+      await request(path, 'PATCH', { revision:reviewed+1,enabled: false })
     ).json();
     assert.equal(paused.guidance, guidance);
     assert.equal(paused.objective, app.task.objective);
@@ -972,7 +1322,7 @@ for (const timedOutRequest of [false, true])
             ...taskDefinition(app.task),
             budget: { timeoutSeconds: 30, newSources: 1 },
           },
-          app.task.id,
+          app.task.id, (await app.store.get(app.task.id))!.revision,
         );
         const run = await app.settle((await app.service.start(app.task.id)).id);
         assert.equal(run.status, 'partial');
@@ -1123,7 +1473,7 @@ test('automatic discovery denies direct source writes and closes after unchanged
         objective: app.task.objective,
         budget: { ...app.task.budget, toolCalls: 1 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.errorCode, 'RESEARCH_NO_PROGRESS');
@@ -1170,7 +1520,7 @@ test('candidate URL dedup preserves real scopes/fragments, schedules survive and
         enabled: true,
         budget: { ...app.task.budget, newSources: 0 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     await app.service.tick();
     const current = (await app.service.get(app.task.id)).runs[0]!;
@@ -1201,7 +1551,7 @@ test('scheduled discovery finds an older due task beyond the latest 100 saved di
         enabled: true,
         budget: { ...app.task.budget, newSources: 0 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const future = await app.service.save({
       name: 'Future discovery',
@@ -1753,7 +2103,7 @@ test('reassessing the same associated channel updates evidence without changing 
     });
     await app.service.update(app.task.id, {
       guidance: 'Recheck current relevance before using this channel',
-    });
+    }, (await app.store.get(app.task.id))!.revision);
     const second = await app.service.saveCandidate(app.task.id, {
       ...entry(),
       status: 'pending',
@@ -1807,7 +2157,7 @@ test('changing an objective invalidates a ready draft before any source can be c
         ...taskDefinition(app.task),
         objective: 'Find official monitoring releases; exclude essays',
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal((await app.sources.list()).length, 0);
@@ -2001,7 +2351,7 @@ test('an exploration 429 blocks other paths during authoring and persists across
       first.details.rateLimits?.[0]?.origin,
       'https://limited.example',
     );
-    await app.service.update(app.task.id, { mode: 'find' });
+    await app.service.update(app.task.id, { mode: 'find' }, (await app.store.get(app.task.id))!.revision);
     const second = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(
       requests.filter((url) => url.includes('limited.example')).length,
@@ -2207,7 +2557,7 @@ test('new source cap leaves remaining candidates ready, while an existing paused
         objective: app.task.objective,
         budget: { ...app.task.budget, newSources: 1 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     for (const suffix of ['a', 'b']) {
       const url = `https://example.com/${suffix}`;
@@ -2309,7 +2659,7 @@ test('homepage and channel URL variants link an existing channel before authorin
         ...taskDefinition(app.task),
         budget: { ...app.task.budget, newSources: 0 },
       },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     const run = await app.settle((await app.service.start(taskId)).id);
     assert.equal(run.status, 'succeeded');
@@ -2453,7 +2803,7 @@ test('planned searches run first, scoped reads are available, and repeated pages
         objective: app.task.objective,
         budget: { ...app.task.budget, tokens: 4000 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const result = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(result.errorCode, 'RESEARCH_NO_PROGRESS');
@@ -3122,7 +3472,7 @@ test('feedback tables seed planning and article citations feed scoped discovery 
         contextTables: ['source_feedback'],
         budget: { ...app.task.budget, newSources: 0 },
       },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     const run = await app.settle((await app.service.start(taskId)).id);
     assert.equal(run.status, 'succeeded', JSON.stringify(run));
@@ -3138,7 +3488,7 @@ test('feedback tables seed planning and article citations feed scoped discovery 
       ),
     );
     await assert.rejects(
-      app.service.update(taskId, { contextTables: ['missing_table'] }),
+      app.service.update(taskId, { contextTables: ['missing_table'] }, (await app.store.get(taskId))!.revision),
       { code: 'TABLE_NOT_FOUND' },
     );
   } finally {
@@ -3167,7 +3517,7 @@ test('unavailable configured evidence stops discovery before model planning or e
     });
     await app.service.update(app.task.id, {
       contextTables: ['source_feedback'],
-    });
+    }, (await app.store.get(app.task.id))!.revision);
     const invoke = app.tools.invoke.bind(app.tools);
     app.tools.invoke = async (name, args, context) => {
       if (name === 'table_rows_list')
@@ -3239,7 +3589,7 @@ test('an early conclusion continues through paginated candidates and verifies th
         ...taskDefinition(app.task),
         budget: { ...app.task.budget, newSources: 1 },
       },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     const run = await app.settle((await app.service.start(taskId)).id);
     assert.equal(run.status, 'succeeded');
@@ -3322,7 +3672,7 @@ for (const malformed of [false, true])
             ...taskDefinition(app.task),
             budget: { timeoutSeconds: 120, newSources: 1 },
           },
-          app.task.id,
+          app.task.id, (await app.store.get(app.task.id))!.revision,
         );
         const run = await app.settle((await app.service.start(app.task.id)).id);
         assert.equal(run.status, 'succeeded');
@@ -3368,7 +3718,7 @@ test('empty-frontier exploration is bounded and respects a zero integration budg
           ...taskDefinition(app.task),
           budget: { timeoutSeconds: 120, newSources },
         },
-        app.task.id,
+        app.task.id, (await app.store.get(app.task.id))!.revision,
       );
       const run = await app.settle((await app.service.start(app.task.id)).id);
       assert.equal(run.status, 'succeeded');
@@ -3708,7 +4058,7 @@ test('discovery resumes a complete saved draft while larger ledger pages remain 
         ...taskDefinition(app.task),
         budget: { ...app.task.budget, newSources: 0 },
       },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     await app.service.saveCandidate(taskId, {
       ...entry(),
@@ -3882,7 +4232,7 @@ test('background explicit links stay in approved scope and empty existing source
     ).id;
     await app.service.save(
       { ...taskDefinition(app.task), sourceIds: [approved] },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     const run = await app.settle((await app.service.start(taskId)).id);
     assert.equal(run.sourceIds.length, 0);
@@ -4549,7 +4899,7 @@ test('stagnation review switches to an unfinished channel and completes host ver
         ...taskDefinition(app.task),
         budget: { timeoutSeconds: 120, newSources: 1 },
       },
-      taskId,
+      taskId, (await app.store.get(taskId))!.revision,
     );
     for (const candidate of [
       {
@@ -4692,7 +5042,7 @@ test('a stalled pending ledger receives one independent expansion instead of pre
         ...taskDefinition(app.task),
         budget: { timeoutSeconds: 120, newSources: 1 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const blocked = await app.service.saveCandidate(app.task.id, {
       ...entry(),
@@ -5640,7 +5990,7 @@ test('a discovery pass corrects its own quarantined collector after a formal fai
         ...taskDefinition(app.task),
         budget: { ...app.task.budget, newSources: 1 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.sourceIds.length, 1, JSON.stringify(run));
@@ -5805,7 +6155,7 @@ test('manual discovery preserves an overdue schedule and a scheduled claim skips
         enabled: true,
         intervalSeconds: 3600,
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const overdue = new Date(Date.now() - 10_900_000).toISOString();
     await app.db.query('UPDATE research_tasks SET next_run_at=$2 WHERE id=$1', [
@@ -5855,7 +6205,7 @@ test('find-only discovery checkpoints observed channels and blocks collector wor
         ...taskDefinition(app.task),
         mode: 'find',
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     await app.service.saveCandidate(task.id, {
       ...entry(),
@@ -6021,7 +6371,7 @@ test('feedback sampling advances between passes and a verbose first row cannot h
     await app.service.update(app.task.id, {
       mode: 'find',
       contextTables: ['source_feedback'],
-    });
+    }, (await app.store.get(app.task.id))!.revision);
     const invoke = app.tools.invoke.bind(app.tools);
     app.tools.invoke = async (name, args, ctx) => {
       if (name === 'table_rows_list')
@@ -6040,6 +6390,19 @@ test('feedback sampling advances between passes and a verbose first row cannot h
     await app.settle((await app.service.start(app.task.id)).id);
     assert.deepEqual(offsets, [0, 6, 0, 6, 0]);
     assert.ok(snapshots[3]!.includes('publisher-marker-0'));
+    // An operator can narrow automated evidence reads without changing the
+    // underlying table grants or editing the research service.
+    const id = 'research-flow';
+    const {code,sample}=await app.tools.invoke('settings_policy_get',{id}) as {code:string;sample:unknown};
+    const trial={id,sample,code:code.replace('tableSampleRows: 6','tableSampleRows: 1')};
+    const {hash}=await app.tools.invoke('settings_policy_preview',{trial}) as {hash:string};
+    await app.tools.invoke('settings_policy_change',{operation:{action:'save',trial,expectedHash:hash,expectedRevision:null}});
+    for(let i=0;i<2;i++)await app.settle((await app.service.start(app.task.id)).id);
+    assert.deepEqual(offsets.slice(-2),[0,1]);
+    assert.ok(snapshots[4].includes('publisher-marker-0'));
+    assert.ok(!snapshots[4].includes('publisher-marker-1'));
+    assert.ok(snapshots[5].includes('publisher-marker-1'));
+    await assert.rejects(app.tools.invoke('settings_policy_preview',{trial:{id,sample,code:code.replace('tableSampleRows: 6','tableSampleRows: 7')}}),{code:'POLICY_INVALID'});
   } finally {
     await app.service.close();
     await app.db.close();
@@ -6154,7 +6517,7 @@ test('staged exploration follows further scoped feedback beyond its initial samp
     await app.service.update(app.task.id, {
       mode: 'find',
       contextTables: ['source_feedback'],
-    });
+    }, (await app.store.get(app.task.id))!.revision);
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.status, 'succeeded', JSON.stringify(run.details.steps));
     assert.deepEqual(fetched, ['source_feedback', 'source_feedback']);
@@ -6304,7 +6667,7 @@ test('default staged discovery persists qualified channels through the public ho
     discoverSources,
   );
   try {
-    await app.service.update(app.task.id, { mode: 'find' });
+    await app.service.update(app.task.id, { mode: 'find' }, (await app.store.get(app.task.id))!.revision);
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.status, 'succeeded');
     assert.equal(
@@ -6487,7 +6850,7 @@ test('staged collect discovery ranks channels before authoring and verifies actu
         ...taskDefinition(app.task),
         budget: { ...app.task.budget, newSources: 1 },
       },
-      app.task.id,
+      app.task.id, (await app.store.get(app.task.id))!.revision,
     );
     const run = await app.settle((await app.service.start(app.task.id)).id);
     assert.equal(run.status, 'partial', JSON.stringify(run.details.steps));
@@ -6938,16 +7301,16 @@ test('discovery deletion protects shared topic references and active runs, then 
     const b = await topics.save({
       definition: { name: 'Second topic', researchTaskIds: [app.task.id] },
     });
-    await assert.rejects(app.service.delete(app.task.id), {
+    await assert.rejects(app.service.delete(app.task.id,app.task.revision), {
       code: 'RESEARCH_TASK_REFERENCED',
     });
     await topics.delete(a.id, a.revision);
-    await assert.rejects(app.service.delete(app.task.id), {
+    await assert.rejects(app.service.delete(app.task.id,app.task.revision), {
       code: 'RESEARCH_TASK_REFERENCED',
     });
     await topics.delete(b.id, b.revision);
     const run = await app.store.start(app.task.id, 'manual');
-    await assert.rejects(app.service.delete(app.task.id), {
+    await assert.rejects(app.service.delete(app.task.id,app.task.revision), {
       code: 'RESEARCH_BUSY',
     });
     await app.db.query(
@@ -6968,7 +7331,7 @@ test('discovery deletion protects shared topic references and active runs, then 
       name: 'Independent discovery',
       objective: 'Keep this task',
     });
-    await app.tools.invoke('research_tasks_delete', { taskId: app.task.id });
+    await app.tools.invoke('research_tasks_delete', { taskId: app.task.id,revision:app.task.revision });
     await assert.rejects(app.service.get(app.task.id), {
       code: 'RESEARCH_TASK_NOT_FOUND',
     });
@@ -6986,4 +7349,757 @@ test('discovery deletion protects shared topic references and active runs, then 
     await app.service.close();
     await app.db.close();
   }
+});
+
+test('lightweight research pages keep complete run evidence in its explicit read without loading it into history', async () => {
+  const app = await harness(async () => done);
+  const token = 'fixture-research-history-projection-token';
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    dependencies: { research: app.service } as ApiDependencies,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/research`;
+  const request = (path: string) =>
+    fetch(root + path, { headers: { authorization: `Bearer ${token}` } });
+  const evidence = 'Complete original evidence — '.repeat(4096);
+  const ids = Array.from({ length: 12 }, () => randomUUID());
+  try {
+    for (const [index, id] of ids.entries())
+      await app.db.query(
+        `INSERT INTO research_runs(id,task_id,trigger,status,summary,details,started_at,finished_at)
+       VALUES($1,$2,'manual','interrupted',$3,$4::jsonb,$5,$5)`,
+        [
+          id,
+          app.task.id,
+          'Run ' + index,
+          JSON.stringify({
+            steps: [],
+            pages: [
+              {
+                url: 'https://evidence.example/original',
+                title: 'Original source',
+                text: evidence,
+                purpose: 'Verify full content',
+                at: '2026-12-04T00:00:00Z',
+                links: [],
+              },
+            ],
+          }),
+          new Date(Date.UTC(2026, 11, 4, 0, 0, index)).toISOString(),
+        ],
+      );
+    const full = await app.service.get(app.task.id);
+    const page = await app.service.getPage(app.task.id);
+    assert.equal(page.moreRuns, true);
+    assert.deepEqual(
+      page.runs,
+      full.runs.map(({ details: _details, ...summary }) => summary),
+    );
+    assert.equal(page.runs.length, 10);
+    assert.ok(JSON.stringify(page).length < JSON.stringify(full).length / 20);
+    const older = await app.service.getPage(app.task.id, 20, 0, 10);
+    assert.equal(older.runs.length, 2);
+    assert.equal(older.moreRuns, false);
+    const httpPage = await (
+      await request('/tasks/' + app.task.id + '?history=summary')
+    ).json();
+    assert.ok(
+      httpPage.runs.every((run: object) => !Object.hasOwn(run, 'details')),
+    );
+    const ordinary = await (await request('/tasks/' + app.task.id)).json();
+    assert.equal(ordinary.runs[0].details.pages[0].text, evidence);
+    const selected = await (await request('/runs/' + ids[0])).json();
+    assert.equal(selected.details.pages[0].text, evidence);
+    assert.equal(selected.taskId, app.task.id);
+    assert.equal(
+      (await request('/tasks/' + app.task.id + '?history=discard')).status,
+      400,
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('discovery keeps running until next-pass memory has committed', { timeout: 30000 }, async (t) => {
+  const app = await harness(async () => done);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(async () => {
+    release.resolve();
+    await app.service.close();
+    await app.db.close();
+  });
+  // A preparation failure can close the run before the memory hook is reached.
+  // Surface its terminal status rather than waiting forever for an impossible event.
+  const persist = app.store.progress.bind(app.store);
+  app.store.progress = async record => {
+    await persist(record);
+    if (record.status !== 'running')
+      entered.reject(Error('Run finished before memory commit: ' + (record.errorCode ?? record.status)));
+  };
+  const memory = app.store.memory.bind(app.store);
+  app.store.memory = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return memory(...args);
+  };
+  const started = await app.service.start(app.task.id);
+  await entered.promise;
+  assert.equal((await app.store.getRun(started.id))?.status, 'running');
+  assert.equal((await app.service.getRun(started.id)).status, 'running');
+  release.resolve();
+  assert.equal((await app.settle(started.id)).status, 'succeeded');
+});
+
+test('finished discovery reads drain owned terminal persistence before a new pass', { timeout: 30000 }, async (t) => {
+  const app = await harness(async () => done);
+  const committed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const observed = Promise.withResolvers<void>();
+  let pending: Promise<unknown> | undefined;
+  t.after(async () => {
+    release.resolve();
+    await Promise.allSettled(pending ? [pending] : []);
+    await app.service.close();
+    await app.db.close();
+  });
+  const progress = app.store.progress.bind(app.store);
+  app.store.progress = async (record) => {
+    await progress(record);
+    if (record.status !== 'running') {
+      committed.resolve();
+      await release.promise;
+    }
+  };
+  const get = app.store.getRun.bind(app.store);
+  app.store.getRun = async (...args) => {
+    const record = await get(...args);
+    observed.resolve();
+    return record;
+  };
+  const started = await app.service.start(app.task.id);
+  await committed.promise;
+  let returned = false;
+  pending = app.service.getRun(started.id.toUpperCase()).then((run) => {
+    returned = true;
+    return run;
+  });
+  await observed.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(returned, false);
+  release.resolve();
+  await pending;
+  assert.equal((await app.service.getRun(started.id)).status, 'succeeded');
+  assert.notEqual((await app.service.start(app.task.id)).id, started.id);
+});
+
+test('failed next-pass persistence cannot first publish discovery success', async (t) => {
+  const app = await harness(async () => done);
+  t.after(async () => {
+    await app.service.close();
+    await app.db.close();
+  });
+  const terminalStatuses: string[] = [];
+  const progress = app.store.progress.bind(app.store);
+  app.store.progress = async (record) => {
+    if (record.status !== 'running') terminalStatuses.push(record.status);
+    return progress(record);
+  };
+  app.store.memory = async () => {
+    throw new Error('private-fixture-memory-outage');
+  };
+  const started = await app.service.start(app.task.id);
+  const run = await app.settle(started.id);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.errorCode, 'RESEARCH_FAILED');
+  assert.deepEqual(terminalStatuses, ['failed']);
+});
+
+test('public HTTP page evidence preserves complete Unicode characters in durable runs', async () => {
+  const body = 'x'.repeat(15999) + '😀';
+  const app = await harness(
+    async () => done,
+    undefined,
+    async (url) => ({
+      status: 200,
+      url,
+      headers: { 'content-type': 'text/html' },
+      setCookies: [],
+      body: Buffer.from('<main>' + body + '</main>'),
+    }),
+  );
+  try {
+    const page = await app.service.openPage(
+      {
+        url: 'https://example.com/page',
+        purpose: 'Inspect original public evidence',
+        transport: 'http',
+        includeHtml: true,
+      },
+      'fixture',
+    );
+    const run = await app.store.start(app.task.id, 'manual');
+    run.details.pages = [
+      {
+        ...page,
+        purpose: 'Inspect original public evidence',
+        at: new Date().toISOString(),
+      },
+    ];
+    await app.store.progress(run);
+    assert.ok(page.text.isWellFormed());
+    assert.equal(
+      (await app.store.getRun(run.id))?.details.pages?.[0].text,
+      'x'.repeat(15999),
+    );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('public text pages retain exact source text and reject cursors inside a character', async () => {
+  const app = await harness(
+    async () => done,
+    undefined,
+    async (url) => ({
+      status: 200,
+      url,
+      headers: { 'content-type': 'text/plain' },
+      setCookies: [],
+      body: Buffer.from('😀α😀tail'),
+    }),
+  );
+  try {
+    const input = {
+      url: 'https://example.com/raw',
+      purpose: 'Read original text',
+      format: 'text',
+      limit: 2,
+    };
+    let offset: number | null = 0,
+      contentHash: string | undefined;
+    let complete = '';
+    while (offset !== null) {
+      const page = await app.service.openPage(
+        { ...input, offset, contentHash },
+        'fixture',
+      );
+      assert.equal(page.resource!.offset, offset);
+      assert.ok(page.text.isWellFormed());
+      complete += page.text;
+      contentHash = page.resource!.contentHash;
+      offset = page.resource!.nextOffset;
+    }
+    assert.equal(complete, '😀α😀tail');
+    for (const offset of [1, 4])
+      await assert.rejects(
+        app.service.openPage({ ...input, offset, contentHash }, 'fixture'),
+        { code: 'INVALID_ARGUMENT' },
+      );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('browser research excerpts preserve Unicode before storing run evidence', async () => {
+  const app = await harness(async () => done);
+  const original = 'x'.repeat(11999) + '😀';
+  const complete = '<article>' + 'h'.repeat(31990) + '😀</article>';
+  const root = {
+    innerText: original,
+    textContent: original,
+    matches: () => false,
+    querySelectorAll: () => [],
+    parentElement: null,
+    cloneNode: () => ({ querySelectorAll: () => [], outerHTML: complete }),
+  };
+  const { runInNewContext } = await import('node:vm');
+  const invoke = app.tools.invoke.bind(app.tools);
+  app.tools.invoke = async (name, args, ctx) =>
+    name === 'browser_evaluate'
+      ? runInNewContext((args as { expression: string }).expression, {
+          document: {
+            querySelector: () => root,
+            querySelectorAll: () => [],
+            body: root,
+          },
+          location: { href: 'https://example.com/page' },
+          URL,
+        })
+      : invoke(name, args, ctx);
+  try {
+    const page = await app.service.openPage(
+      {
+        url: 'https://example.com/page',
+        purpose: 'Inspect anonymous browser evidence',
+        includeHtml: true,
+      },
+      'fixture',
+    );
+    const run = await app.store.start(app.task.id, 'manual');
+    run.details.pages = [
+      {
+        ...page,
+        purpose: 'Inspect anonymous browser evidence',
+        at: new Date().toISOString(),
+      },
+    ];
+    await app.store.progress(run);
+    assert.equal(page.text, 'x'.repeat(11999));
+    assert.equal(page.html, '<article>' + 'h'.repeat(31990));
+    assert.ok(page.text.isWellFormed());
+    assert.ok(page.html!.isWellFormed());
+    assert.equal(page.htmlTotalChars, complete.length);
+    assert.equal(page.htmlTruncated, true);
+    assert.equal(
+      (await app.store.getRun(run.id))?.details.pages?.[0].html,
+      page.html,
+    );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('HTTP HTML and feed excerpts preserve Unicode through intermediate budgets', async () => {
+  let body = '<main>' + 'h'.repeat(31993) + '😀</main>';
+  let contentType = 'text/html';
+  const app = await harness(
+    async () => done,
+    undefined,
+    async (url) => ({
+      status: 200,
+      url,
+      headers: { 'content-type': contentType },
+      setCookies: [],
+      body: Buffer.from(body),
+    }),
+  );
+  try {
+    const run = await app.store.start(app.task.id, 'manual');
+    for (const variant of ['html', 'feed'] as const) {
+      if (variant === 'feed') {
+        contentType = 'application/rss+xml';
+        body =
+          '<rss><channel><title>' +
+          't'.repeat(1199) +
+          '😀</title><item><title>Entry</title><link>https://example.com/entry</link></item></channel></rss>';
+      }
+      const page = await app.service.openPage(
+        {
+          url: 'https://example.com/region',
+          purpose: 'Inspect bounded publication evidence',
+          transport: 'http',
+          includeHtml: true,
+        },
+        'fixture',
+      );
+      run.details.pages = [
+        {
+          ...page,
+          purpose: 'Inspect bounded publication evidence',
+          at: new Date().toISOString(),
+        },
+      ];
+      await app.store.progress(run);
+      assert.ok(page.text.isWellFormed());
+      assert.ok(page.html!.isWellFormed());
+      if (variant === 'html')
+        assert.equal(page.html, '<main>' + 'h'.repeat(31993));
+      else assert.ok(page.text.includes('😀'));
+    }
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('a published research policy can defer verification, reset preserves the ready candidate and the next run verifies it', async () => {
+  const app = await harness(async () => done);
+  try {
+    await app.service.saveCandidate(app.task.id, entry());
+    const { sample } = (await app.tools.invoke('settings_policy_get', {
+      id: 'research',
+    })) as { sample: unknown };
+    const trial = {
+      id: 'research',
+      sample,
+      code: 'export default function decide():string[]{return []}',
+    };
+    const { hash } = (await app.tools.invoke('settings_policy_preview', {
+      trial,
+    })) as { hash: string };
+    const { revision } = (await app.tools.invoke('settings_policy_change', {
+      operation: {
+        action: 'save',
+        trial,
+        expectedHash: hash,
+        expectedRevision: null,
+      },
+    })) as { revision: string };
+    const first = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(first.sourceIds.length, 0);
+    assert.equal(
+      (await app.service.get(app.task.id)).candidates[0].status,
+      'ready',
+    );
+    await app.tools.invoke('settings_policy_change', {
+      operation: {
+        action: 'reset',
+        id: 'research',
+        expectedRevision: revision,
+      },
+    });
+    const next = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(next.sourceIds.length, 1);
+    assert.equal(
+      (await app.service.get(app.task.id)).candidates[0].status,
+      'integrated',
+    );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('a research policy deferring the first full page cannot hide a later eligible channel', async () => {
+  const app = await harness(async () => done);
+  try {
+    for (let i = 0; i < 5; i++) {
+      const candidate = entry();
+      const url = 'https://example.com/deferred-' + i;
+      await app.service.saveCandidate(app.task.id, {
+        ...candidate,
+        name: 'Deferred ' + i,
+        url,
+        definition: { ...candidate.definition, url },
+      });
+    }
+    await app.service.saveCandidate(app.task.id, entry());
+    const { sample } = (await app.tools.invoke('settings_policy_get', {
+      id: 'research',
+    })) as { sample: unknown };
+    const trial = {
+      id: 'research',
+      sample,
+      code: "import type {Input} from '@omniweaver/policy';export default (input:Input)=>input.candidates.filter(c=>!c.name.startsWith('Deferred')).map(c=>c.id)",
+    };
+    const { hash } = (await app.tools.invoke('settings_policy_preview', {
+      trial,
+    })) as { hash: string };
+    await app.tools.invoke('settings_policy_change', {
+      operation: {
+        action: 'save',
+        trial,
+        expectedHash: hash,
+        expectedRevision: null,
+      },
+    });
+    const first = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(first.sourceIds.length, 1);
+    assert.equal(
+      (await app.store.candidate(app.task.id, entry().url))?.status,
+      'integrated',
+    );
+    assert.equal((await app.store.ready(app.task.id)).length, 5);
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('a verification-only discovery flow consumes a saved candidate without starting discovery or changing permissions', async () => {
+  let planned = 0;
+  const app = await harness(async () => {
+    planned++;
+    return done;
+  });
+  try {
+    await app.service.saveCandidate(app.task.id, entry());
+    const id = 'research-flow';
+    const { code, sample } = (await app.tools.invoke('settings_policy_get', {
+      id,
+    })) as { code: string; sample: unknown };
+    const trial = {
+      id,
+      sample,
+      code: code.replace("['verify', 'discover', 'verify']", "['verify']"),
+    };
+    const { hash, decision } = (await app.tools.invoke(
+      'settings_policy_preview',
+      { trial },
+    )) as { hash: string; decision: { steps: string[] } };
+    assert.deepEqual(decision.steps, ['verify']);
+    const { revision } = (await app.tools.invoke('settings_policy_change', {
+      operation: {
+        action: 'save',
+        trial,
+        expectedHash: hash,
+        expectedRevision: null,
+      },
+    })) as { revision: string };
+    const run = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(run.status, 'succeeded');
+    assert.equal(run.sourceIds.length, 1);
+    assert.equal(run.details.flow?.revision, revision);
+    assert.deepEqual(run.details.flow?.started, ['verify']);
+    assert.equal(planned, 0);
+    assert.equal(
+      (await app.service.get(app.task.id)).candidates[0].status,
+      'integrated',
+    );
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('discovery cannot enable a collector edited by an owner after verification started',async()=>{
+  const app=await harness(async()=>done);
+  const run=app.sources.run.bind(app.sources);
+  let count=0;
+  app.sources.run=async(id,signal)=>{
+    const result=await run(id,signal);
+    if(++count===2)await app.sources.update(id,{name:'Owner replacement',enabled:false});
+    return result;
+  };
+  try{
+    await app.service.saveCandidate(app.task.id,entry());
+    const result=await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(count,2);
+    const saved=await app.sources.get(result.sourceIds[0]!);
+    assert.equal(saved?.name,'Owner replacement');
+    assert.equal(saved?.enabled,false);
+    assert.ok(result.details.steps.some(s=>s.errorCode==='SOURCE_REVISION_CONFLICT'));
+  }finally{await app.service.close();await app.db.close();}
+});
+
+test('an editable discovery rule holds verified sources without skipping formal and repeated collection',async()=>{
+  const app=await harness(async()=>done);
+  try{
+    const id='research-flow';
+    const {code,sample}=await app.tools.invoke('settings_policy_get',{id}) as {code:string;sample:unknown};
+    const trial={id,code:code.replace('holdAfterVerification: false','holdAfterVerification: true'),sample};
+    const {hash}=await app.tools.invoke('settings_policy_preview',{trial}) as {hash:string};
+    await app.tools.invoke('settings_policy_change',{operation:{action:'save',trial,expectedHash:hash,expectedRevision:null}});
+    await app.service.saveCandidate(app.task.id,entry());
+    const result=await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(result.status,'succeeded');
+    const [sourceId]=result.sourceIds;
+    assert.equal((await app.sources.get(sourceId!))?.enabled,false);
+    assert.equal((await app.sources.runs(sourceId!)).length,2);
+    assert.equal(result.details.findings?.find(f=>f.sourceId===sourceId)?.verification?.schedule,'held');
+  }finally{await app.service.close();await app.db.close();}
+});
+
+test('automatic discovery never undoes an owner activation or repeats collection on a replaced source',async()=>{
+  const app=await harness(async()=>done);
+  const run=app.sources.run.bind(app.sources);
+  let first=true;
+  app.sources.run=async(...args)=>{
+    const result=await run(...args);
+    if(first){
+      first=false;
+      await app.sources.update(args[0],{name:'Owner activated',enabled:true});
+    }
+    return result;
+  };
+  try{
+    await app.service.saveCandidate(app.task.id,entry());
+    const result=await app.settle((await app.service.start(app.task.id)).id);
+    const id=result.sourceIds[0]!;
+    assert.equal((await app.sources.get(id))?.enabled,true);
+    assert.equal((await app.sources.runs(id)).length,1);
+    assert.ok(result.details.steps.some(s=>s.errorCode==='SOURCE_REVISION_CONFLICT'));
+  }finally{await app.service.close();await app.db.close();}
+});
+
+test('two stale discovery writers cannot overwrite guidance, delete results or recreate a removed definition',async t=>{
+  const app=await harness(async()=>done);
+  t.after(async()=>{await app.service.close();await app.db.close()});
+  const {Client,InMemoryTransport}=await import('@modelcontextprotocol/client');
+  const {createOmniMcpServer}=await import('../src/ai/mcp/server.ts');
+  const {defaultSkillsRoot}=await import('../src/ai/context.ts');
+  const server=createOmniMcpServer({research:app.service,skillsRoot:defaultSkillsRoot} as PlatformServices,app.tools);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  const mcp=new Client({name:'revision-fixture',version:'1'});
+  await mcp.connect(a);
+  t.after(async()=>{await mcp.close();await server.close()});
+  const taskId=app.task.id;
+  const first=await mcp.callTool({name:'research_tasks_get',arguments:{taskId}});
+  const {revision}=(first.structuredContent as {task:ResearchTask}).task;
+  assert.equal(revision,1);
+  await app.store.memory(taskId,'latest summary',[]);
+  const second=await app.tools.invoke('research_tasks_save',{taskId,revision,patch:{guidance:'Keep this edit'}}) as ResearchTask;
+  assert.equal(second.revision,2);
+  assert.equal(second.summary,'latest summary');
+  for(const [name,args] of [
+    ['research_tasks_save',{taskId,revision,input:taskDefinition(app.task)}],
+    ['research_tasks_save',{taskId,revision,patch:{enabled:false}}],
+    ['research_tasks_delete',{taskId,revision}],
+  ] as const){
+    const denied=await mcp.callTool({name,arguments:args});
+    assert.ok(denied.isError);
+    assert.equal((denied.structuredContent as {code:string}).code,'RESEARCH_REVISION_CONFLICT');
+  }
+  await assert.rejects(app.tools.invoke('research_tasks_delete',{taskId}),{code:'INVALID_ARGUMENT'});
+  assert.equal((await app.store.get(taskId))?.guidance,'Keep this edit');
+  const withdrawn=await mcp.callTool({name:'research_tasks_delete',arguments:{taskId,revision:second.revision}});
+  assert.deepEqual(withdrawn.structuredContent,{deleted:true});
+  await assert.rejects(app.store.save(taskId,researchTaskInput.parse(taskDefinition(second)),second.revision),{code:'RESEARCH_REVISION_CONFLICT'});
+  assert.equal(await app.store.get(taskId),undefined);
+});
+
+test('the discovery release chooses the original article for preview and persistence without reordering collection', async () => {
+  const app = await harness(async () => done);
+  const opened: string[] = [];
+  const invoke = app.tools.invoke.bind(app.tools);
+  app.tools.invoke = async (name, args, ctx) => {
+    if (name !== 'research_open_page') return invoke(name,args,ctx);
+    const {url} = args as {url:string};
+    opened.push(url);
+    return {url,title:'Essay',text:'Original article',html:'<p>Original article</p>',links:[],htmlTruncated:false};
+  };
+  try {
+    const id = 'research-flow';
+    const {code,sample} = await app.tools.invoke('settings_policy_get',{id}) as {code:string;sample:unknown};
+    const trialFor = (order:string[], cast = '') => ({
+      id,sample,code:code.replace('reviewOrder: []', 'reviewOrder: '+JSON.stringify(order)+cast),
+    });
+    for (const fields of [['url'],['textCharacters','textCharacters']])
+      await assert.rejects(app.tools.invoke('settings_policy_preview',{trial:trialFor(fields," as never")}),{code:'POLICY_INVALID'});
+    const trial = trialFor(['textCharacters','publishedAt']);
+    const {hash}=await app.tools.invoke('settings_policy_preview',{trial}) as {hash:string};
+    await app.tools.invoke('settings_policy_change',{operation:{action:'save',trial,expectedHash:hash,expectedRevision:null}});
+    const source = definition();
+    source.code = `export default async function(){
+      return [1,2,3].map(i=>({externalId:String(i),title:'Essay '+i,url:'https://example.com/essays/'+i,
+        content:i===1?'Pinned':'Original article',publishedAt:'2026-01-0'+[3,2,1][i-1]+'T00:00:00Z'}));
+    }`;
+    await app.service.saveCandidate(app.task.id,{...entry(),definition:source});
+    const run = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(run.sourceIds.length,1);
+    const article = 'https://example.com/essays/2';
+    // Publication times are normalized on persistence, which changes the evidence.
+    assert.deepEqual(opened.filter(url => url.includes('/essays/')), [article, article]);
+    assert.equal(run.details.findings![0].contentReview?.sampleUrl,article);
+    assert.equal((await app.sources.items(run.sourceIds[0]!)).length,3);
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+test('one discovery pass can hold a single verified source while enabling another', async () => {
+  const app = await harness(async () => done);
+  try {
+    const id = 'research';
+    const { sample, code } = (await app.tools.invoke('settings_policy_get', {
+      id,
+    })) as { sample: unknown; code: string };
+    const trial = {
+      id,
+      sample,
+      code: code.replace(
+        'minimumEvidenceForPolling = 0',
+        'minimumEvidenceForPolling = 2',
+      ),
+    };
+    const { hash } = (await app.tools.invoke('settings_policy_preview', {
+      trial,
+    })) as { hash: string };
+    await app.tools.invoke('settings_policy_change', {
+      operation: {
+        action: 'save',
+        trial,
+        expectedHash: hash,
+        expectedRevision: null,
+      },
+    });
+    await app.service.saveCandidate(app.task.id, entry());
+    const other = entry();
+    const url = 'https://example.com/updates';
+    other.evidence.push({ url, observation: 'Second independent observation' });
+    await app.service.saveCandidate(app.task.id, {
+      ...other,
+      name: 'Updates',
+      url,
+      definition: { ...other.definition, name: 'Updates', url },
+    });
+    const run = await app.settle((await app.service.start(app.task.id)).id);
+    assert.equal(run.sourceIds.length, 2);
+    const states = new Map();
+    for (const sourceId of run.sourceIds) {
+      const source = await app.sources.get(sourceId);
+      assert.ok(source);
+      assert.equal((await app.sources.runs(sourceId)).length, 2);
+      states.set(source.url, [
+        source.enabled,
+        run.details.findings?.find((f) => f.sourceId === sourceId)?.verification
+          ?.schedule,
+      ]);
+    }
+    assert.deepEqual(states.get(entry().url), [false, 'held']);
+    assert.deepEqual(states.get(url), [true, 'enabled']);
+  } finally {
+    await app.service.close();
+    await app.db.close();
+  }
+});
+
+for (const staged of [false,true])test('research flow can withhold all optional reads including automatic samples and model requests, staged='+staged,async t=>{
+  let attempted=false,blocked=false;
+  const tableId='limited_feedback';
+  const app=await harness(async request=>{
+    if(staged){
+      const data=JSON.parse(request.messages[1].content);
+      if(!attempted){
+        attempted=true;
+        assert.deepEqual(data.contextTools.tools,[]);
+        return {...done,content:JSON.stringify({decisions:[],reads:[],gaps:['Optional information'],complete:false,
+          contextReads:[{tool:'table_rows_list',arguments:{tableId,limit:1}}]})};
+      }
+      blocked ||= JSON.stringify(data.contextResults??[]).includes('RESEARCH_TOOL_DENIED');
+      return {...done,content:JSON.stringify({decisions:[],reads:[],gaps:[],complete:true})};
+    }
+    if(!attempted&&request.toolChoice!=='none'){
+      attempted=true;
+      assert.ok(!request.tools?.some(entry=>entry.function.name==='table_rows_list'));
+      return {...done,content:'',toolCalls:[{id:'denied',type:'function',function:{name:'table_rows_list',arguments:JSON.stringify({tableId})}}]};
+    }
+    blocked ||= JSON.stringify(request.messages).includes('RESEARCH_TOOL_DENIED');
+    return done;
+  },undefined,async url=>({url,status:200,headers:{'content-type':'text/html'},setCookies:[],body:Buffer.from('<main>Fixture</main>')}),undefined,staged?discoverSources:authorSources);
+  t.after(async()=>{await app.service.close();await app.db.close();});
+  await app.tables.save({id:tableId,title:'Limited feedback',schema:{type:'object'}});
+  await app.service.update(app.task.id,{contextTables:[tableId]},app.task.revision);
+  const calls:string[]=[];
+  const invoke=app.tools.invoke.bind(app.tools);
+  app.tools.invoke=async(name,args,ctx)=>{
+    calls.push(name);
+    return invoke(name,args,ctx);
+  };
+  const id='research-flow';
+  const {code,sample}=await invoke('settings_policy_get',{id}) as {code:string;sample:unknown};
+  const trialFor=(tools:string[])=>({id,sample,code:code.replace('readTools: input.availableReads','readTools: '+JSON.stringify(tools))});
+  for(const invalid of [['sources_delete'],['items_list','items_list']])
+    await assert.rejects(invoke('settings_policy_preview',{trial:trialFor(invalid)}),{code:'POLICY_INVALID'});
+  const trial=trialFor([]);
+  const {hash}=await invoke('settings_policy_preview',{trial}) as {hash:string};
+  await invoke('settings_policy_change',{operation:{action:'save',trial,expectedHash:hash,expectedRevision:null}});
+  const run=await app.settle((await app.service.start(app.task.id)).id);
+  assert.deepEqual(run.details.flow?.plan.readTools,[]);
+  assert.equal(attempted,true,run.errorCode??undefined);
+  assert.ok(blocked||run.details.steps.some(s=>s.errorCode==='RESEARCH_TOOL_DENIED'),run.errorCode??undefined);
+  for(const name of ['items_list','table_rows_list','platform_adapters_list','platform_adapters_get','research_channels_search'])
+    assert.ok(!calls.includes(name),name);
 });

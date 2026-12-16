@@ -6,6 +6,7 @@ import {
 import { z } from 'zod';
 
 import { uuid } from './common.ts';
+import { readBinaryAsset } from '../assets.ts';
 import { imageFingerprint } from '../../source/image-fingerprint.ts';
 import type { PlatformServices, ToolAdder } from './index.ts';
 export function registerBrowserTools(
@@ -97,6 +98,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'navigate',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -122,8 +124,8 @@ export function registerBrowserTools(
     browserSession.extend({
       selector: z.string().min(1).max(1024).optional(),
       ...frameTarget,
-      offset: z.number().int().min(0).max(10_000_000).default(0),
-      limit: z.number().int().min(1).max(20_000).default(20_000),
+      offset: z.number().int().min(0).max(10_000_000).default(0).describe('UTF-16 offset at a complete Unicode character boundary. Continue using the returned nextOffset.'),
+      limit: z.number().int().min(1).max(20_000).default(20_000).describe('UTF-16 range budget; must fit at least one complete source character.'),
     }),
     { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
     'read',
@@ -137,6 +139,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'snapshot',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -157,6 +160,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'navigateBack',
         {},
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -177,6 +181,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'find',
         { text },
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -197,6 +202,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'tabs',
         {},
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -220,6 +226,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'selectOption',
         { selector, value },
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -240,6 +247,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'console',
         {},
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -267,6 +275,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'dialog',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -291,6 +300,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'click',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -315,6 +325,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'type',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -335,6 +346,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'pressKey',
         { key },
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -363,6 +375,7 @@ export function registerBrowserTools(
           timeMs,
           ...(frameUrlIncludes ? { frameUrlIncludes } : {}),
         },
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -386,6 +399,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'screenshot',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -412,6 +426,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'evaluate',
         args,
+        ctx?.signal,
       ),
     z.unknown(),
   );
@@ -437,6 +452,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'network',
         args,
+        ctx?.signal,
       )) as Array<Record<string, unknown>>;
       return records.map(({ body: _body, ...record }) => record);
     },
@@ -459,6 +475,7 @@ export function registerBrowserTools(
         ctx?.authInfo?.clientId ?? 'owner',
         'network',
         { limit: Math.max(1, index + 1) },
+        ctx?.signal,
       )) as Array<Record<string, unknown>>;
       return result[index] ?? null;
     },
@@ -472,14 +489,28 @@ export function registerBrowserTools(
     z.object({ assetId: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
     { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     'read',
-    { reason: 'Generic managed-image metadata; tool documentation describes approximation and fallback.' },
+    {
+      reason:
+        'Generic managed-image metadata; tool documentation describes approximation and fallback.',
+    },
     async ({ assetId }) => imageFingerprint(options.assets, assetId),
-    z.object({ assetId: z.string(), fingerprint: z.object({ algorithm: z.literal('phash256-v1'), hash: z.string(), width: z.number(), height: z.number() }).nullable(), reason: z.string().optional() }),
+    z.object({
+      assetId: z.string(),
+      fingerprint: z
+        .object({
+          algorithm: z.literal('phash256-v1'),
+          hash: z.string(),
+          width: z.number(),
+          height: z.number(),
+        })
+        .nullable(),
+      reason: z.string().optional(),
+    }),
   );
   add(
     'assets_get',
     'Get asset',
-    'Read a managed asset, including an unexpired preview asset. Images include MCP image content and metadata.',
+    'Read a managed asset, including an unexpired preview asset. Images up to 16 MiB include MCP image content and metadata. Large non-image media returns metadata and a resource URI without buffering its bytes; use the authenticated HTTP asset endpoint for streamed/range downloads.',
     z.object({ assetId: z.string() }).strict(),
     { readOnlyHint: true, openWorldHint: false, idempotentHint: true },
     'read',
@@ -488,35 +519,48 @@ export function registerBrowserTools(
       let temporary = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
         assetId,
       );
-      let found = await (
-        temporary ? options.temporaryAssets : options.assets
-      ).get(assetId);
-      if (!found && !temporary) {
-        found = await options.previewAssets?.get(assetId);
-        temporary = true;
+      let store = temporary ? options.temporaryAssets : options.assets;
+      let asset = await store.metadata?.(assetId);
+      if (!asset && !temporary && options.previewAssets) {
+        const preview = await options.previewAssets.metadata?.(assetId);
+        if (preview) {
+          store = options.previewAssets;
+          asset = preview;
+          temporary = true;
+        }
       }
-      if (!found) throw new CollectionError('ASSET_NOT_FOUND', '资产不存在');
+      let found: Awaited<ReturnType<typeof readBinaryAsset>>;
+      if (!asset || asset.contentType.startsWith('image/')) {
+        found = await readBinaryAsset(store, assetId);
+        if (!found && !temporary && options.previewAssets) {
+          found = await readBinaryAsset(options.previewAssets, assetId);
+          temporary = true;
+        }
+        asset = found?.asset;
+      }
+      if (!asset) throw new CollectionError('ASSET_NOT_FOUND', '资产不存在');
       const value = {
         metadata: {
-          assetId: found.asset.assetId,
-          contentType: found.asset.contentType,
-          bytes: found.asset.bytes,
-          sha256: found.asset.sha256,
+          assetId: asset.assetId,
+          contentType: asset.contentType,
+          bytes: asset.bytes,
+          sha256: asset.sha256,
         },
-        resourceUri: `omniweaver://assets/${temporary ? 'temporary' : 'permanent'}/${found.asset.assetId}`,
+        resourceUri: `omniweaver://assets/${temporary ? 'temporary' : 'permanent'}/${asset.assetId}`,
       };
       return {
         value: value,
-        content: found.asset.contentType.startsWith('image/')
-          ? [
-              {
-                type: 'image',
-                assetId: found.asset.assetId,
-                data: found.body.toString('base64'),
-                mimeType: found.asset.contentType,
-              },
-            ]
-          : [],
+        content:
+          found && asset.contentType.startsWith('image/')
+            ? [
+                {
+                  type: 'image',
+                  assetId: asset.assetId,
+                  data: found.body.toString('base64'),
+                  mimeType: asset.contentType,
+                },
+              ]
+            : [],
       };
     },
     z.object({}).passthrough(),

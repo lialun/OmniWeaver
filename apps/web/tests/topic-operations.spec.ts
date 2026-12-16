@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { openNavigation } from './navigation';
+import { openNavigation, openTopicManagement } from './navigation';
 import { auditAcrossThemes } from './accessibility-check';
 
 const topicId = '11111111-1111-4111-8111-111111111111';
@@ -100,7 +100,7 @@ async function fixture(page: Page, failOverview = false) {
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return failed
         ? route.fulfill({ status: 503, json: { error: 'SERVICE_UNAVAILABLE' } })
         : json({
@@ -190,358 +190,13 @@ async function fixture(page: Page, failOverview = false) {
   };
 }
 
-test('the topic exposes its sources, discovery, workflows and activity as direct navigation', async ({
-  page,
-}, testInfo) => {
-  const state = await fixture(page);
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.goto('/');
-  const tabs = page.getByRole('tablist', { name: '专题导航' });
-  for (const name of [
-    '内容',
-    '概览',
-    '数据来源',
-    '来源发现',
-    '工作流',
-    '运行记录',
-  ])
-    await expect(tabs.getByRole('tab', { name, exact: true })).toBeVisible();
-  await tabs.getByRole('tab', { name: '概览', exact: true }).click();
-  await expect(page.locator('.topic-process-map')).toContainText('1 个来源');
-  await expect(page.locator('.topic-process-map')).toContainText('2 个工作流');
-  await expect(page.locator('.topic-process-map')).toContainText(
-    '1 个展示视图',
-  );
-  await page.screenshot({ path: testInfo.outputPath('topic-overview.png') });
-  await tabs.getByRole('tab', { name: '数据来源', exact: true }).click();
-  await expect(page.locator('.topic-source-row')).toHaveCount(1);
-  await expect(page.locator('.topic-source-row')).toContainText('官方技术动态');
-  await expect(page.locator('[data-topic-content]')).not.toContainText(
-    '其他专题的来源',
-  );
-  await page.getByRole('searchbox', { name: '搜索本专题来源' }).fill('不存在');
-  await expect(page.getByText('没有匹配的来源。')).toBeVisible();
-  await page.getByRole('searchbox', { name: '搜索本专题来源' }).fill('');
-  await page.getByLabel('来源状态', { exact: true }).selectOption('failed');
-  await expect(page.locator('.topic-source-row')).toHaveCount(1);
-  await page.screenshot({ path: testInfo.outputPath('topic-sources.png') });
-  await tabs.getByRole('tab', { name: '来源发现', exact: true }).click();
-  await expect(
-    page.getByRole('button', { name: '寻找原创发布者', exact: true }),
-  ).toBeVisible();
-  await expect(page.locator('[data-topic-content]')).not.toContainText(
-    '其他专题的发现任务',
-  );
-  await tabs.getByRole('tab', { name: '工作流', exact: true }).click();
-  const map = page.locator('[data-topic-flow-map]');
-  await expect(map.locator('.kind-workflow')).toHaveCount(2);
-  await expect(map).toContainText('指定渠道内容新增或更新');
-  await expect(map.locator('.flow-start-channels')).toContainText(
-    '官方技术动态',
-  );
-  await expect(map).toContainText('整理后的条目');
-  await expect(map).not.toContainText('其他专题的流程');
-  await page.screenshot({ path: testInfo.outputPath('topic-workflows.png') });
-  await tabs.getByRole('tab', { name: '运行记录', exact: true }).click();
-  await expect(page.locator('[data-topic-content]')).toContainText('已完成');
-  await expect(page.locator('[data-topic-content]')).toContainText('失败');
-  expect(state.errors).toEqual([]);
-});
-
-test('source and workflow details return to their exact topic panel', async ({
+test('management sources respect declared scope and all-source subscriptions', async ({
   page,
 }) => {
   const state = await fixture(page);
-  await page.goto('/#topic/' + topicId + '?panel=inputs');
-  await page.locator('.topic-source-row').click();
-  await expect(page.locator('#collection-view')).toBeVisible();
-  await page.getByRole('button', { name: '返回专题' }).click();
-  await expect(
-    page.getByRole('tab', { name: '数据来源', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
-  await page.getByRole('tab', { name: '工作流', exact: true }).click();
-  const map = page.locator('[data-topic-flow-map]');
-  await map.locator('[data-node-label="收集与整理"]').click();
-  const enter = map.getByRole('button', { name: '进入工作流', exact: true });
-  await expect(enter).toBeVisible();
-  await map.getByRole('button', { name: '放大关系图', exact: true }).click();
-  const scale = await map.locator('[data-canvas-scale]').textContent();
-  await enter.click();
-  await expect(page.locator('[data-task-title]')).toHaveText('收集与整理');
-  await expect.poll(() => page.evaluate(() => scrollY)).toBe(0);
-  await expect(page.locator('[data-task-graph]')).toBeVisible();
-  await expect(page.locator('[data-task-list]')).toBeHidden();
-  await expect(page.locator('[data-task-chat-host]')).toBeHidden();
-  await expect(page.locator('[data-task-lineage]')).toBeHidden();
-  await page.getByText('输入与发布连接', { exact: true }).click();
-  await expect(page.locator('[data-task-lineage]')).toBeVisible();
-  await page.getByRole('button', { name: '返回专题' }).click();
-  await expect(
-    page.getByRole('tab', { name: '工作流', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
-  await expect(map.locator('[data-canvas-scale]')).toHaveText(scale!);
-  await expect(
-    map.getByRole('button', { name: '进入工作流', exact: true }),
-  ).toBeFocused();
-  expect(state.errors).toEqual([]);
-});
-
-for (const trigger of ['table', 'collection']) {
-  test(`recent ${trigger} run shows recorded inputs, full return value and saved result`, async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    const { errors } = await fixture(page);
-    const node = {
-      id: 'organize',
-      name: '整理内容',
-      dependsOn: [],
-      outputFields: ['count'],
-      tools: [],
-      mcp: [],
-      code: 'export default async function () { return null; }',
-    };
-    const definition = { ...flows[0], input: null, nodes: [node] };
-    const summary = {
-      id: runId,
-      revision: 1,
-      status: 'succeeded',
-      trigger,
-      startedAt: now,
-    };
-    await page.route('**/api/tasks/' + flowId, async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 120));
-      await route.fulfill({
-        json: {
-          task: { id: flowId, revision: 2, definition },
-          runs: [summary],
-        },
-      });
-    });
-    const sourceBody = '这是运行当时收到的完整正文。<em>纯文本</em>';
-    const returnBody = '这是实际生成的正文，字段未列在输出声明里。';
-    const contentHash = 'a'.repeat(64);
-    const itemIds = [sourceId, unrelatedSource];
-    const changedBody = '这是后续更新后的正文';
-    if (trigger === 'collection') {
-      for (const [index, itemId] of itemIds.entries()) {
-        await page.route('**/api/items/' + itemId, (route) =>
-          route.fulfill({
-            json: {
-              id: itemId,
-              contentHash: index ? 'b'.repeat(64) : contentHash,
-              content: index ? changedBody : sourceBody,
-            },
-          }),
-        );
-      }
-    }
-    await page.route('**/api/task-runs/' + runId, (route) =>
-      route.fulfill({
-        json: {
-          run: {
-            ...summary,
-            definition,
-            steps: [
-              {
-                nodeId: node.id,
-                status: 'succeeded',
-                events: [],
-                input: {
-                  input: { language: '中文' },
-                  ...(trigger === 'table'
-                    ? {
-                        tableEvent: {
-                          changes: [
-                            {
-                              key: 'record',
-                              operation: 'put',
-                              value: { article: { body: sourceBody } },
-                            },
-                          ],
-                        },
-                      }
-                    : {
-                        event: {
-                          changes: itemIds.map((itemId) => ({
-                            itemId,
-                            contentHash,
-                          })),
-                        },
-                      }),
-                },
-                output: {
-                  count: 1,
-                  records: [{ article: { body: returnBody } }],
-                },
-              },
-            ],
-          },
-          results: [
-            {
-              id: 'saved',
-              nodeId: node.id,
-              title: '保存的摘要',
-              content: '这是另行保存的业务结果。',
-            },
-          ],
-        },
-      }),
-    );
-    await page.goto('/#topic/' + topicId + '?panel=flows');
-    const map = page.locator('[data-topic-flow-map]');
-    await map.locator('[data-node-label="收集与整理"]').press('Enter');
-    await map
-      .getByRole('button', { name: '查看最近运行', exact: true })
-      .click();
-    const detail = page.locator('[data-task-detail]');
-    await expect(
-      detail.getByRole('button', { name: '输入与输出', exact: true }),
-    ).toHaveAttribute('aria-pressed', 'true');
-    if (trigger === 'collection') {
-      await detail.getByRole('button', { name: '查看第 1 条采集内容' }).click();
-      await detail.getByRole('button', { name: '查看第 2 条采集内容' }).click();
-      await expect(
-        detail.getByText('该条目已更新，当前版本与本次运行记录不一致。'),
-      ).toBeVisible();
-      await expect(detail.getByText(changedBody)).toHaveCount(0);
-    }
-    await expect(
-      detail
-        .locator('[data-task-input]')
-        .getByText(sourceBody, { exact: true }),
-    ).toBeVisible();
-    await expect(detail.locator('[data-task-input] em')).toHaveCount(0);
-    await expect(
-      detail
-        .locator('[data-task-output]')
-        .getByText(returnBody, { exact: true }),
-    ).toBeVisible();
-    await expect(
-      detail.getByText('这是另行保存的业务结果。', { exact: true }),
-    ).toBeVisible();
-    const detailHref = page.url();
-    const address = new URLSearchParams(new URL(detailHref).hash.split('?')[1]);
-    expect(address.get('run')).toBe(runId);
-    expect(address.get('from')).toContain('#topic/' + topicId);
-    await page.reload();
-    await expect(page.locator('[data-run-heading]')).toBeVisible();
-    await expect(
-      page.locator(`[data-open-topic="${topicId}"]`),
-    ).toHaveAttribute('aria-current', 'page');
-    const card = page.locator('[data-task-flow] .task-card');
-    await expect(
-      card.getByRole('button', { name: '运行记录', exact: true }),
-    ).toHaveAttribute('aria-pressed', 'true');
-    await card.getByRole('button', { name: '返回运行记录' }).click();
-    const runRow = card.locator('[data-task-run-list] [data-open-run]');
-    await expect(runRow).toBeFocused();
-    await runRow.click();
-    await expect(card.locator('[data-run-heading]')).toBeVisible();
-    await page.getByRole('button', { name: '返回专题' }).click();
-    await map.locator('[data-node-label="收集与整理"]').click();
-    await map.getByRole('button', { name: '进入工作流', exact: true }).click();
-    await expect(
-      card.getByRole('button', { name: '工作流程', exact: true }),
-    ).toHaveAttribute('aria-pressed', 'true');
-    await expect(card.getByText('输出去向', { exact: true })).toBeVisible();
-    await expect(card.locator('[data-run-heading]')).toBeHidden();
-    await expect(detail).toBeHidden();
-    await expect(
-      card.getByRole('combobox', { name: '任务版本与运行记录' }),
-    ).toHaveCount(0);
-    expect(errors).toEqual([]);
-  });
-}
-
-test('tab links preserve history and keyboard focus, and unavailable state can be retried', async ({
-  page,
-}) => {
-  const state = await fixture(page, true);
-  await page.goto('/#topic/' + topicId + '?panel=inputs');
-  await expect(
-    page.getByRole('alert').filter({ hasText: '部分状态暂时无法读取' }),
-  ).toBeVisible();
-  await expect(page.locator('.topic-input-scope')).toContainText('收集与整理');
-  state.recover();
-  await page.getByRole('button', { name: '重试', exact: true }).click();
-  await expect(page.locator('.topic-source-row')).toHaveCount(1);
-  await page
-    .getByRole('tab', { name: '数据来源', exact: true })
-    .press('ArrowRight');
-  await expect(
-    page.getByRole('tab', { name: '来源发现', exact: true }),
-  ).toBeFocused();
-  await expect(page).toHaveURL(/panel=discovery/);
-  await page.goBack();
-  await expect(
-    page.getByRole('tab', { name: '数据来源', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
-  await page.reload();
-  await expect(
-    page.getByRole('tab', { name: '数据来源', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
-});
-
-test('desktop space is available to the page and the 52px rail persists without hiding accessible names', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await fixture(page);
-  await page.goto('/');
-  await expect(page.locator('.reader-card')).toHaveCount(1);
-  const sidebar = await page.locator('.sidebar').boundingBox();
-  const content = await page.locator('.content').boundingBox();
-  expect(sidebar!.width).toBeLessThanOrEqual(176);
-  expect(content!.width).toBeGreaterThanOrEqual(1440 - 176);
-  expect(content!.y).toBeLessThanOrEqual(1);
-  await expect(page.locator('.workspace-topbar')).toHaveCount(0);
-  await page.getByRole('button', { name: '收起侧栏', exact: true }).click();
-  expect((await page.locator('.sidebar').boundingBox())!.width).toBe(52);
-  await expect(
-    page.getByRole('button', { name: '开源技术观察', exact: true }),
-  ).toBeVisible();
-  await page.reload();
-  await expect(
-    page.getByRole('button', { name: '展开侧栏', exact: true }),
-  ).toBeVisible();
-  expect((await page.locator('.sidebar').boundingBox())!.width).toBe(52);
-});
-
-for (const width of [320, 390, 768, 1440]) {
-  test(`topic operations remain navigable and fit ${width}px`, async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width, height: 900 });
-    await fixture(page);
-    await page.goto('/#topic/' + topicId + '?panel=overview');
-    await expect(page.locator('.topic-process-map')).toBeVisible();
-    for (const panel of ['数据来源', '来源发现', '工作流', '运行记录']) {
-      await page.getByRole('tab', { name: panel, exact: true }).click();
-      await expect(
-        page.locator(
-          panel === '工作流'
-            ? '[data-topic-flow-map] .flow-viewport'
-            : '.topic-operation-heading',
-        ),
-      ).toBeVisible();
-      expect(
-        await page.evaluate(
-          () => document.documentElement.scrollWidth <= innerWidth,
-        ),
-      ).toBe(true);
-    }
-    await openNavigation(page);
-    await expect(
-      page.getByRole('button', { name: '开源技术观察', exact: true }),
-    ).toBeVisible();
-  });
-}
-
-test('all-source subscriptions are labeled explicitly without pretending to infer content selection', async ({
-  page,
-}) => {
-  await fixture(page);
+  await page.goto('/#topic/' + topicId + '?panel=overview');
+  await expect(page.locator('[data-manager-source]')).toHaveCount(1);
+  await expect(page.locator('[data-manager-source]')).toHaveText(source.name);
   await page.route('**/api/tasks', (route) =>
     route.fulfill({
       json: {
@@ -556,90 +211,45 @@ test('all-source subscriptions are labeled explicitly without pretending to infe
       },
     }),
   );
-  await page.goto('/#topic/' + topicId + '?panel=inputs');
-  await expect(page.locator('.topic-source-row')).toHaveCount(2);
-  await expect(page.locator('.topic-operation-heading')).toContainText(
-    '实际收录范围由各工作流的整理规则决定',
-  );
-  await expect(page.locator('.topic-input-scope')).toContainText(
-    '全部来源 · 文档',
-  );
-});
-
-test('topic sources follow declared upstream handoffs while keeping unrelated sources out', async ({
-  page,
-}) => {
-  const state = await fixture(page);
-  const scoped = { ...topic, taskIds: [tableFlowId] };
-  await page.route('**/api/topics', (route) =>
-    route.fulfill({ json: { items: [scoped] } }),
-  );
-  await page.route('**/api/topics/' + topicId, (route) =>
-    route.fulfill({ json: { topic: scoped } }),
-  );
-  await page.route('**/api/tasks', (route) =>
-    route.fulfill({
-      json: {
-        items: flows.map((flow) =>
-          flow.id === flowId
-            ? {
-                ...flow,
-                topic: undefined,
-                dataFlow: { inputs: [], outputs: ['organized'] },
-              }
-            : flow.id === tableFlowId
-              ? {
-                  ...flow,
-                  dataFlow: { inputs: ['organized'], outputs: ['published'] },
-                }
-              : flow,
-        ),
-      },
-    }),
-  );
-  await page.goto('/');
-  await page.getByRole('tab', { name: '数据来源', exact: true }).click();
-  await expect(page.locator('.topic-input-scope')).toContainText('收集与整理');
-  await expect(page.locator('.topic-input-scope')).toContainText('专题外上游');
-  await expect(page.locator('[data-topic-source-rows]')).toContainText(
-    '官方技术动态',
-  );
-  await expect(page.locator('[data-topic-source-rows]')).not.toContainText(
-    '其他专题的来源',
-  );
-  await expect(page.locator('.topic-input-tables')).toContainText(
-    '生成专题内容',
+  await page.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await expect(page.locator('[data-manager-source]')).toHaveCount(2);
+  await expect(page.locator('[data-topic-source-state]')).toContainText(
+    '实际收录由专题的整理方式决定',
   );
   expect(state.errors).toEqual([]);
 });
 
-test('topic discovery remains available while unrelated source, table and workflow reads are pending', async ({
+test('declared upstream handoffs retain source scope without unrelated sources', async ({
   page,
 }) => {
-  await fixture(page);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  for (const path of ['overview', 'tasks', 'tables'])
-    await page.route('**/api/' + path, async (route) => {
-      await gate;
-      return route.fallback();
-    });
-  try {
-    await page.goto('/#topic/' + topicId + '?panel=discovery');
-    await expect(
-      page.getByRole('button', { name: '查看发现任务', exact: true }),
-    ).toBeVisible();
-    await expect(page.locator('[data-topic-content]')).toContainText(
-      '寻找原创发布者',
-    );
-    await expect(page.locator('[data-topic-content]')).not.toContainText(
-      '正在读取',
-    );
-  } finally {
-    release();
-  }
+  const state = await fixture(page);
+  await page.route('**/api/topics/' + topicId, (route) =>
+    route.fulfill({ json: { topic: { ...topic, taskIds: [tableFlowId] } } }),
+  );
+  await page.route('**/api/tasks', (route) =>
+    route.fulfill({
+      json: {
+        items: flows.map((task) =>
+          task.id === flowId
+            ? {
+                ...task,
+                topic: undefined,
+                dataFlow: { inputs: [], outputs: ['organized'] },
+              }
+            : task.id === tableFlowId
+              ? {
+                  ...task,
+                  dataFlow: { inputs: ['organized'], outputs: ['published'] },
+                }
+              : task,
+        ),
+      },
+    }),
+  );
+  await page.goto('/#topic/' + topicId + '?panel=overview');
+  await expect(page.locator('[data-manager-source]')).toHaveCount(1);
+  await expect(page.locator('[data-manager-source]')).toHaveText(source.name);
+  expect(state.errors).toEqual([]);
 });
 
 for (const width of [390, 1440])
@@ -660,13 +270,15 @@ for (const width of [390, 1440])
       }),
     );
     await page.goto(
-      '/#topic/' + topicId + '?panel=flows&view=feed&q=保留筛选%26范围',
+      '/#topic/' + topicId + '?panel=overview&view=feed&q=保留筛选%26范围',
     );
-    const map = page.locator('[data-topic-flow-map]');
-    await expect(map.locator('.react-flow')).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: '信息来源', exact: true }),
+    ).toBeVisible();
     const parentHash = new URL(page.url()).hash;
-    await map.locator('[data-node-label="收集与整理"]').click();
-    await map.getByRole('button', { name: '进入工作流', exact: true }).click();
+    await page.goto(
+      '/#tasks/' + flowId + '?from=' + encodeURIComponent(parentHash),
+    );
     await expect(page.locator('[data-task-title]')).toHaveText('收集与整理');
     await expect(page).toHaveURL(/#tasks\/.*[?&]from=/);
     await page.getByRole('button', { name: '展开助手', exact: true }).click();
@@ -691,9 +303,8 @@ for (const width of [390, 1440])
     await expect(setup).toBeFocused();
     await page.getByRole('button', { name: '返回专题' }).click();
     await expect(
-      page.getByRole('tab', { name: '工作流', exact: true }),
-    ).toHaveAttribute('aria-selected', 'true');
-    await expect(map).toBeVisible();
+      page.getByRole('heading', { name: '信息来源', exact: true }),
+    ).toBeVisible();
     expect(new URL(page.url()).hash).toBe(parentHash);
     expect(state.errors).toEqual([]);
   });
@@ -705,7 +316,7 @@ for (const width of [390, 1440])
     }, info) => {
       const state = await fixture(page);
       await page.setViewportSize({ width, height: 900 });
-      const panel = kind === 'sources' ? 'inputs' : 'discovery';
+      const panel = 'overview';
       const parent =
         '#topic/' +
         topicId +
@@ -714,11 +325,17 @@ for (const width of [390, 1440])
         '&panel=' +
         panel;
       await page.goto('/' + parent);
-      if (kind === 'sources') await page.locator('.topic-source-row').click();
-      else
+      if (kind === 'sources')
+        await page.locator('[data-manager-source]').click();
+      else {
+        await page.getByText('最近更新记录', { exact: true }).click();
         await page
-          .getByRole('button', { name: discovery.name, exact: true })
+          .getByRole('button', {
+            name: '查看详情：' + discovery.name,
+            exact: true,
+          })
           .click();
+      }
       const object = kind === 'sources' ? sourceId : discoveryId;
       expect(new URL(page.url()).hash.split('?')[0]).toBe(
         '#' + kind + '/' + object,
@@ -789,14 +406,12 @@ for (const width of [390, 1440])
       ).toBeVisible();
       expect(new URL(page.url()).hash).toBe(child);
       await page.locator('#return-topic').click();
-      await expect(page.locator('#topics-page')).toBeVisible();
+      await expect(page.locator('#topic-management')).toBeVisible();
+      await expect(page.locator('#topics-page')).toBeHidden();
       expect(new URL(page.url()).hash).toBe(parent);
       await expect(
-        page.getByRole('tab', {
-          name: kind === 'sources' ? '数据来源' : '来源发现',
-          exact: true,
-        }),
-      ).toHaveAttribute('aria-selected', 'true');
+        page.getByRole('heading', { name: '信息来源', exact: true }),
+      ).toBeVisible();
       expect(state.errors).toEqual([]);
     });
   }
@@ -807,7 +422,7 @@ test('an unavailable direct source keeps its identity, rejects an external paren
   const state = await fixture(page);
   const missing = '88888888-8888-4888-8888-888888888888';
   let available = false;
-  await page.route('**/api/overview', (route) =>
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({
       json: {
         sources: [
@@ -860,20 +475,14 @@ test('a topic collection run retains its run address through reload and Back fro
       },
     }),
   );
-  await page.goto('/#topic/' + topicId + '?panel=runs');
-  await page
-    .locator(
-      `[data-topic-source="${sourceId}"][data-topic-source-run="${runId}"]`,
-    )
-    .last()
-    .waitFor({ state: 'visible' });
+  await page.goto('/#topic/' + topicId + '?panel=overview');
+  await page.getByText('最近更新记录', { exact: true }).click();
+  const entry = page.locator(
+    '[data-manager-activity="source"][data-run-id="' + runId + '"]',
+  );
+  await expect(entry).toBeVisible();
   const parent = new URL(page.url()).hash;
-  await page
-    .locator(
-      `[data-topic-source="${sourceId}"][data-topic-source-run="${runId}"]`,
-    )
-    .last()
-    .click();
+  await entry.click();
   const href = new URL(page.url()).hash;
   expect(href.split('?')[0]).toBe('#sources/' + sourceId);
   expect(new URLSearchParams(href.split('?')[1]).get('run')).toBe(runId);
@@ -891,8 +500,8 @@ test('a topic collection run retains its run address through reload and Back fro
   await page.locator('#return-topic').click();
   expect(new URL(page.url()).hash).toBe(parent);
   await expect(
-    page.getByRole('tab', { name: '运行记录', exact: true }),
-  ).toHaveAttribute('aria-selected', 'true');
+    page.getByRole('heading', { name: '更新情况', exact: true }),
+  ).toBeVisible();
   expect(state.errors).toEqual([]);
 });
 
@@ -945,7 +554,7 @@ test('late source run evidence from an older visit cannot replace a newer visit 
   expect(state.errors).toEqual([]);
 });
 
-test('switching discovery addresses hides the previous task controls before its new inventory returns', async ({
+test('switching discovery addresses hides the previous task controls before its new detail returns', async ({
   page,
 }) => {
   const state = await fixture(page);
@@ -963,8 +572,9 @@ test('switching discovery addresses hides the previous task controls before its 
       },
     });
   });
-  await page.route('**/api/research/tasks/' + next + '*', (route) =>
-    route.fulfill({
+  await page.route('**/api/research/tasks/' + next + '*', async (route) => {
+    if (hold) await gate;
+    return route.fulfill({
       json: {
         task: {
           ...discovery,
@@ -977,8 +587,8 @@ test('switching discovery addresses hides the previous task controls before its 
         runs: [],
         candidates: [],
       },
-    }),
-  );
+    });
+  });
   await page.goto('/#research/' + discoveryId);
   await expect(page.locator('[data-research-name]')).toHaveText(discovery.name);
   hold = true;
@@ -1001,7 +611,7 @@ test('acknowledged source deletion leaves a reloadable inventory and retains its
 }) => {
   const state = await fixture(page);
   let deleted = false;
-  await page.route('**/api/overview', (route) =>
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
     route.fulfill({
       json: {
         sources: deleted ? [] : [source],
@@ -1016,10 +626,10 @@ test('acknowledged source deletion leaves a reloadable inventory and retains its
     }
     return route.fallback();
   });
-  await page.goto('/#topic/' + topicId + '?panel=inputs');
-  await page.locator('.topic-source-row').waitFor({ state: 'visible' });
+  await page.goto('/#topic/' + topicId + '?panel=overview');
+  await page.locator('[data-manager-source]').waitFor({ state: 'visible' });
   const parent = new URL(page.url()).hash;
-  await page.locator('.topic-source-row').click();
+  await page.locator('[data-manager-source]').click();
   await page.locator('#source-management-toggle').click();
   page.once('dialog', (dialog) => dialog.accept());
   await page.locator('#delete-source').click();
@@ -1034,7 +644,8 @@ test('acknowledged source deletion leaves a reloadable inventory and retains its
     '数据源暂不可用',
   );
   await page.locator('#return-topic').click();
-  await expect(page.locator('#topics-page')).toBeVisible();
+  await expect(page.locator('#topic-management')).toBeVisible();
+  await expect(page.locator('#topics-page')).toBeHidden();
   expect(new URL(page.url()).hash).toBe(parent);
   expect(state.errors).toEqual([]);
 });
@@ -1106,4 +717,330 @@ test('a pending workflow index cannot replace a newer browser address before its
   );
   await expect(page.locator('#chat-page')).toBeVisible();
   expect(state.errors).toEqual([]);
+});
+
+for (const width of [320, 390, 768, 1920])
+  test(`restored operational pages retain data and actions at ${width}px`, async ({
+    page,
+  }, info) => {
+    const state = await fixture(page);
+    await page.setViewportSize({ width, height: 958 });
+    await page.goto('/#topic/' + topicId + '?panel=inputs&view=feed');
+    const manager = page.locator('#topic-management');
+    const tab = (name: string) =>
+      manager.getByRole('tab', { name, exact: true });
+    await expect(manager.getByRole('tab')).toHaveCount(5);
+    await expect(tab('数据来源')).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('.topic-source-row')).toHaveCount(1);
+    await expect(page.locator('.topic-source-row')).toContainText('128');
+    await expect(
+      page.locator('.topic-source-row > :nth-child(3)'),
+    ).toBeVisible();
+    await expect(
+      page.locator('.topic-source-row > :nth-child(4)'),
+    ).toBeVisible();
+    await page
+      .getByRole('searchbox', { name: '搜索本专题来源' })
+      .fill('没有的来源');
+    await expect(page.locator('.topic-source-row')).toHaveCount(0);
+    await page.getByRole('searchbox', { name: '搜索本专题来源' }).fill('官方');
+    await page.getByLabel('来源状态', { exact: true }).selectOption('failed');
+    await expect(page.locator('.topic-source-row')).toHaveCount(1);
+    await page.screenshot({
+      path: info.outputPath('restored-sources-' + width + '.png'),
+    });
+    await tab('来源发现').click();
+    await expect(page.locator('.topic-flow-row')).toContainText(discovery.name);
+    await expect(page.locator('.topic-flow-row')).toContainText('24');
+    await expect(
+      page.getByRole('button', { name: '查看发现任务', exact: true }),
+    ).toBeVisible();
+    await tab('工作流').click();
+    await expect(
+      page.locator('[data-topic-flow-map] .react-flow'),
+    ).toBeVisible();
+    await page.screenshot({
+      path: info.outputPath('restored-workflows-' + width + '.png'),
+    });
+    await tab('运行记录').click();
+    await expect(
+      page.getByRole('heading', { name: '最近运行', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.locator(
+        '[data-topic-workflow="' +
+          flowId +
+          '"][data-topic-run="' +
+          runId +
+          '"]',
+      ),
+    ).toHaveCount(2);
+    await expect(
+      page.locator(
+        '[data-topic-source="' +
+          sourceId +
+          '"][data-topic-source-run="' +
+          runId +
+          '"]',
+      ),
+    ).toHaveCount(2);
+    await expect(page.locator('#topics-page')).toBeHidden();
+    expect(
+      await manager.evaluate((node) => node.scrollWidth <= node.clientWidth),
+    ).toBe(true);
+    await tab('概览').click();
+    await expect(page.locator('.topic-overview-connections')).toContainText(
+      '2 个关联流程',
+    );
+    await page
+      .getByRole('button', { name: '内容展示 1 个内容视图', exact: true })
+      .click();
+    await expect(
+      page.getByRole('heading', { name: '展示视图', exact: true }),
+    ).toBeVisible();
+    await expect(page.locator('[data-topic-management-content]')).toContainText(
+      '专题内容',
+    );
+    await page.getByRole('button', { name: '查看内容', exact: true }).click();
+    await expect(manager).toBeHidden();
+    await expect(
+      page.getByRole('heading', { name: '一条有来源依据的内容', exact: true }),
+    ).toBeVisible();
+    expect(state.errors).toEqual([]);
+  });
+
+test('operational tabs support keyboard, bookmarks and the exact return from discovery', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto('/#topic/' + topicId + '?panel=inputs&view=feed&q=保留查询');
+  const tabs = page.getByRole('tablist', { name: '专题管理功能' });
+  await tabs.getByRole('tab', { name: '数据来源', exact: true }).focus();
+  await page.keyboard.press('ArrowRight');
+  const discoveryTab = tabs.getByRole('tab', { name: '来源发现', exact: true });
+  await expect(discoveryTab).toBeFocused();
+  await expect(page).toHaveURL(/panel=discovery/);
+  const parent = new URL(page.url()).hash;
+  await page.getByRole('button', { name: '查看发现任务', exact: true }).click();
+  await expect(page.locator('[data-research-name]')).toHaveText(discovery.name);
+  await page.reload();
+  await page.locator('#return-topic').click();
+  await expect(discoveryTab).toHaveAttribute('aria-selected', 'true');
+  expect(new URL(page.url()).hash).toBe(parent);
+  await page.goBack();
+  await expect(page.locator('#research-page')).toBeVisible();
+  expect(state.errors).toEqual([]);
+});
+
+test('a pending workflow read does not hide discovery or replace its page later', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/tasks', async (route) => {
+    await gate;
+    return route.fallback();
+  });
+  try {
+    await page.goto('/#topic/' + topicId + '?panel=inputs');
+    await page.getByRole('tab', { name: '来源发现', exact: true }).click();
+    await expect(
+      page.getByRole('button', { name: '查看发现任务', exact: true }),
+    ).toBeVisible();
+    release();
+    await expect(
+      page.getByRole('tab', { name: '来源发现', exact: true }),
+    ).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('[data-topic-management-content]')).toContainText(
+      discovery.name,
+    );
+    expect(state.errors).toEqual([]);
+  } finally {
+    release();
+  }
+});
+
+test('a failed operational read is recoverable without rewriting connections', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  let fail = true;
+  await page.route('**/api/tasks', (route) =>
+    fail
+      ? route.fulfill({ status: 503, json: { error: 'SERVICE_UNAVAILABLE' } })
+      : route.fallback(),
+  );
+  await page.goto('/#topic/' + topicId + '?panel=inputs');
+  await expect(page.locator('[data-topic-management-content]')).toContainText(
+    '暂时无法读取',
+  );
+  fail = false;
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(page.locator('.topic-source-row')).toHaveCount(1);
+  await page.getByRole('button', { name: '调整关联', exact: true }).click();
+  await expect(page.locator('#chat-input')).toHaveValue(new RegExp(topicId));
+  await expect(page.locator('#chat-input')).toHaveValue(
+    /当前的来源|当前专题的关联/,
+  );
+  expect(state.errors).toEqual([]);
+});
+
+test('all restored operational pages remain accessible in both themes', async ({
+  page,
+}, info) => {
+  await fixture(page);
+  await page.goto('/#topic/' + topicId + '?panel=inputs');
+  for (const section of ['数据来源', '来源发现', '工作流', '运行记录']) {
+    await page.getByRole('tab', { name: section, exact: true }).click();
+    const content = page.locator('[data-topic-management-content]');
+    await expect(content.locator('.topic-loading')).toHaveCount(0);
+    if (section === '工作流')
+      await expect(content.locator('.react-flow')).toBeVisible();
+    await auditAcrossThemes(page, info, 'restored-' + section);
+  }
+});
+
+test('the restored graph still opens the editable workflow and returns to its own topic tab', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto('/#topic/' + topicId + '?panel=flows&view=feed');
+  const map = page.locator('[data-topic-flow-map]');
+  await map.locator('[data-node-label="收集与整理"]').click();
+  await map.getByRole('button', { name: '进入工作流', exact: true }).click();
+  await expect(page.locator('[data-task-title]')).toHaveText('收集与整理');
+  const card = page.locator('#tasks-page .task-card');
+  await card.locator('[data-node="organize"]').click();
+  await card.locator('[data-inspector-tab="code"]').first().click();
+  await expect(
+    card.getByRole('textbox', { name: '执行代码', exact: true }),
+  ).toBeEditable();
+  await expect(
+    card.getByRole('button', { name: '保存步骤', exact: true }),
+  ).toBeVisible();
+  await page.locator('#return-topic').click();
+  await expect(
+    page.getByRole('tab', { name: '工作流', exact: true }),
+  ).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-topic-flow-map] .react-flow')).toBeVisible();
+  expect(state.errors).toEqual([]);
+});
+
+test('missing table connections remain unknown until retry restores the upstream source scope', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.route('**/api/topics/' + topicId, (route) =>
+    route.fulfill({ json: { topic: { ...topic, taskIds: [tableFlowId] } } }),
+  );
+  let fail = true;
+  await page.route('**/api/tables', (route) =>
+    fail
+      ? route.fulfill({ status: 503, json: { error: 'SERVICE_UNAVAILABLE' } })
+      : route.fallback(),
+  );
+  await page.goto('/#topic/' + topicId + '?panel=inputs');
+  await expect(page.locator('[data-topic-management-content]')).toContainText(
+    '无法确认全部来源范围',
+  );
+  await expect(
+    page.locator('[data-topic-management-content]'),
+  ).not.toContainText('未声明直接采集输入');
+  fail = false;
+  await page
+    .locator('.topic-operation-notice')
+    .getByRole('button', { name: '重试', exact: true })
+    .click();
+  await expect(page.locator('.topic-source-row')).toHaveCount(1);
+  await expect(page.locator('.topic-source-row')).toContainText(source.name);
+  expect(state.errors).toEqual([]);
+});
+
+test('reading a long source inventory retains the visible row when management reflows', async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  const inventory = Array.from({ length: 30 }, (_, i) => ({
+    ...source,
+    id: sourceId.slice(0, -4) + String(i).padStart(4, '0'),
+    name: '保留阅读的来源 ' + i,
+  }));
+  await page.route('**/api/{overview,sources/catalog}*', (route) =>
+    route.fulfill({ json: { sources: inventory, serverTime: now } }),
+  );
+  await page.route('**/api/tasks', (route) =>
+    route.fulfill({
+      json: {
+        items: flows.map((task) =>
+          task.id === flowId
+            ? {
+                ...task,
+                onCollection: { sourceIds: [], contentKinds: ['document'] },
+              }
+            : task,
+        ),
+      },
+    }),
+  );
+  await page.setViewportSize({ width: 1440, height: 958 });
+  await page.goto('/#topic/' + topicId + '?panel=inputs');
+  await expect(page.locator('.topic-source-row')).toHaveCount(30);
+  const target = page.locator('.topic-source-row').nth(18);
+  await target.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement)
+      document.activeElement.blur();
+  });
+  await expect
+    .poll(async () =>
+      target.evaluate(
+        (el) =>
+          el.getBoundingClientRect().top -
+          document
+            .querySelector('.topic-management-body')!
+            .getBoundingClientRect().top,
+      ),
+    )
+    .toBeLessThan(30);
+  // Let the ordinary scroll event capture the reader's current row.
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect(target).toBeInViewport();
+  await expect
+    .poll(async () =>
+      Math.abs(
+        await target.evaluate(
+          (el) =>
+            el.getBoundingClientRect().top -
+            document
+              .querySelector('.topic-management-body')!
+              .getBoundingClientRect().top,
+        ),
+      ),
+    )
+    .toBeLessThan(50);
+  expect(state.errors).toEqual([]);
+});
+
+test('topic-only installation does not enter absent discovery or fetch unavailable source inventories',async({page})=>{
+  await fixture(page);
+  const unexpected:string[]=[];
+  await page.route('**/api/applications',route=>route.fulfill({json:{revision:1,items:[{id:'topics',title:'专题',requires:[],views:['topic.directory'],state:'enabled'}]}}));
+  await page.route(/\/api\/(research\/tasks|sources\/catalog)(\?.*)?$/,route=>{
+    unexpected.push(new URL(route.request().url()).pathname);
+    return route.fulfill({status:404,json:{error:'APPLICATION_DISABLED'}});
+  });
+  await page.goto('/#topic/'+topicId+'?panel=discovery');
+  const manager=page.locator('#topic-management');
+  await expect(manager.locator('[data-manager-refresh]')).toBeVisible();
+  await expect(manager.locator('[data-topic-panel="discovery"]')).toHaveCount(0);
+  await expect(manager.getByRole('tab',{name:'来源发现'})).toHaveCount(0);
+  await expect(manager.getByRole('tab',{name:'工作流'})).toBeVisible();
+  expect(unexpected).toEqual([]);
 });

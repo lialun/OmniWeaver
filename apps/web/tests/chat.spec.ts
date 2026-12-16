@@ -7,7 +7,7 @@ test('internal AI chat streams UIMessage parts, tools, markdown and usage', asyn
 }, info) => {
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -167,7 +167,7 @@ test('internal AI chat retries a failed turn without duplicating the user messag
   let attempts = 0;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -182,6 +182,7 @@ test('internal AI chat retries a failed turn without duplicating the user messag
         contentType: 'application/json',
         body: JSON.stringify({ items: [] }),
       });
+    if (url.pathname === `/api/agent/conversations/${conversationId}`) return route.fulfill({json:{id:conversationId,kind:'internal_chat',status:'failed',messageCount:0,messages:[]}});
     if (url.pathname === '/api/agent/chat/stream') {
       attempts += 1;
       if (attempts === 1)
@@ -244,7 +245,7 @@ test('incremental chat rendering preserves existing message nodes', async ({
   let turn = 0;
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -319,9 +320,10 @@ test('a failed stream keeps the reason behind a marker and offers retry', async 
 }) => {
   const conversationId = '99999999-9999-4999-8999-999999999999';
   let attempts = 0;
+  let submitted: {turnId:string;message:string};
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -336,7 +338,9 @@ test('a failed stream keeps the reason behind a marker and offers retry', async 
         contentType: 'application/json',
         body: JSON.stringify({ items: [] }),
       });
+    if (url.pathname === `/api/agent/conversations/${conversationId}`) return route.fulfill({json:{id:conversationId,kind:'internal_chat',status:'failed',messageCount:2,messages:[{role:'user',content:{uiMessage:{id:submitted.turnId,role:'user',parts:[{type:'text',text:submitted.message}]}}},{role:'assistant',content:{uiMessage:{id:'aaaaaaa1-1111-4111-8111-111111111111',role:'assistant',parts:[],metadata:{status:'failed',error:'模型请求失败（HTTP 429）'}}}}]}});
     if (url.pathname === '/api/agent/chat/stream') {
+      submitted = route.request().postDataJSON();
       attempts += 1;
       const headers = {
         'content-type': 'text/event-stream',
@@ -428,7 +432,7 @@ test('a persisted failed turn shows its stored reason on hover', async ({
   }, conversationId);
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -563,7 +567,7 @@ test('switching conversations while a stream runs keeps both sessions alive', as
   }, conversationA);
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -657,7 +661,7 @@ test('auto-repair conversations render their stored records', async ({
   }, conversationId);
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -781,7 +785,7 @@ for (const width of [1280, 390]) {
           contentType: 'application/json',
           body: JSON.stringify(body),
         });
-      if (path === '/api/overview')
+      if ((path === '/api/overview' || path === '/api/sources/catalog'))
         return json({ sources: [], serverTime: new Date().toISOString() });
       if (path === '/api/agent/conversations')
         return json({
@@ -995,7 +999,7 @@ for (const width of [1280, 390]) {
           contentType: 'application/json',
           body: JSON.stringify(body),
         });
-      if (path === '/api/overview')
+      if ((path === '/api/overview' || path === '/api/sources/catalog'))
         return json({ sources: [], serverTime: new Date().toISOString() });
       if (path === '/api/agent/conversations')
         return json({
@@ -1087,7 +1091,7 @@ test('an interrupted conversation remains stopped after reload and accepts a con
       messageCount: 2,
       sourceId: null,
     };
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (path === '/api/agent/conversations') return json({ items: [c] });
     if (path === `/api/agent/conversations/${id}`)
@@ -1162,7 +1166,7 @@ test('a reloaded running internal conversation refreshes its checkpoint and keep
       messageCount: 2,
       sourceId: null,
     };
-    if (path === '/api/overview')
+    if ((path === '/api/overview' || path === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (path === '/api/agent/conversations')
       return json({ items: [conversation] });
@@ -1227,16 +1231,24 @@ test('a reloaded running internal conversation refreshes its checkpoint and keep
   await expect(page.locator('.chat-message.assistant')).toHaveCount(1);
 });
 
-for (const [label, diagnosis, restarted] of [
+for (const [label, diagnosis, statusLabel, showModelSettings] of [
   [
     'current restart',
     '## 结论\n\n本轮调查因平台后端重启而中断，不能认定代理或模型故障。\n\n## 建议处理\n\n平台维护者安排稳定运行窗口。',
-    true,
+    '诊断未完成 · 服务重启',
+    false,
   ],
   [
     'historical restart mention',
     '## 结论\n\n目标资源当前返回 404。此前有 SERVICE_RESTARTED 中断，本轮已取得新证据。',
+    '修复执行失败',
     false,
+  ],
+  [
+    'missing model configuration',
+    '修复失败：LLM_NOT_CONFIGURED: 请先配置 AI 模型',
+    'AI 诊断未执行 · 模型配置缺失',
+    true,
   ],
 ] as const)
   test(`repair result distinguishes ${label} from a source diagnosis`, async ({
@@ -1267,7 +1279,7 @@ for (const [label, diagnosis, restarted] of [
         runId: null,
       };
       const body =
-        path === '/api/overview'
+        (path === '/api/overview' || path === '/api/sources/catalog')
           ? { sources: [], serverTime: new Date().toISOString() }
           : path === '/api/agent/conversations'
             ? { items: [summary] }
@@ -1297,17 +1309,8 @@ for (const [label, diagnosis, restarted] of [
     await page.goto('/');
     await openNavigation(page);
     await page.locator('#nav-chat').click();
-    if (restarted) {
-      await expect(page.locator('.chat-result')).toContainText(
-        '诊断未完成 · 服务重启',
-      );
-      await expect(page.locator('[data-chat-settings]')).toHaveCount(0);
-    } else {
-      await expect(page.locator('.chat-result')).toContainText('修复执行失败');
-      await expect(page.locator('.chat-result')).not.toContainText(
-        '诊断未完成 · 服务重启',
-      );
-    }
+    await expect(page.locator('.chat-result')).toContainText(statusLabel);
+    await expect(page.locator('.chat-result a[href="#settings/llm"]')).toHaveCount(Number(showModelSettings));
   });
 
 test('an entry-only repair shows the proposed URL and saved changes without claiming a code rewrite', async ({
@@ -1332,7 +1335,7 @@ test('an entry-only repair shows the proposed URL and saved changes without clai
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     const body =
-      path === '/api/overview'
+      (path === '/api/overview' || path === '/api/sources/catalog')
         ? { sources: [], serverTime: new Date().toISOString() }
         : path === '/api/agent/conversations'
           ? {
@@ -1458,8 +1461,12 @@ for (const width of [390, 1280])
     );
     await page.route('**/api/**', (route) => {
       const path = new URL(route.request().url()).pathname;
+      if(path==='/api/applications')return route.fulfill({json:{revision:1,items:[
+        {id:'repair',state:'enabled',views:['chat.repairs','source.repair','source.repair-history'],requires:[]},
+        {id:'collection',state:'enabled',views:['source.list'],requires:[]}
+      ],toolLabels:{sources_preview:{title:'预览采集结果'},sources_run:{title:'执行采集'}},chatResults:{sources_preview:'preview',sources_run:'collection'}}});
       const body =
-        path === '/api/overview'
+        (path === '/api/overview' || path === '/api/sources/catalog')
           ? { sources: [], serverTime: new Date().toISOString() }
           : path === '/api/agent/conversations'
             ? {
@@ -1562,9 +1569,14 @@ for (const width of [390, 1280])
       fullPage: true,
     });
     await page
-      .getByRole('button', { name: '打开代理设置', exact: true })
+      .getByRole('link', { name: '打开代理设置', exact: true })
       .click();
     await expect(page.locator('#settings-proxy')).toBeVisible();
+    await page.goBack();
+    await expect(page.locator('.chat-result')).toBeVisible();
+    await expect(page.locator('.chat-result .repair-summary')).toHaveText(
+      result.report?.summary ?? '平台代理不可用，原站故障尚未证实。',
+    );
   });
 
 for (const status of ['no_change', 'maintenance', 'not_started'])
@@ -1583,6 +1595,10 @@ for (const status of ['no_change', 'maintenance', 'not_started'])
     );
     await page.route('**/api/**', (route) => {
       const path = new URL(route.request().url()).pathname;
+      if(path==='/api/applications')return route.fulfill({json:{revision:1,items:[
+        {id:'repair',state:'enabled',views:['chat.repairs','source.repair','source.repair-history'],requires:[]},
+        {id:'collection',state:'enabled',views:['source.list'],requires:[]}
+      ],toolLabels:{sources_preview:{title:'预览采集结果'},sources_run:{title:'执行采集'}},chatResults:{sources_preview:'preview',sources_run:'collection'}}});
       const summary = {
         id,
         sourceId,
@@ -1657,7 +1673,7 @@ for (const status of ['no_change', 'maintenance', 'not_started'])
             ];
       return route.fulfill({
         json:
-          path === '/api/overview'
+          (path === '/api/overview' || path === '/api/sources/catalog')
             ? { sources: [], serverTime: new Date().toISOString() }
             : path === '/api/agent/conversations'
               ? { items: [summary] }
@@ -1735,7 +1751,7 @@ for (const width of [1280, 390])
     let deleted = false;
     await page.route('**/api/**', (route) => {
       const url = new URL(route.request().url());
-      if (url.pathname === '/api/overview')
+      if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
         return route.fulfill({ json: { sources: [], serverTime: updatedAt } });
       if (url.pathname === '/api/agent/conversations')
         return route.fulfill({
@@ -1808,7 +1824,7 @@ test('the open repair transcript is discarded after background expiration', asyn
   await page.clock.install();
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return route.fulfill({ json: { sources: [], serverTime: now } });
     if (url.pathname === '/api/agent/conversations')
       return route.fulfill({
@@ -1918,7 +1934,7 @@ for (const [runId, status, startedAt, evidence] of [
     );
     await page.route('**/api/**', async (route) => {
       const path = new URL(route.request().url()).pathname;
-      if (path === '/api/overview') {
+      if ((path === '/api/overview' || path === '/api/sources/catalog')) {
         await overviewGate;
         return route.fulfill({
           json: { sources: [source], serverTime: '2026-12-02T01:00:00Z' },
@@ -1962,10 +1978,10 @@ for (const [runId, status, startedAt, evidence] of [
     await expect(
       card.locator('.repair-current-recovery, .repair-current-failure'),
     ).toHaveCount(0);
-    const overview = page.waitForResponse('**/api/overview');
+    const overview = page.waitForResponse('**/api/{overview,sources/catalog}*');
     releaseOverview();
-    await overview;
-    await expect(page.locator('.source-card')).toHaveCount(1);
+    await (await overview).finished();
+    await expect(page.locator('#connection')).toHaveText('采集服务已连接');
     if (evidence) {
       await expect(
         card.getByText('当时结论：待平台维护', { exact: true }),

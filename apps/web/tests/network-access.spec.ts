@@ -24,3 +24,32 @@ test('configured Web hosts work while the API proxy rejects untrusted requests',
     expect(response.status()).toBe(403);
   }
 });
+
+test('external login callbacks pass the local proxy while other cross-site API paths stay blocked', async ({
+  request,
+}) => {
+  for (const kind of ['oauth2', 'custom']) {
+    const path = `/api/auth/callback/${kind}/proxy-fixture/profile?state=invalid-fixture`;
+    for (const method of ['GET', 'POST']) {
+      const response = await request.fetch(path, {
+        method,
+        headers: {
+          origin: 'https://login.fixture.example',
+          'sec-fetch-site': 'cross-site',
+        },
+      });
+      expect(response.status()).not.toBe(403);
+    }
+    const malformed = await request.get(
+      path.replace('/profile?', '/profile/extra?'),
+      {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      },
+    );
+    expect(malformed.status()).toBe(403);
+    const wrongMethod = await request.put(path, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    expect(wrongMethod.status()).toBe(403);
+  }
+});

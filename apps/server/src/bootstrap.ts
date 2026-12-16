@@ -1,27 +1,46 @@
+import {storageReadiness} from './applications/native.ts';
+import {collectionRetry, installCollection} from './source/installation.ts';
+import {installRepair} from './repair/installation.ts';
+import {installResearch} from './research/installation.ts';
+import {installReport} from './report/installation.ts';
+import {createApplicationUpdates} from './applications/updates.ts';
+import { installedPolicy, installedPrompt } from './applications/packages.ts';
+import { applicationLifecycle } from './applications/lifecycle.ts';
+import { openApplications, toolAvailable } from './applications/catalog.ts';
 import proxyResolvers from './proxy-resolvers.json' with { type: 'json' };
+import {createMarketplace} from './marketplace/service.ts';
+import {createPolicies} from './policies/service.ts';
+import {hostPlan,scheduledAllowance,collectionAllowance} from './execution-capacity.ts';
+import {executionMemory} from '@omniweaver/runtime';
 import { createAiUsageService } from './ai/usage.ts';
+import { createLocalEmbedding } from './ai/llm/local-embedding.ts';
 import { createFeedbackService } from './ai/feedback.ts';
 import { createTaskStore } from './persistence/task-store.ts';
+import {
+  journalAssetWrites,
+  preserveAssetReferences,
+} from './persistence/asset-references.ts';
 import { createTableService } from './tables/service.ts';
 import { createTopicService } from './topics/service.ts';
 import { componentCatalog } from './ai/tools/components.ts';
-import { createTaskService } from './tasks/service.ts';
+import { createTaskService, taskPlatformTools } from './tasks/service.ts';
+import { createTaskQuestionService } from './tasks/questions.ts';
 import { createTaskMcpService } from './tasks/mcp.ts';
 import { createNodeRuntime } from '@omniweaver/runtime';
 import type { BrowserProvider } from '@omniweaver/collector-sdk/contracts';
 import { createTcpConnector } from '@omniweaver/collector-sdk/host';
 import { getPrivateNetworkAllowlist } from './settings-network.ts';
-import { createReportService } from './report/service.ts';
+import { createReportHost } from './report/host.ts';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { createMediaVolume, probeMediaVolume } from './source/media-volume.ts';
 import { createSourceStorage } from './source/storage.ts';
 import { createRetention } from './source/retention.ts';
+import { createAdapterService } from './source/adapters.ts';
 import { fileURLToPath } from 'node:url';
 import {
   CollectionError,
   createCollectorEngine,
-  startScheduler,
 } from '@omniweaver/collector-engine';
 import {
   createCollectorCapabilities,
@@ -35,14 +54,12 @@ import {
   type DohOptions,
   createBrowserRuntime,
   parseProxyUrl,
-  SdkError,
 } from '@omniweaver/collector-sdk/host';
 import { connectPostgres } from './persistence/postgres.ts';
 import { createCollectionStore } from './persistence/collection-store.ts';
 import { createRepairStore } from './persistence/repair-store.ts';
 import { createResearchStore } from './persistence/research-store.ts';
-import { createResearchService } from './research/service.ts';
-import { createResearchSearch } from './research/search.ts';
+import { createResearchHost } from './research/host.ts';
 import { createSecretBox, createSecretStore } from './persistence/secrets.ts';
 import { createSettingsStore } from './persistence/settings.ts';
 import { createAuthStore } from './persistence/auth-store.ts';
@@ -53,12 +70,13 @@ import { createTemporaryAssetStore } from './persistence/temporary-assets.ts';
 import { createLlmClient } from './ai/llm/client.ts';
 import { createLlmSettings } from './ai/llm/settings.ts';
 import { createModelInfoService } from './ai/llm/model-info.ts';
-import { createRepairService } from './repair/service.ts';
+import { createRepairHost } from './repair/host.ts';
 import { createNetworkDiagnostics } from './repair/network-diagnostics.ts';
 import { createSiteIcons } from './site/icon.ts';
 import { createAuthSiteIconResolver } from './auth/site-icon.ts';
-import { createSourceService, MAX_SOURCE_RUNS } from './source/service.ts';
-import { createArticleTranslations } from './source/translation.ts';
+import { createSourceService } from './source/service.ts';
+import { installTranslation } from './source/translation-installation.ts';
+import { sourceCredentials } from './source/credentials.ts';
 import { createAuthService } from './auth/service.ts';
 import { createPlatformTools } from './ai/tools/index.ts';
 import { createMcpHttpHandler } from './ai/mcp/http.ts';
@@ -68,6 +86,8 @@ import { createApiServer } from './http/server.ts';
 
 export async function bootstrap(config: {
   databaseUrl: string;
+  applicationPreset?: string;
+  signal?: AbortSignal;
   apiToken: string;
   secretsKey?: string;
   proxyUrl?: string;
@@ -76,27 +96,70 @@ export async function bootstrap(config: {
   publicBaseUrl?: string;
   doh?: DohOptions;
   assetsDir?: string;
+  localEmbedding?: boolean;
+  lowMemory?: boolean;
   browserCdpUrl?: string;
+  browserEgressUrl?: string;
   browserCdpToken?: string;
   browserProvider?: BrowserProvider;
   browserExecutable?: string;
   browserStealth?: boolean;
-  browserEgressUrl?: string;
   browserIdleMs?: number;
   browserDebug?: boolean;
   browserHeadless?: boolean;
-}) {
-  const db = connectPostgres(config.databaseUrl);
+}, openDatabase: typeof connectPostgres = connectPostgres) {
+  config.signal?.throwIfAborted();
+  const db = openDatabase(config.databaseUrl, config.lowMemory ? 4 : 5);
+  // Services stop admission and drain while their dependencies remain alive.
+  // The same owners are registered immediately for partial-startup cleanup.
+  const services: Array<() => void | Promise<unknown>> = [];
+  const resources: Array<() => void | Promise<unknown>> = [() => db.close()];
+  let stopping: Promise<void> | undefined;
+  const close = () =>
+    (stopping ??= (async () => {
+      const outcomes = await Promise.allSettled(
+        services.map((stop) => Promise.resolve().then(stop)),
+      );
+      for (const dispose of [...resources].reverse()) {
+        try {
+          await dispose();
+        } catch (reason) {
+          outcomes.push({ status: 'rejected', reason });
+        }
+      }
+      config.signal?.removeEventListener('abort', onAbort);
+      if (outcomes.some((outcome) => outcome.status === 'rejected'))
+        throw new Error('SERVICE_SHUTDOWN_FAILED');
+    })());
+  const onAbort = () => {
+    void close().catch(() => {});
+  };
+  config.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     if (config.proxyUrl) parseProxyUrl(config.proxyUrl);
     const schema = await db.query(
-      `SELECT to_regclass('public.sources') AS sources,
+      `SELECT to_regclass('public.application_installation') AS installation,
+       to_regclass('public.application_packages') AS application_packages,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='application_installation' AND column_name='hidden_views') AS application_views,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='application_installation' AND column_name='paused_automations') AS application_automation,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='application_installation' AND column_name='view_titles') AS application_view_titles,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='application_installation' AND column_name='view_sections') AS application_view_sections,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='application_installation' AND column_name='operation_overrides') AS application_operations,
+       to_regclass('public.report_endpoints') AS report_endpoints,
+       to_regclass('public.report_receipts') AS report_receipts,
+       to_regclass('public.report_deliveries') AS report_deliveries,
+       to_regclass('public.sources') AS sources,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='sources' AND column_name='schedule_group') AS source_schedule_group,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='sources' AND column_name='last_poll_started_at') AS source_last_poll_started_at,
        to_regclass('public.collected_items') AS items,
        to_regclass('public.collected_item_exclusions') AS item_exclusions,
        to_regclass('public.storage_retention') AS retention,
        to_regclass('public.media_cleanup') AS media_cleanup,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='media_cleanup' AND column_name='source_id' AND is_nullable='YES') AS media_cleanup_report_owner,
+       EXISTS(SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('public.media_cleanup_owner_asset') AND indisunique AND indisvalid AND indnullsnotdistinct) AS media_cleanup_owner_key,
        to_regclass('public.item_translations') AS item_translations,
        to_regclass('public.source_secrets') AS secrets,
+       to_regclass('public.auth_sites') AS auth_sites,
        to_regclass('public.auth_drivers') AS auth_drivers,
        to_regclass('public.auth_connections') AS auth_connections,
        to_regclass('public.app_settings') AS settings,
@@ -106,18 +169,26 @@ export async function bootstrap(config: {
        to_regclass('public.ai_model_calls') AS ai_usage,
        to_regclass('public.platform_feedback') AS platform_feedback,
        to_regclass('public.research_tasks') AS research_tasks,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='research_tasks' AND column_name='revision') AS research_revision,
        to_regclass('public.research_candidates') AS research_candidates,
        to_regclass('public.research_runs') AS research_runs,
        to_regclass('public.processing_tasks') AS processing_tasks,
+       EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='processing_tasks' AND column_name='failure_since') AS failure_subscription,
        to_regclass('public.processing_runs') AS processing_runs,
        EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='processing_runs' AND column_name='schedule_event') AS schedule_event,
        EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='processing_runs' AND column_name='retry_of_run_id') AS retry_of_run_id,
        EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='processing_runs' AND column_name='retry_at') AS retry_at,
        to_regclass('public.processing_results') AS processing_results,
        to_regclass('public.processing_data') AS processing_data,
+       to_regclass('public.task_questions') AS task_questions,
        to_regclass('public.collection_changes') AS collection_changes,
+       to_regclass('public.collection_runs') AS collection_runs,
+       to_regclass('public.collection_change_clock') AS collection_change_clock,
+       to_regclass('public.collection_priority_receipts') AS collection_priority_receipts,
+       to_regclass('public.platform_adapters') AS platform_adapters,
        to_regclass('public.task_mcp_connections') AS task_mcp_connections,
        to_regclass('public.data_tables') AS data_tables,
+       to_regclass('public.data_table_revision_floors') AS data_table_revision_floors,
        to_regclass('public.topics') AS topics,
        to_regclass('public.topic_tasks') AS topic_tasks,
        to_regclass('public.topic_research_tasks') AS topic_research_tasks,
@@ -125,12 +196,14 @@ export async function bootstrap(config: {
        to_regclass('public.data_changes') AS data_changes,
        to_regclass('public.data_change_clock') AS data_change_clock`,
     );
-    for (const [name, value] of Object.entries(schema.rows[0] ?? {}))
-      if (!value)
-        throw new Error(
-          `DATABASE_SCHEMA_MISSING: missing ${name}; apply apps/server/schema.sql with \`npm run db:schema\``,
-        );
-    const store = createCollectionStore(db);
+    config.signal?.throwIfAborted();
+    const lifecycle = applicationLifecycle(storageReadiness(schema.rows[0] ?? {}));
+    services.push(() => lifecycle.close());
+    const applications = await openApplications(db, config.applicationPreset, lifecycle);
+    const accountsEnabled = () => applications.enabled('accounts');
+    const store = createCollectionStore(
+      db, accountsEnabled, collectionRetry(applications, () => policies, config.signal),
+    );
     const secretStore = createSecretStore(db, {
       apiToken: config.apiToken,
       secretKey: config.secretsKey,
@@ -142,21 +215,32 @@ export async function bootstrap(config: {
     const privateNetworkAllowlist = () =>
       getPrivateNetworkAllowlist(settingsStore);
     const authStore = createAuthStore(db, {
+      hasSources: Boolean(schema.rows[0].sources),
       apiToken: config.apiToken,
       secretKey: config.secretsKey,
     });
     const mcpStore = createMcpStore(db);
-    const conversations = createConversationStore(db);
-    await conversations.interruptRepairs();
-    await conversations.interruptChats();
     const locks = createLockManager();
     const assetsDir = config.assetsDir ?? join(process.cwd(), 'data', 'assets');
     await mkdir(assetsDir, { recursive: true });
+    config.signal?.throwIfAborted();
     const mediaVolume = createMediaVolume(probeMediaVolume(assetsDir));
-    const assetStore = createFileAssetStore(assetsDir, mediaVolume.write);
+    const assetStore = journalAssetWrites(
+      createFileAssetStore(assetsDir, mediaVolume.write),
+      db,
+    );
+    await assetStore.recover(config.signal);
+    config.signal?.throwIfAborted();
+    const preserveReferences = preserveAssetReferences(assetStore);
+    const conversations = createConversationStore(db, preserveReferences, () => applications.enabled('repair'));
+    config.signal?.throwIfAborted();
+    await conversations.interruptChats();
+    config.signal?.throwIfAborted();
     const sourceStorage = createSourceStorage(store, assetStore, mediaVolume);
+    resources.push(() => sourceStorage.close());
     let reportMediaBusy = () => false;
     const retention = createRetention({
+      enabled: () => applications.enabled('collection'),
       db,
       store,
       assets: assetStore,
@@ -164,6 +248,7 @@ export async function bootstrap(config: {
       invalidate: sourceStorage.invalidate,
       mediaBusy: () => reportMediaBusy(),
     });
+    services.push(() => retention.close());
     const temporaryAssets = createTemporaryAssetStore(assetsDir, {
       write: mediaVolume.write,
     });
@@ -171,24 +256,35 @@ export async function bootstrap(config: {
       contentAddressed: true,
       write: mediaVolume.write,
     });
-    // Existing flat files remain valid by content ID. Rebuild their per-source
-    // memberships from saved references before source deletion is available.
-    for (const {
-      sourceId,
-      assetId,
-    } of await store.listSourceAssetReferences()) {
-      if (!(await assetStore.hasSourceAsset(sourceId, assetId)))
-        await assetStore.claim(sourceId, assetId);
-    }
+    await Promise.all([
+      temporaryAssets.recover(config.signal),
+      reportPreviewAssets.recover(config.signal),
+    ]);
+    config.signal?.throwIfAborted();
+    let temporaryWork: Promise<unknown> | undefined;
     const temporaryCleanup = setInterval(() => {
-      void temporaryAssets.cleanup();
-      void reportPreviewAssets.cleanup();
+      temporaryWork ??= Promise.allSettled([
+        temporaryAssets.cleanup(),
+        reportPreviewAssets.cleanup(),
+      ])
+        .then((results) => {
+          if (results.some((result) => result.status === 'rejected'))
+            console.error('Temporary media cleanup failed');
+        })
+        .finally(() => {
+          temporaryWork = undefined;
+        });
     }, 60_000);
     temporaryCleanup.unref?.();
+    services.push(async () => {
+      clearInterval(temporaryCleanup);
+      await temporaryWork;
+    });
     const resolve = config.doh
       ? createDohResolver(config.doh)
       : createProxyResolver(proxyResolvers);
     const browserRuntime = createBrowserRuntime({
+      egressUrl: config.browserEgressUrl,
       privateNetworkAllowlist,
       cdpUrl: config.browserCdpUrl,
       cdpHeaders: config.browserCdpToken
@@ -198,12 +294,12 @@ export async function bootstrap(config: {
       executable: config.browserExecutable,
       storageDir: join(process.cwd(), 'data', 'browser'),
       stealth: config.browserStealth,
-      egressUrl: config.browserEgressUrl,
       idleMs: config.browserIdleMs,
       debug: config.browserDebug,
       headless: config.browserHeadless ?? true,
       resolve,
     });
+    resources.push(() => browserRuntime.close());
     const jars = new Map<string, ReturnType<typeof createCookieJar>>();
     const jarFor = (id: string) => {
       const existing = jars.get(id);
@@ -221,25 +317,33 @@ export async function bootstrap(config: {
         (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
       resolve,
     });
+    const standard = process.env.OMNI_EXECUTION_MODE === 'standard';
+    const plan = hostPlan(standard, !!config.lowMemory);
+    const collectionConcurrency = plan.collections;
     const collectionRuntime = createNodeRuntime({
+      lane: 'collection',
       root: process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'),
       image: process.env.RUNTIME_IMAGE,
       installConnect: nativeConnect,
-      maxConcurrent: MAX_SOURCE_RUNS,
+      maxConcurrent: collectionConcurrency,
+      sharedSlots: config.lowMemory || standard ? { active: 0 } : undefined,
     });
     const workflowRuntime = createNodeRuntime({
+      lane: 'workflow',
       root: join(
         process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'),
         'processing',
       ),
       image: process.env.RUNTIME_IMAGE,
       installConnect: nativeConnect,
-      maxConcurrent: 4,
+      maxConcurrent: plan.workflows,
+      sharedSlots: config.lowMemory || standard ? { active: 0 } : undefined,
     });
     // Auth events can await computations while collectors/tasks hold their own
     // guests. Independent bounded capacity keeps that dependency from waiting
     // on the same occupied pool; all executions retain the existing sandbox.
     const authEventRuntime = createNodeRuntime({
+      lane: 'auxiliary',
       root: join(
         process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'),
         'auth-events',
@@ -249,6 +353,7 @@ export async function bootstrap(config: {
       maxConcurrent: 1,
     });
     const authComputationRuntime = createNodeRuntime({
+      lane: 'computation',
       root: join(
         process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'),
         'auth-computations',
@@ -257,7 +362,29 @@ export async function bootstrap(config: {
       installConnect: nativeConnect,
       maxConcurrent: 1,
     });
-    const authService = createAuthService({
+    // A workflow may hold the last processing slot while waiting for inference.
+    // Adapter transforms own independent capacity and never inherit connectors.
+    const modelRuntime = createNodeRuntime({
+      lane: 'auxiliary',
+      root: join(process.env.RUNTIME_DATA_DIR ?? join(process.cwd(), 'data/runtime'), 'model-adapters'),
+      image: process.env.RUNTIME_IMAGE,
+      maxConcurrent: plan.modelAdapters,
+      sharedSlots: { active: 0 },
+    });
+    const policies = createPolicies(settingsStore,modelRuntime.execute, id=>installedPolicy(db,id));
+    const accounts = lifecycle.service('accounts',()=>createAuthService({
+      enabled: accountsEnabled,
+      exchange: async (input,signal) => {
+        if (!accountsEnabled()) throw new CollectionError('APPLICATION_DISABLED');
+        // The caller already occupies the auth-event lane.
+        const decide = await policies.snapshot('accounts-exchange',authComputationRuntime.execute);
+        return decide(input, signal);
+      },
+      renewal: async (input, signal) => {
+        if (!accountsEnabled()) throw new CollectionError('APPLICATION_DISABLED');
+        const decide = await policies.snapshot('accounts-renewal');
+        return decide(input, signal);
+      },
       execute: authEventRuntime.execute,
       executeComputation: authComputationRuntime.execute,
       privateNetworkAllowlist,
@@ -269,11 +396,14 @@ export async function bootstrap(config: {
       publicBaseUrl,
       resolve,
       ...(config.proxyUrl ? { proxy: config.proxyUrl } : {}),
-    });
+      proxyProvider: async () =>
+        (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
+    }), service=>service.suspend());
     const engine = createCollectorEngine({
       execute: collectionRuntime.execute,
       clearWorkspace: collectionRuntime.clearWorkspace,
-      removeSourceAssets: assetStore.deleteSource,
+      listSourceAssetIds: assetStore.listSourceAssetIds,
+      claimReportAssets: sourceStorage.claimReportAssets,
       async removeUnusedItemAssets(sourceId, ids) {
         if (!(await retention.clean(sourceId, ids)))
           throw new Error('ITEM_MEDIA_CLEANUP_FAILED');
@@ -300,21 +430,12 @@ export async function bootstrap(config: {
         }),
       store,
       capabilities: async (source, helpers) => {
-        if (source.auth) {
-          if (!source.auth.connectionId)
-            throw new Error('AUTH_CONNECTION_REQUIRED');
-          const connection = await authStore.getConnection(
-            source.auth.connectionId,
-          );
-          if (!connection) throw new Error('AUTH_NOT_FOUND');
-          if (connection.driverKey !== source.auth.driverKey)
-            throw new Error('AUTH_DRIVER_MISMATCH');
-        }
+        const secrets = await sourceCredentials(source, {accountsEnabled,authStore,get authService(){return accounts.get();},secretStore});
         const jarKey = source.id ?? `preview:${source.url}`;
         const globalProxy =
           (await settingsStore.get('proxy_url')) ?? config.proxyUrl;
         if (source.useProxy && !globalProxy)
-          throw new Error('PROXY_NOT_CONFIGURED');
+          throw new CollectionError('PROXY_NOT_CONFIGURED');
         if (source.useProxy && globalProxy) parseProxyUrl(globalProxy);
         const proxyUrl = source.useProxy ? globalProxy : undefined;
         const request = createHttpBroker(
@@ -337,67 +458,41 @@ export async function bootstrap(config: {
           request,
           assets: helpers.preview ? reportPreviewAssets : assetStore,
           log: helpers.log,
+          onSecret: helpers.protectSecret,
           browserRuntime,
           browserProvider: source.browserProvider ?? undefined,
           onCleanup: helpers.onCleanup,
-          secrets: async (name, destination, lookup) => {
-            let managed: string | undefined;
-            if (source.auth?.connectionId) {
-              try {
-                managed = await authService.resolveCredential(
-                  source.auth.connectionId,
-                  name,
-                  destination,
-                  lookup?.format,
-                );
-              } catch (error) {
-                if (
-                  error instanceof CollectionError &&
-                  error.code === 'SECRET_NOT_FOUND'
-                ) {
-                  if (lookup?.optional) return undefined;
-                  throw new SdkError('SOURCE_AUTH_REQUIRED');
-                }
-                throw error;
-              }
-            }
-            return (
-              managed ??
-              (source.id ? secretStore.get(source.id, name, destination) : undefined)
-            );
-          },
+          secrets,
         });
       },
     });
-    await engine.initialize();
-    const aiUsage = createAiUsageService(db);
+    const aiUsage = createAiUsageService(db, applications);
     await aiUsage.recover();
+    config.signal?.throwIfAborted();
     const llmClient = createLlmClient();
+    const researchStore = createResearchStore(db);
     const llmSettings = createLlmSettings(
       settingsStore,
       llmClient,
       async () => (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
       aiUsage,
+      schema.rows[0].research_tasks ? researchStore.modelProfileInUse : undefined,
+      modelRuntime.execute,
+      () => applications.enabled('models'),
+      applications.modelDefault,
     );
-    const taskStore = createTaskStore(db);
-    const articleTranslations = createArticleTranslations({
-      db,
-      settings: settingsStore,
-      getTask: taskStore.get,
-      modelReady: async () => {
-        const model = await llmSettings.get();
-        return Boolean(model.enabled && model.endpoint && model.model);
-      },
-    });
+    const taskStore = createTaskStore(db, config.lowMemory ? 500 : undefined, preserveReferences, () => applications.enabled('topics'));
+    const { articleTranslations, attachTranslations, canSchedule, collectionGate, guardDeletion } =
+      installTranslation({ applications, db, settingsStore, taskStore, llmSettings });
     const modelInfo = createModelInfoService({
       // The catalog host can be unreachable without the global proxy; read the
       // current setting per call so proxy changes take effect immediately.
       proxyProvider: async () =>
         (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
     });
-    // Warm the catalog right after startup so input-time matching is a pure
-    // in-memory lookup; failures retry lazily on later triggers.
-    void modelInfo.refreshIfStale().catch(() => {});
+    services.push(() => modelInfo.close());
+    // Model settings and Chat refresh the catalog on demand. Starting a
+    // deterministic collection instance should not contact a model directory.
     let platformTools: ReturnType<typeof createPlatformTools> | undefined;
     const networkDiagnose = createNetworkDiagnostics(async (useProxy) => {
       const proxy = useProxy
@@ -413,30 +508,18 @@ export async function bootstrap(config: {
         },
       );
     });
+    const promptsRoot = (name:import('./ai/guidance.ts').Scene) => installedPrompt(db,name);
     const repairStore = createRepairStore(db);
-    const repairService = createRepairService({
-      authReady: async (id) => {
-        const connection = await authService.connection(id);
-        return connection?.verification === 'verified';
-      },
-      tools: () => platformTools,
-      networkDiagnose,
-      engine,
-      store: repairStore,
-      settings: llmSettings,
-      settingsStore,
-      proxyProvider: async () =>
-        (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
-      llm: llmClient,
-      locks,
-      conversations,
-      onError: () => console.error('Automatic source repair failed'),
-    });
+    const repair = lifecycle.service('repair', () => createRepairHost({
+      applications, promptsRoot, policies, accountsEnabled, authService:accounts.get,
+      tools:()=>platformTools, networkDiagnose, engine, repairStore, llmSettings,
+      settingsStore, proxyUrl:config.proxyUrl, llmClient, locks, conversations,
+    }));
     const siteIcons = createSiteIcons(async (useProxy) => {
       const proxy = useProxy
         ? ((await settingsStore.get('proxy_url')) ?? config.proxyUrl)
         : undefined;
-      if (useProxy && !proxy) throw new Error('PROXY_NOT_CONFIGURED');
+      if (useProxy && !proxy) throw new CollectionError('PROXY_NOT_CONFIGURED');
       return createHttpBroker(
         { maxTextBytes: 512 * 1024, maxBinaryBytes: 256 * 1024 },
         {
@@ -445,63 +528,40 @@ export async function bootstrap(config: {
         },
       );
     });
-    const reports = createReportService({
-      db,
-      engine,
-      locks,
-      tokenBox: createSecretBox({
-        apiToken: config.apiToken,
-        secretKey: config.secretsKey,
-      }),
-      execute: collectionRuntime.execute,
-      capabilities: async (preview) => {
-        const proxy = (await settingsStore.get('proxy_url')) ?? config.proxyUrl;
-        const capabilities = createCollectorCapabilities({
-          assets: preview
-            ? reportPreviewAssets
-            : {
-                get: assetStore.get,
-                save: (input) =>
-                  assetStore.save({ ...input, reportOwned: true }),
-                saveStream: (input) =>
-                  assetStore.saveStream({ ...input, reportOwned: true }),
-              },
-          request: createHttpBroker(
-            { maxBinaryBytes: MAX_MEDIA_ASSET_BYTES, timeoutMs: 300_000 },
-            {
-              privateNetworkAllowlist,
-              resolve,
-              ...(proxy ? { proxy } : {}),
-            },
-          ),
-        });
-        return {
-          'assets.download': capabilities['assets.download'],
-          'assets.put': capabilities['assets.put'],
-        };
-      },
+    services.push(() => siteIcons.close());
+    const host = {
+      applications, policies, locks, privateNetworkAllowlist, resolve,
+      proxyProvider: async () => (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
+    };
+    const report = lifecycle.service('report', () => createReportHost({
+      ...host, db, engine,
+      tokenBox: createSecretBox({apiToken: config.apiToken, secretKey: config.secretsKey}),
+      execute:collectionRuntime.execute, reportPreviewAssets, assetStore,
+    }));
+    reportMediaBusy = () => report.peek()?.mediaBusy() ?? false;
+    const { reportEndpointExists } = installReport({
+      lifecycle, applications, reports:report.get, lowMemory: Boolean(config.lowMemory),
     });
-    reportMediaBusy = reports.mediaBusy;
-    await reports.recover();
-    const reportTimer = setInterval(() => {
-      void reports
-        .tick()
-        .catch(() => console.error('Report processing failed'));
-    }, 1000);
-    reportTimer.unref();
+    const { onFailure } = installRepair({
+      lifecycle, applications, conversations, repairStore, repairService:repair.get, llmSettings,
+    });
+    config.signal?.throwIfAborted();
     const sourceService = createSourceService({
-      reportEndpointExists: async (id) => Boolean(await reports.get(id)),
+      maxConcurrentRuns: collectionConcurrency,
+      reportEndpointExists,
       engine,
       locks,
-      repair: repairService,
+      onFailure,
       authStore,
-      collectIcon: siteIcons.collect,
-      attachTranslations: articleTranslations.attach,
+      accountsEnabled,
+      collectIcon: siteIcons.schedule,
+      attachTranslations,
       assets: assetStore,
       storage: sourceStorage,
       retention,
     });
     const browserService = createPlatformBrowserService({
+      applications,
       runtime: browserRuntime,
       proxyProvider: async () =>
         (await settingsStore.get('proxy_url')) ?? config.proxyUrl,
@@ -512,14 +572,15 @@ export async function bootstrap(config: {
         async get(sourceId, name) {
           const source = await store.getSource(sourceId);
           if (source?.auth) {
+            if (!accountsEnabled()) throw new CollectionError('APPLICATION_DISABLED');
             if (!source.auth.connectionId)
-              throw new Error('AUTH_CONNECTION_REQUIRED');
+              throw new CollectionError('AUTH_CONNECTION_REQUIRED');
             const connection = await authStore.getConnection(
               source.auth.connectionId,
             );
             if (!connection || connection.driverKey !== source.auth.driverKey)
-              throw new Error('AUTH_DRIVER_MISMATCH');
-            const value = await authService.resolveCredential(
+              throw new CollectionError('AUTH_DRIVER_MISMATCH');
+            const value = await accounts.get().resolveCredential(
               connection.id,
               name,
               source.url,
@@ -530,52 +591,19 @@ export async function bootstrap(config: {
         },
       },
     });
+    services.push(() => browserService.shutdown());
     const projectRoot = fileURLToPath(new URL('../../../', import.meta.url));
     const skillsRoot = join(projectRoot, 'skills', 'operator');
-    const promptsRoot = join(
-      projectRoot,
-      'apps',
-      'server',
-      'src',
-      'ai',
-      'prompts',
-    );
     const docsRoot = join(projectRoot, 'docs');
-    const tables = createTableService(db);
-    const researchService = createResearchService({
-      search: createResearchSearch({
-        settings: settingsStore,
-        mcp: {
-          tools: (id, signal) => taskMcp.tools(id, signal),
-          call: (...args) => taskMcp.call(...args),
-        },
-      }),
-      store: createResearchStore(db),
-      sources: sourceService,
-      tables,
-      llm: llmClient,
-      settings: llmSettings,
-      publicRequest: async (url, options, signal, useProxy = false) => {
-        const proxy = useProxy
-          ? ((await settingsStore.get('proxy_url')) ?? config.proxyUrl)
-          : undefined;
-        if (useProxy && !proxy)
-          throw new CollectionError('PROXY_NOT_CONFIGURED');
-        return createHttpBroker(
-          { maxRedirects: 3, maxTextBytes: 2 * 1024 * 1024, timeoutMs: 30_000 },
-          {
-            privateNetworkAllowlist,
-            resolve,
-            ...(proxy ? { proxy } : {}),
-          },
-        )(url, options, signal);
-      },
-      tools: () => platformTools,
-      cleanup: (clientId) => browserService.closeClient(clientId),
-      skillsRoot,
-      promptsRoot,
-    });
-    await researchService.recover();
+    const tables = createTableService(db, preserveReferences);
+    const adapters = createAdapterService(engine);
+    const research = lifecycle.service('research', () => createResearchHost({
+      ...host, taskMcp, store:researchStore, sources:sourceService, tables,
+      llm:llmClient, settings:llmSettings, settingsStore, tools:()=>platformTools,
+      cleanup:(clientId)=>browserService.closeClient(clientId),skillsRoot,promptsRoot,
+    }));
+    installResearch({ lifecycle, researchService:research.get });
+    config.signal?.throwIfAborted();
     const taskMcp = createTaskMcpService({
       db,
       box: createSecretBox({
@@ -590,12 +618,24 @@ export async function bootstrap(config: {
         },
       ),
     });
-    const topics = createTopicService(db);
+    const topics = createTopicService(db, applications);
     const feedback = createFeedbackService(db);
+    const taskQuestions = createTaskQuestionService(db, preserveReferences);
+    const workflowToolEnabled=(name:string)=>toolAvailable(applications,name)&&applications.workflowToolAvailable(name);
     const tasks = createTaskService({
+      settingsStore,
+      maxConcurrentRuns: standard?2:plan.workflows,
+      pruneIntervalMs: config.lowMemory ? 30_000 : undefined,
       store: taskStore,
-      canSchedule: articleTranslations.canSchedule,
-      collectionGate: articleTranslations.collectionGate,
+      applicationWorkflow:applications.workflow,
+      applicationTools:()=>applications.operations().workflow,
+      modelsEnabled: () => applications.enabled('models'),
+      accountsEnabled,
+      collectionEnabled: () => applications.enabled('collection'),
+      unavailableTools: () => taskPlatformTools.filter(name=>!workflowToolEnabled(name)),
+      canSchedule,
+      collectionGate,
+      guardDeletion,
       execute: workflowRuntime.execute,
       llm: llmClient,
       settings: llmSettings,
@@ -606,8 +646,51 @@ export async function bootstrap(config: {
       mcpCall: taskMcp.call,
       cleanup: (clientId) => browserService.closeClient(clientId),
     });
+    services.push(() => tasks.close());
     await tasks.recover();
+    config.signal?.throwIfAborted();
+    const updates = createApplicationUpdates(db, applications, settingsStore, policies);
+    const marketplace=createMarketplace({db,applications,tasks,adapters,topics,tables,auth:accounts.get,sources:sourceService,llmSettings,settingsStore,policies,directory:process.env.OMNI_MARKETPLACE_DIRECTORY || undefined});
     const mcpServices = {
+      marketplace,
+      promptsRoot,
+      updates,
+      applications,
+      policies,
+      executionStatus: async () => {
+        const host = await executionMemory();
+        const lanes = standard
+          ? Object.fromEntries(
+              await Promise.all(
+                Object.entries({
+                  collection: collectionRuntime,
+                  workflow: workflowRuntime,
+                  auxiliary: modelRuntime,
+                  computation: authComputationRuntime,
+                }).map(async ([lane, runtime]) => [
+                  lane,
+                  await runtime.status(),
+                ]),
+              ),
+            )
+          : undefined;
+        return {
+          plan,
+          host,
+          lanes,
+          collectionAllowance: collectionAllowance(plan.collections, host),
+          processRssBytes: process.memoryUsage.rss(),
+          scope: standard
+            ? 'server and individual executor cgroups'
+            : 'host namespace, guest inclusion depends on deployment',
+          excludes: ['database', 'web', 'external services', 'host OS'],
+        };
+      },
+      operationExecutor: modelRuntime.execute,
+      modelCacheSecret: config.secretsKey || config.apiToken,
+      localEmbedding: config.localEmbedding
+        ? createLocalEmbedding()
+        : undefined,
       networkDiagnose,
       articleTranslations,
       taskRequest: createHttpBroker(
@@ -644,22 +727,30 @@ export async function bootstrap(config: {
       tables,
       topics,
       feedback,
+      taskQuestions,
       tasks,
       taskMcp,
       engine,
       sources: sourceService,
-      auth: authService,
+      adapters,
+      get auth() {
+        if (!accountsEnabled()) throw new CollectionError('APPLICATION_DISABLED');
+        return accounts.get();
+      },
       authStore,
       conversations,
       mcp: mcpStore,
       secrets: secretStore,
-      reports,
+      get reports(){ return applications.enabled('report') ? report.get() : undefined; },
       settings: settingsStore,
       llmSettings,
       llm: llmClient,
       aiUsage,
-      repair: repairService,
-      research: researchService,
+      get repair(){
+        if (!applications.enabled('repair')) throw new CollectionError('APPLICATION_DISABLED');
+        return repair.get();
+      },
+      get research(){ return applications.enabled('research') ? research.get() : undefined; },
       assets: assetStore,
       temporaryAssets,
       previewAssets: reportPreviewAssets,
@@ -674,10 +765,12 @@ export async function bootstrap(config: {
     const toolHost = createPlatformTools(mcpServices);
     platformTools = toolHost;
     const agentService = createUiAgentService({
+      applications,
       settings: llmSettings,
       settingsStore,
       modelInfo,
       conversations,
+      taskQuestions,
       tools: toolHost,
       skillsRoot,
       promptsRoot,
@@ -687,33 +780,45 @@ export async function bootstrap(config: {
       tools: toolHost,
       mcp: mcpStore,
       apiToken: config.apiToken,
-      onError: (error) => console.error('MCP request failed', error),
+      onError: () => console.error('MCP request failed'),
     });
-    const server = createApiServer(
+    services.push(() => mcpHttp.close());
+    installCollection({
+      lifecycle, applications, store, engine, signal: config.signal,
+      collectionConcurrency, scheduledAllowance, sourceService, retention,
+      stopping: () => Boolean(stopping),
+    });
+    await lifecycle.prepareAll(applications, config.signal);
+    const server = createApiServer({
       engine,
-      config.apiToken,
-      (error) => console.error('API request failed', error),
-      assetStore,
+      apiToken: config.apiToken,
+      onError: () => console.error('API request failed'),
+      assets: assetStore,
       secretStore,
       settingsStore,
-      config.proxyUrl,
+      envProxyUrl: config.proxyUrl,
       llmSettings,
-      repairService,
+      repairService:repair.get,
       modelInfo,
-      {
+      dependencies: {
+        marketplace,
+        updates,
+        applications,
         articleTranslations,
         aiUsage,
+        operationTools:toolHost,
         components: () => componentCatalog(mcpServices),
         tables,
         topics,
         tasks,
         taskMcp,
-        research: researchService,
+        get research(){ return mcpServices.research; },
         sourceIcon: siteIcons.get,
         authSiteIcon: createAuthSiteIconResolver(authStore, siteIcons),
-        reports,
+        get reports(){ return mcpServices.reports; },
         sources: sourceService,
-        auth: authService,
+        adapters,
+        get auth(){ return mcpServices.auth; },
         authStore,
         browser: browserService,
         temporaryAssets,
@@ -725,84 +830,41 @@ export async function bootstrap(config: {
         mcpHttp,
         publicBaseUrl,
       },
-    );
+    });
+    services.push(() => server.shutdown());
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(config.port, config.host, resolve);
+      server.listen(config.port, config.host, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
     });
-    const scheduler = startScheduler(
-      { listDue: sourceService.listDue, runSource: sourceService.run },
-      {
-        concurrency: MAX_SOURCE_RUNS,
-        onError: () => console.error('Scheduled collection could not start'),
-      },
-    );
+    config.signal?.throwIfAborted();
+    await lifecycle.activateAll(applications, config.signal);
+    let nextReconciliation = 0;
     const taskTimer = setInterval(() => {
+      const now = Date.now();
+      const readyOnly = now < nextReconciliation;
+      if (!readyOnly) nextReconciliation = now + 30_000;
       void tasks
-        .tick()
+        .tick(readyOnly)
         .catch(() =>
           console.error('Scheduled processing task could not start'),
         );
-    }, 5000);
+    }, 1000);
     taskTimer.unref();
-    let repairCleanup: Promise<void> | undefined;
-    const pruneRepairs = () => {
-      repairCleanup ??= llmSettings
-        .get()
-        .then(async ({ repairRetentionDays }) => {
-          await repairStore.pruneAutomatic(repairRetentionDays);
-          repairService.pruneExpiredSnapshots(repairRetentionDays);
-        })
-        .catch(() =>
-          console.error('Automatic repair retention could not complete'),
-        )
-        .finally(() => {
-          repairCleanup = undefined;
-        });
-    };
-    pruneRepairs();
-    const repairRetentionTimer = setInterval(pruneRepairs, 4 * 60 * 60 * 1000);
-    repairRetentionTimer.unref();
-    const retentionTimer = setInterval(() => {
-      void retention
-        .tick()
-        .catch(() => console.error('Storage retention could not complete'));
-    }, 60_000);
-    retentionTimer.unref();
-    const researchTimer = setInterval(() => {
-      void researchService
-        .tick()
-        .catch(() => console.error('Scheduled discovery could not start'));
-    }, 30_000);
-    researchTimer.unref?.();
-    return {
-      async close() {
-        const closed = new Promise<void>((resolve) =>
-          server.close(() => resolve()),
-        );
-        await repairService.close();
-        await scheduler.stop();
-        clearInterval(retentionTimer);
-        clearInterval(repairRetentionTimer);
-        await repairCleanup;
-        await retention.close();
-        clearInterval(taskTimer);
-        await tasks.close();
-        clearInterval(reportTimer);
-        await reports.close();
-        clearInterval(researchTimer);
-        await researchService.close();
-        await authService.close();
-        clearInterval(temporaryCleanup);
-        await mcpHttp.close();
-        await closed;
-        await sourceStorage.close();
-        await browserRuntime.close();
-        await db.close();
-      },
-    };
+    services.push(() => clearInterval(taskTimer));
+    return { close, address: server.address() };
   } catch (error) {
-    await db.close();
+    let cleanupFailure: unknown;
+    await close().catch((failure) => {
+      cleanupFailure = failure;
+      console.error('Startup cleanup failed');
+    });
+    if (config.signal?.aborted) {
+      if (cleanupFailure) throw cleanupFailure;
+      throw config.signal.reason;
+    }
     throw error;
   }
 }

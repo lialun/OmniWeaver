@@ -59,6 +59,16 @@ export const sourceInputSchema = z
         'Browser for this polling source. Select obscura or chrome to pin browser sessions, or use null to clear the selection.',
       ),
     enabled: z.boolean().default(false),
+    scheduleGroup: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .nullable()
+      .optional()
+      .describe(
+        'Polling sources always use a stagger group. On creation, omit to assign a group by website hostname. Set a name to share an upstream request budget explicitly, or null to return to automatic assignment.',
+      ),
     retentionDays: z
       .number()
       .int()
@@ -121,6 +131,7 @@ export const sourceInputSchema = z
           code: '',
           intervalSeconds: 0,
           browserProvider: null,
+          scheduleGroup: null,
         }
       : source,
   );
@@ -201,6 +212,8 @@ export interface RetentionSettings {
 }
 export interface RetentionPreview {
   token: string;
+  /** Effective expiry period captured for this confirmation token. Zero keeps all data. */
+  effectiveDays: number;
   sourceCount: number;
   itemCount: number;
   protectedCount: number;
@@ -221,6 +234,16 @@ export interface ItemDeletionPreview {
   contentHash: string;
   mediaBytes: number;
   protected: boolean;
+}
+
+export type SourceCatalogEntry = Omit<
+  SourceSummary,
+  'itemCount' | 'recentItemCount'
+>;
+export interface SourceMetrics {
+  id: string;
+  itemCount: number;
+  recentItemCount: number;
 }
 
 export interface SourceSummary extends Omit<Source, 'code' | 'codeHash'> {

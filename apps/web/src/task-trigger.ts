@@ -19,6 +19,7 @@ interface TriggerConfiguration {
   enabled: boolean;
   intervalSeconds?: number;
   onSchedule?: CalendarSchedule;
+  onSourceFailure?:{sourceIds:string[]};
   onCollection?: { onlyNew?: boolean; contentKinds: string[] };
   onTable?: { tableId: string; operations?: string[] };
 }
@@ -28,6 +29,11 @@ export function taskTrigger(task: TriggerConfiguration, tableTitle?: string) {
   const automation = !task.enabled
     ? tr('自动运行未启用', 'Automatic runs off')
     : tr('自动运行已启用', 'Automatic runs on');
+  if(task.onSourceFailure) return {
+    title:tr('采集失败后','After a collection failure'),
+    detail:task.onSourceFailure.sourceIds.length?task.onSourceFailure.sourceIds.length+tr(' 个数据源',' sources'):tr('全部数据源','All sources'),
+    automation,
+  };
   if (task.onCollection)
     return {
       title: task.onCollection.onlyNew

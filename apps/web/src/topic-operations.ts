@@ -6,9 +6,14 @@ import {
 } from './workflow-projection';
 import type { WorkflowSummary } from './workflow-map';
 import { WorkflowMap } from './workflow-map';
-import type { SourceSummary } from '@omniweaver/collector-engine/contracts';
+import type {
+  SourceCatalogEntry,
+  SourceSummary,
+} from '@omniweaver/collector-engine/contracts';
 import { activeLanguage } from './i18n';
 
+type OperationalSource = SourceCatalogEntry &
+  Partial<Pick<SourceSummary, 'itemCount' | 'recentItemCount'>>;
 const tr = (zh: string, en: string) => (activeLanguage() === 'en' ? en : zh);
 const esc = (value: unknown) =>
   String(value ?? '').replace(
@@ -53,6 +58,7 @@ const sourceHost = (url: string) => {
 };
 export interface TopicWorkflow {
   id: string;
+  revision?: number;
   name: string;
   description?: string;
   dataFlow?: WorkflowSummary['dataFlow'];
@@ -91,18 +97,43 @@ type Discovery = {
 };
 type Table = { id: string; title: string; publisherTaskId?: string };
 export type OperationPanel =
-  'overview' | 'inputs' | 'discovery' | 'flows' | 'runs' | 'publish';
+  'inputs' | 'discovery' | 'flows' | 'runs' | 'publish';
 
 /** Topic operations describe saved bindings and observed states, without inferring dynamic code behavior. */
 export class TopicOperations {
   private request = 0;
+  private map?: WorkflowMap;
   private sourceQuery = '';
   private sourceStatus = 'all';
   private topicId = '';
+  private sourcePage = 0;
+  private flowMode: 'map' | 'list' = 'map';
+  private metrics = new Map<string, { itemCount: number; at: number }>();
+  private metricRound = 0;
+  private metricTimer?: ReturnType<typeof setTimeout>;
+  private activityQuery = '';
+  private activityKind = 'all';
+  private activityStatus = 'all';
+  private activityPage = 0;
+  private signature = '';
   constructor(
     private api: <T>(path: string) => Promise<T>,
     private openWorkflow: (id: string, runId?: string) => void,
+    private enabled?: (id: string) => boolean,
   ) {}
+
+  refresh() {
+    this.signature = '';
+    this.metrics.clear();
+  }
+
+  invalidate() {
+    this.request++;
+    this.metricRound++;
+    clearTimeout(this.metricTimer);
+    this.map?.destroy();
+    this.map = undefined;
+  }
 
   async render(
     root: HTMLElement,
@@ -117,15 +148,20 @@ export class TopicOperations {
       this.sourceStatus = 'all';
     }
     const request = ++this.request;
-    root.innerHTML = `<p class="topic-loading" role="status">${tr('正在读取专题配置与运行状态…', 'Loading topic configuration and activity…')}</p>`;
+    clearTimeout(this.metricTimer);
+    this.metricRound++;
+    if (!root.hasAttribute('data-loaded'))
+      root.innerHTML = `<p class="topic-loading" role="status">${tr('正在读取专题配置与运行状态…', 'Loading topic configuration and activity…')}</p>`;
+    const collection = this.enabled?.('collection') !== false;
+    const research = this.enabled?.('research') !== false;
     const responses = await Promise.allSettled([
-      ['overview', 'inputs', 'runs'].includes(panel)
-        ? this.api<{ sources: SourceSummary[] }>('/overview')
-        : Promise.resolve({ sources: [] as SourceSummary[] }),
-      ['overview', 'discovery', 'runs'].includes(panel)
+      collection && ['inputs', 'runs', 'flows'].includes(panel)
+        ? this.api<{ sources: OperationalSource[] }>('/sources/catalog')
+        : Promise.resolve({ sources: [] as OperationalSource[] }),
+      research && ['discovery', 'runs'].includes(panel)
         ? this.api<{ items: Discovery[] }>('/research/tasks')
         : Promise.resolve({ items: [] as Discovery[] }),
-      ['overview', 'inputs', 'runs', 'publish'].includes(panel)
+      panel !== 'discovery'
         ? this.api<{ items: Table[] }>('/tables')
         : Promise.resolve({ items: [] as Table[] }),
     ]);
@@ -143,6 +179,9 @@ export class TopicOperations {
         ? discoveryResult.value.items
         : undefined;
     const tablesResult = responses[2];
+    const tablesAvailable =
+      tablesResult.status === 'fulfilled' &&
+      Array.isArray(tablesResult.value.items);
     const tables =
       tablesResult.status === 'fulfilled' &&
       Array.isArray(tablesResult.value.items)
@@ -185,8 +224,7 @@ export class TopicOperations {
     const selected = (sources ?? []).filter((source) =>
       sourceIds.has(source.id),
     );
-    const bindings = workflows.filter((task) => task.onTable);
-    const linked =
+    const linked = !research ? [] :
       topic.researchTasks ??
       (
         topic.researchTaskIds ??
@@ -220,34 +258,28 @@ export class TopicOperations {
         )
         .join('');
     const empty = (text: string) =>
-      `<div class="topic-operation-empty"><p>${text}</p><button class="button secondary" data-topic-edit>${tr('编辑关联', 'Edit connections')}</button></div>`;
+      `<div class="topic-operation-empty"><p>${text}</p><button class="button secondary" data-topic-adjust>${tr('调整关联', 'Adjust connections')}</button></div>`;
     const errors =
       (!sources &&
-        (panel === 'overview' || panel === 'inputs' || panel === 'runs')) ||
+        (panel === 'inputs' || panel === 'runs')) ||
       (!discoveries &&
-        (panel === 'overview' || panel === 'discovery' || panel === 'runs'));
+        (panel === 'discovery' || panel === 'runs')) ||
+      (!tablesAvailable && ['inputs', 'runs', 'publish'].includes(panel));
     const notice = errors
       ? `<div class="topic-operation-notice" role="alert">${tr('部分状态暂时无法读取，已保留专题中声明的关联。', 'Some status information is unavailable. Saved connections are still shown.')}<button class="text-button" data-topic-refresh>${tr('重试', 'Retry')}</button></div>`
       : '';
+    const addSource = collection
+      ? `<button type="button" class="button primary" data-topic-adjust="add-source">${tr('添加来源', 'Add source')} <span aria-hidden="true">↗</span></button>`
+      : '';
     const heading = (name: string, detail: string) =>
-      `<div class="topic-operation-heading"><div><h2>${name}</h2><p>${detail}</p></div><button class="button secondary" data-topic-refresh>${tr('刷新状态', 'Refresh')}</button></div>`;
+      `<div class="topic-operation-heading"><div><h2>${name}</h2><p>${detail}</p></div><div class="topic-section-actions">${panel === 'inputs' ? `${addSource}<button type="button" class="button secondary" data-topic-adjust="connections">${tr('调整关联', 'Adjust connections')}</button>` : panel === 'discovery' ? `<button type="button" class="button primary" data-topic-adjust="add-discovery">${tr('添加发现任务', 'Add discovery task')} <span aria-hidden="true">↗</span></button>` : panel === 'runs' ? `<button type="button" class="button secondary" data-topic-adjust="inspect-runs">${tr('检查更新', 'Check updates')} <span aria-hidden="true">↗</span></button>` : ''}<button class="button secondary" data-topic-refresh>${tr('刷新状态', 'Refresh')}</button></div></div>`;
     let body = '';
-    if (panel === 'overview') {
-      const scope = all
-        ? tr('全部来源', 'All sources')
-        : collecting.length
-          ? number(explicit.size) + tr(' 个来源', ' sources')
-          : bindings.length
-            ? tr('数据表输入', 'Table inputs')
-            : tr('尚未连接输入', 'No inputs connected');
-      body = `${heading(tr('这个专题如何更新', 'How this topic updates'), tr('来源负责采集，工作流负责整理，内容视图展示处理结果。', 'Sources collect, workflows process, and views present the results.'))}
-        <div class="topic-process-map" aria-label="${tr('专题内容链路', 'Topic content flow')}"><button data-topic-panel="inputs"><span>${tr('数据来源', 'Data sources')}</span><strong>${scope}</strong><small>${bindings.length ? number(bindings.length) + tr(' 个数据表订阅', ' table subscriptions') : tr('查看输入范围与采集状态', 'Input scope and collection status')}</small></button><span class="topic-process-connector" aria-hidden="true">→</span><button data-topic-panel="flows"><span>${tr('整理与分析', 'Processing')}</span><strong>${workflows.length} ${tr('个工作流', 'workflows')}</strong><small>${tr('查看触发条件与处理步骤', 'Triggers and processing steps')}</small></button><span class="topic-process-connector" aria-hidden="true">→</span><button data-topic-panel="results"><span>${tr('内容呈现', 'Content views')}</span><strong>${topic.views.length} ${tr('个展示视图', 'views')}</strong><small>${esc(topic.views.map((view) => view.title).join('、')) || tr('尚未配置', 'Not configured')}</small></button></div>
-        <div class="topic-overview-grid"><section><h3>${tr('来源发现', 'Source discovery')}</h3><p>${linked.length ? tr('已关联 ', 'Connected to ') + linked.length + tr(' 个发现任务，独立寻找和评估新来源。', ' discovery tasks that find and assess new sources independently.') : tr('尚未关联发现任务，当前来源可独立采集。', 'No discovery tasks are linked. Existing sources can collect independently.')}</p><button class="text-button" data-topic-panel="discovery">${tr('查看来源发现', 'View discovery')}</button></section><section><h3>${tr('运行情况', 'Activity')}</h3><p>${tr('查看采集、发现和工作流的最近运行证据。单次失败不停止自动运行。', 'Inspect recent runs. A failed run does not stop automation.')}</p><button class="text-button" data-topic-panel="runs">${tr('查看运行记录', 'View activity')}</button></section></div>
-        ${topic.objective ? `<section class="topic-goal"><h3>${tr('关注目标', 'Topic goal')}</h3><p>${esc(topic.objective)}</p></section>` : ''}`;
-    } else if (panel === 'inputs') {
+    if (panel === 'inputs') {
       body = heading(
         tr('数据来源', 'Data sources'),
-        all
+        !collection
+          ? tr('此处显示工作流的数据表输入。','This section shows table inputs for linked workflows.')
+          : all
           ? tr(
               '关联工作流订阅全部来源；实际收录范围由各工作流的整理规则决定。',
               'Linked workflows subscribe to all sources. Their processing rules determine which content appears.',
@@ -257,33 +289,47 @@ export class TopicOperations {
               'Collection sources and table inputs declared by the linked workflows.',
             ),
       );
-      if (collecting.length)
-        body += `<div class="topic-input-scope">${collecting.map((task) => `<div><button class="topic-object-link" data-topic-workflow="${esc(task.id)}">${esc(task.name)}</button>${!workflows.some((own) => own.id === task.id) ? `<small>${tr('专题外上游', 'External upstream')}</small>` : ''}<span>${task.onCollection!.sourceIds.length ? tr('指定来源', 'Selected sources') : tr('全部来源', 'All sources')} · ${task.onCollection!.contentKinds.map((kind) => (({ document: tr('文档', 'Documents'), message: tr('消息', 'Messages'), record: tr('记录', 'Records') }) as Record<string, string>)[kind] ?? esc(kind)).join('、')}</span></div>`).join('')}</div>`;
-      body += selected.length
-        ? `<div class="topic-source-tools"><label class="search"><input type="search" data-topic-source-search aria-label="${tr('搜索本专题来源', 'Search topic sources')}" placeholder="${tr('搜索名称或地址', 'Search name or URL')}" value="${esc(this.sourceQuery)}"></label><select data-topic-source-status aria-label="${tr('来源状态', 'Source status')}">${[
-            ['all', tr('全部状态', 'All statuses')],
-            ['failed', tr('采集异常', 'Failed')],
-            ['paused', tr('已暂停', 'Paused')],
-            ['running', tr('采集中', 'Collecting')],
-          ]
-            .map(
-              ([value, label]) =>
-                `<option value="${value}"${this.sourceStatus === value ? ' selected' : ''}>${label}</option>`,
-            )
-            .join(
-              '',
-            )}</select><span data-topic-source-count></span></div><div class="topic-source-table"><div class="topic-source-table-head"><span>${tr('来源', 'Source')}</span><span>${tr('采集状态', 'Collection')}</span><span>${tr('内容数量', 'Items')}</span><span>${tr('最近采集', 'Latest collection')}</span></div><div data-topic-source-rows></div></div>`
-        : collecting.length && !sources
-          ? `<p>${tr('来源状态暂未加载。', 'Source status is unavailable.')}</p>`
-          : collecting.length
-            ? `<p>${all ? tr('平台当前还没有数据源。', 'No sources have been added to the platform yet.') : tr('已声明来源目前未出现在来源索引中。', 'Declared sources are currently missing from the source index.')}</p>`
-            : `<p class="topic-operation-empty">${tr('关联工作流未声明直接采集输入。请查看数据表输入或编辑关联。', 'Linked workflows declare no direct collection inputs. Check table inputs or edit connections.')}</p>`;
+      if (collection && collecting.length) {
+        // Keep explicit disclosure choice through refreshed metadata; compact first
+        // entry gives the source directory priority over upstream explanations.
+        const manager = root.closest('.topic-management');
+        const scopeOpen =
+          root.querySelector<HTMLDetailsElement>(
+            '.topic-input-scope-disclosure',
+          )?.open ??
+          ((manager?.clientWidth ?? innerWidth) > 700 &&
+            (manager?.clientHeight ?? innerHeight) > 540);
+        body += `<details class="topic-input-scope-disclosure"${scopeOpen ? ' open' : ''}><summary data-topic-input-scope>${tr('工作流的采集范围', 'Workflow collection scope')} (${collecting.length})</summary><div class="topic-input-scope">${collecting.map((task) => `<div><button class="topic-object-link" data-topic-workflow="${esc(task.id)}">${esc(task.name)}</button>${!workflows.some((own) => own.id === task.id) ? `<small>${tr('专题外上游', 'External upstream')}</small>` : ''}<span>${task.onCollection!.sourceIds.length ? tr('指定来源', 'Selected sources') : tr('全部来源', 'All sources')} · ${task.onCollection!.contentKinds.map((kind) => (({ document: tr('文档', 'Documents'), message: tr('消息', 'Messages'), record: tr('记录', 'Records') }) as Record<string, string>)[kind] ?? esc(kind)).join('、')}</span></div>`).join('')}</div></details>`;
+      }
+      if (collection) body +=
+        !tablesAvailable && !selected.length
+          ? `<p class="topic-operation-empty">${tr('数据表关联暂时无法读取，无法确认全部来源范围。请重试。', 'Table connections are unavailable, so the complete source scope cannot be confirmed. Retry to recover.')}</p>`
+          : selected.length
+            ? `<div class="topic-source-tools"><label class="search"><input type="search" data-topic-source-search aria-label="${tr('搜索本专题来源', 'Search topic sources')}" placeholder="${tr('搜索名称或地址', 'Search name or URL')}" value="${esc(this.sourceQuery)}"></label><select data-topic-source-status aria-label="${tr('来源状态', 'Source status')}">${[
+                ['all', tr('全部状态', 'All statuses')],
+                ['failed', tr('采集异常', 'Failed')],
+                ['paused', tr('已暂停', 'Paused')],
+                ['running', tr('采集中', 'Collecting')],
+              ]
+                .map(
+                  ([value, label]) =>
+                    `<option value="${value}"${this.sourceStatus === value ? ' selected' : ''}>${label}</option>`,
+                )
+                .join(
+                  '',
+                )}</select><span data-topic-source-count></span></div><div class="topic-source-table"><div class="topic-source-table-head"><span>${tr('来源', 'Source')}</span><span>${tr('采集状态', 'Collection')}</span><span>${tr('内容数量', 'Items')}</span><span>${tr('最近采集', 'Latest collection')}</span></div><div data-topic-source-rows></div></div><div class="topic-list-pagination"><button type="button" class="button secondary" data-topic-source-prev>${tr('上一页', 'Previous')}</button><span data-topic-source-range role="status"></span><button type="button" class="button secondary" data-topic-source-next>${tr('下一页', 'Next')}</button><button type="button" class="text-button" data-topic-metrics-retry hidden>${tr('重试数量', 'Retry counts')}</button></div>`
+            : collecting.length && !sources
+              ? `<p>${tr('来源状态暂未加载。', 'Source status is unavailable.')}</p>`
+              : collecting.length
+                ? `<p>${all ? tr('平台当前还没有数据源。', 'No sources have been added to the platform yet.') : tr('已声明来源目前未出现在来源索引中。', 'Declared sources are currently missing from the source index.')}</p>`
+                : `<p class="topic-operation-empty">${tr('关联工作流未声明直接采集输入。请查看数据表输入或编辑关联。', 'Linked workflows declare no direct collection inputs. Check table inputs or edit connections.')}</p>`;
+      if (!collection && collecting.length)
+        body += `<p class="topic-operation-empty">${tr('采集应用未启用，已保留来源关联。','Collection is inactive. Source links are preserved.')}</p>`;
       const tableInputs = workflows.flatMap((task) =>
         workflowInputs(task).map((id) => ({ task, id })),
       );
       if (tableInputs.length)
         body += `<section class="topic-input-tables"><h3>${tr('数据表输入', 'Table inputs')}</h3>${tableInputs.map(({ task, id }) => `<div class="topic-row"><div><strong>${esc(title(id))}</strong><p>${esc(task.onTable?.tableId === id ? tr('变化触发', 'On change') : tr('读取已保存的数据', 'Reads saved data'))} · ${esc(task.name)}</p></div><button class="button secondary" data-topic-workflow="${esc(task.id)}">${tr('查看工作流', 'Open workflow')}</button></div>`).join('')}</section>`;
-      body += `<div class="topic-operation-footer"><button class="button secondary" data-topic-edit>${tr('编辑关联', 'Edit connections')}</button></div>`;
     } else if (panel === 'discovery') {
       body =
         heading(
@@ -303,32 +349,43 @@ export class TopicOperations {
             ));
     } else if (panel === 'flows') {
       body = workflows.length
-        ? '<div class="workflow-map" data-topic-flow-map></div>'
-        : empty(
-            tr(
-              '这个专题尚未关联工作流。',
-              'No workflows are connected to this topic.',
-            ),
-          );
+        ? `<div class="topic-flow-toolbar" data-flow-overlay><div class="topic-flow-mode" role="group" aria-label="${tr('工作流显示方式', 'Workflow presentation')}"><button type="button" data-topic-flow-mode="map" aria-pressed="${this.flowMode === 'map'}">${tr('关系图', 'Map')}</button><button type="button" data-topic-flow-mode="list" aria-pressed="${this.flowMode === 'list'}">${tr('流程列表', 'Workflow list')}</button></div></div><div class="workflow-map" data-topic-flow-map ${this.flowMode === 'map' ? '' : 'hidden'}></div><div data-topic-flow-list ${this.flowMode === 'list' ? '' : 'hidden'}>${flowRows()}</div>`
+        : `<div class="topic-operation-empty"><h2>${tr('还没有关联工作流', 'No workflows connected yet')}</h2><p>${tr('告诉 AI 希望怎样整理信息，先检查可复用流程，再把输入、结果与更新方式连接起来。', 'Tell AI how information should be organized. Reuse existing workflows where appropriate and connect inputs, useful results and updates.')}</p></div>`;
     } else if (panel === 'runs') {
       body =
         heading(
           tr('最近运行', 'Latest activity'),
           tr(
-            '按关联对象展示最近一次运行，进入对应对象可查看完整历史。',
-            'Latest run for each connected object. Open an object for its full history.',
+            '每个关联对象的最近一次运行；进入详情可查看完整历史。',
+            'Latest run per connected object. Open a record for its complete history.',
           ),
         ) +
-        `<h3 class="topic-operation-group">${tr('工作流', 'Workflows')}</h3>` +
-        (workflows.length
-          ? flowRows(true)
-          : `<p>${tr('尚未关联工作流。', 'No workflows connected.')}</p>`);
-      if (linked.length)
-        body +=
-          `<h3 class="topic-operation-group">${tr('来源发现', 'Source discovery')}</h3>` +
-          discoveryRows();
-      if (selected.length)
-        body += `<h3 class="topic-operation-group">${tr('采集', 'Collection')}</h3>${selected.map((source) => `<article class="topic-flow-row"><div class="topic-operation-main"><button class="topic-object-link" data-topic-source="${esc(source.id)}"${source.lastRun?.id ? ` data-topic-source-run="${esc(source.lastRun.id)}"` : ''}>${esc(source.name)}</button></div><span class="topic-state">${status(source.lastRun?.status)}</span><span class="topic-operation-time">${time(source.lastRun?.startedAt)}</span><button class="button secondary" data-topic-source="${esc(source.id)}"${source.lastRun?.id ? ` data-topic-source-run="${esc(source.lastRun.id)}"` : ''}>${tr('查看记录', 'View run')}</button></article>`).join('')}`;
+        `<div class="topic-activity-tools"><input type="search" data-topic-activity-search aria-label="${tr('查找运行记录', 'Find activity')}" placeholder="${tr('查找来源或流程…', 'Find a source or workflow…')}" value="${esc(this.activityQuery)}"><select data-topic-activity-kind aria-label="${tr('运行类型', 'Activity type')}">${[
+          ['all', tr('全部类型', 'All types')],
+          ['workflow', tr('工作流', 'Workflow')],
+          ...(research ? [['discovery', tr('来源发现', 'Discovery')]] : []),
+          ...(collection ? [['source', tr('采集', 'Collection')]] : []),
+        ]
+          .map(
+            ([value, label]) =>
+              `<option value="${value}" ${this.activityKind === value ? 'selected' : ''}>${label}</option>`,
+          )
+          .join(
+            '',
+          )}</select><select data-topic-activity-status aria-label="${tr('运行结果', 'Activity outcome')}">${[
+          ['all', tr('全部结果', 'All outcomes')],
+          ['attention', tr('需要关注', 'Needs attention')],
+          ['succeeded', tr('已完成', 'Completed')],
+          ['running', tr('运行中', 'Running')],
+          ['idle', tr('尚未运行', 'Not run yet')],
+        ]
+          .map(
+            ([value, label]) =>
+              `<option value="${value}" ${this.activityStatus === value ? 'selected' : ''}>${label}</option>`,
+          )
+          .join(
+            '',
+          )}</select></div><div data-topic-activity-list></div><div class="topic-list-pagination"><button type="button" class="button secondary" data-topic-activity-prev>${tr('上一页', 'Previous')}</button><span data-topic-activity-range role="status"></span><button type="button" class="button secondary" data-topic-activity-next>${tr('下一页', 'Next')}</button></div>`;
     } else {
       body =
         heading(
@@ -341,11 +398,62 @@ export class TopicOperations {
         topic.views
           .map(
             (view) =>
-              `<div class="topic-row"><div><strong>${esc(view.title)}</strong><p>${esc(title(view.tableId))}</p></div><button class="button secondary" data-result-view="${esc(view.id)}">${tr('查看内容', 'Open content')}</button></div>`,
+              `<div class="topic-row"><div><strong>${esc(view.title)}</strong><p>${esc(title(view.tableId))}</p></div><button class="button secondary" data-topic-content-view="${esc(view.id)}">${tr('查看内容', 'Open content')}</button></div>`,
           )
           .join('') +
-        `<button class="button secondary" data-topic-edit>${tr('配置展示视图', 'Configure views')}</button>`;
+        `<button class="button secondary" data-topic-adjust>${tr('配置展示视图', 'Configure views')}</button>`;
     }
+    const topology = (task: TopicWorkflow) => [
+      task.id,
+      task.revision,
+      task.nodeCount,
+      task.name,
+      task.description,
+      task.enabled,
+      task.onCollection,
+      task.onTable,
+      task.onSchedule,
+      task.dataFlow,
+    ];
+    const signature =
+      panel === 'flows'
+        ? JSON.stringify([
+            [topic.id, topic.name, topic.views],
+            workflows.map(topology),
+            allWorkflows.map(topology),
+            sources?.map((source) => [source.id, source.name]),
+            tables,
+          ])
+        : JSON.stringify([
+            panel,
+            [topic.id, topic.researchTaskIds, topic.views],
+            workflows,
+            allWorkflows,
+            sources?.map(({ nextRunAt: _next, ...source }) => source),
+            discoveries,
+            tables,
+          ]);
+    if (root.hasAttribute('data-loaded') && signature === this.signature) {
+      if (panel === 'flows') await this.map?.refreshStatus();
+      return;
+    }
+    const selectedWorkflow = this.map?.selectedWorkflow;
+    this.map?.destroy();
+    this.map = undefined;
+    this.signature = signature;
+    const focus = document.activeElement;
+    const focusSelector =
+      focus instanceof HTMLElement && root.contains(focus)
+        ? [
+            'data-topic-source-search',
+            'data-topic-source-status',
+            'data-topic-input-scope',
+            'data-topic-activity-search',
+            'data-topic-activity-kind',
+            'data-topic-activity-status',
+          ].find((key) => focus.hasAttribute(key))
+        : undefined;
+    root.setAttribute('data-loaded', '');
     root.innerHTML =
       notice +
       (panel === 'discovery'
@@ -357,10 +465,142 @@ export class TopicOperations {
         {
           api: this.api,
           open: this.openWorkflow,
+          focus: selectedWorkflow,
           topic: { ...topic, taskIds: workflows.map((task) => task.id) },
         },
       );
+      this.map = map;
       void map.load();
+    }
+    if (panel === 'flows')
+      for (const button of root.querySelectorAll<HTMLButtonElement>(
+        '[data-topic-flow-mode]',
+      ))
+        button.onclick = () => {
+          this.flowMode = button.dataset.topicFlowMode as 'map' | 'list';
+          root.querySelector<HTMLElement>('[data-topic-flow-map]')!.hidden =
+            this.flowMode !== 'map';
+          root.querySelector<HTMLElement>('[data-topic-flow-list]')!.hidden =
+            this.flowMode !== 'list';
+          for (const option of root.querySelectorAll('[data-topic-flow-mode]'))
+            option.setAttribute(
+              'aria-pressed',
+              String(
+                (option as HTMLElement).dataset.topicFlowMode === this.flowMode,
+              ),
+            );
+        };
+    if (panel === 'runs') {
+      const entries = [
+        ...workflows.map((task) => ({
+          kind: 'workflow',
+          id: task.id,
+          name: task.name,
+          run: task.lastRun,
+          detail: flowInput(task),
+        })),
+        ...linkedDiscoveries.map((task) => ({
+          kind: 'discovery',
+          id: task.id,
+          name: task.name,
+          run: task.lastRun,
+          detail: task.enabled
+            ? tr('定时发现', 'Scheduled discovery')
+            : tr('手动发现', 'Manual discovery'),
+        })),
+        ...selected.map((source) => ({
+          kind: 'source',
+          id: source.id,
+          name: source.name,
+          run: source.lastRun,
+          detail: sourceHost(source.url),
+        })),
+      ].sort(
+        (a, b) =>
+          Date.parse(b.run?.startedAt ?? '1970-01-01') -
+            Date.parse(a.run?.startedAt ?? '1970-01-01') ||
+          a.name.localeCompare(b.name),
+      );
+      const render = () => {
+        const matching = entries.filter(
+          (entry) =>
+            (this.activityKind === 'all' || entry.kind === this.activityKind) &&
+            entry.name
+              .toLocaleLowerCase()
+              .includes(this.activityQuery.trim().toLocaleLowerCase()) &&
+            (this.activityStatus === 'all' ||
+              (this.activityStatus === 'attention'
+                ? ['failed', 'partial', 'interrupted'].includes(
+                    entry.run?.status ?? '',
+                  )
+                : this.activityStatus === 'idle'
+                  ? !entry.run
+                  : entry.run?.status === this.activityStatus)),
+        );
+        this.activityPage = Math.min(
+          this.activityPage,
+          Math.max(0, Math.ceil(matching.length / 50) - 1),
+        );
+        const start = this.activityPage * 50;
+        root.querySelector('[data-topic-activity-list]')!.innerHTML =
+          matching
+            .slice(start, start + 50)
+            .map((entry) => {
+              const runId =
+                entry.run && 'id' in entry.run
+                  ? String(entry.run.id)
+                  : undefined;
+              const attr =
+                entry.kind === 'source'
+                  ? `data-topic-source="${esc(entry.id)}"${runId ? ` data-topic-source-run="${esc(runId)}"` : ''}`
+                  : entry.kind === 'workflow'
+                    ? `data-topic-workflow="${esc(entry.id)}"${runId ? ` data-topic-run="${esc(runId)}"` : ''}`
+                    : `data-topic-discovery="${esc(entry.id)}"`;
+              return `<article class="topic-flow-row topic-activity-row"><div class="topic-operation-main"><span class="topic-activity-kind">${entry.kind === 'source' ? tr('采集', 'Collection') : entry.kind === 'workflow' ? tr('工作流', 'Workflow') : tr('来源发现', 'Discovery')}</span><button type="button" class="topic-object-link" ${attr}>${esc(entry.name)}</button><p>${esc(entry.detail)}</p></div><span class="topic-state ${['failed', 'partial', 'interrupted'].includes(entry.run?.status ?? '') ? 'warning' : ''}">${status(entry.run?.status)}</span><time class="topic-operation-time">${time(entry.run?.startedAt)}</time><button type="button" class="button secondary" ${attr}>${tr('查看记录', 'View run')}</button></article>`;
+            })
+            .join('') ||
+          `<p class="topic-operation-empty">${tr('没有匹配的运行记录。', 'No matching activity.')}</p>`;
+        root.querySelector('[data-topic-activity-range]')!.textContent =
+          matching.length
+            ? `${start + 1}–${Math.min(start + 50, matching.length)} / ${matching.length}`
+            : '0';
+        root.querySelector<HTMLButtonElement>(
+          '[data-topic-activity-prev]',
+        )!.disabled = this.activityPage === 0;
+        root.querySelector<HTMLButtonElement>(
+          '[data-topic-activity-next]',
+        )!.disabled = start + 50 >= matching.length;
+      };
+      root.querySelector<HTMLInputElement>(
+        '[data-topic-activity-search]',
+      )!.oninput = (event) => {
+        this.activityQuery = (event.target as HTMLInputElement).value;
+        this.activityPage = 0;
+        render();
+      };
+      for (const kind of ['kind', 'status'] as const)
+        root.querySelector<HTMLSelectElement>(
+          `[data-topic-activity-${kind}]`,
+        )!.onchange = (event) => {
+          if (kind === 'kind')
+            this.activityKind = (event.target as HTMLSelectElement).value;
+          else this.activityStatus = (event.target as HTMLSelectElement).value;
+          this.activityPage = 0;
+          render();
+        };
+      root.querySelector<HTMLButtonElement>(
+        '[data-topic-activity-prev]',
+      )!.onclick = () => {
+        this.activityPage--;
+        render();
+      };
+      root.querySelector<HTMLButtonElement>(
+        '[data-topic-activity-next]',
+      )!.onclick = () => {
+        this.activityPage++;
+        render();
+      };
+      render();
     }
     if (panel === 'inputs' && selected.length) {
       const search = root.querySelector<HTMLInputElement>(
@@ -387,8 +627,24 @@ export class TopicOperations {
         );
         root.querySelector('[data-topic-source-count]')!.textContent =
           `${number(filtered.length)} / ${number(selected.length)}`;
+        this.sourcePage = Math.min(
+          this.sourcePage,
+          Math.max(0, Math.ceil(filtered.length / 50) - 1),
+        );
+        const start = this.sourcePage * 50;
+        const visible = filtered.slice(start, start + 50);
+        root.querySelector('[data-topic-source-range]')!.textContent =
+          filtered.length
+            ? `${start + 1}–${Math.min(start + 50, filtered.length)} / ${filtered.length}`
+            : '0';
+        root.querySelector<HTMLButtonElement>(
+          '[data-topic-source-prev]',
+        )!.disabled = this.sourcePage === 0;
+        root.querySelector<HTMLButtonElement>(
+          '[data-topic-source-next]',
+        )!.disabled = start + 50 >= filtered.length;
         root.querySelector('[data-topic-source-rows]')!.innerHTML =
-          filtered
+          visible
             .map(
               (source) =>
                 `<button class="topic-source-row" data-topic-source="${esc(source.id)}"><span><strong>${esc(source.name)}</strong><small title="${esc(
@@ -400,20 +656,123 @@ export class TopicOperations {
                     )
                     .map((task) => task.name)
                     .join('、'),
-                )}">${esc(source.type.toUpperCase())} · ${esc(sourceHost(source.url))}</small></span><span class="topic-state ${['failed', 'interrupted'].includes(source.lastRun?.status ?? '') ? 'warning' : ''}">${source.running ? tr('采集中', 'Collecting') : !source.enabled ? tr('已暂停', 'Paused') : ['failed', 'interrupted'].includes(source.lastRun?.status ?? '') ? tr('采集异常', 'Failed') : tr('已启用', 'Enabled')}</span><span>${number(source.itemCount)}</span><span class="topic-operation-time">${time(source.lastRun?.startedAt)}</span></button>`,
+                )}">${esc(source.type.toUpperCase())} · ${esc(sourceHost(source.url))}</small></span><span class="topic-state ${['failed', 'interrupted'].includes(source.lastRun?.status ?? '') ? 'warning' : ''}">${source.running ? tr('采集中', 'Collecting') : !source.enabled ? tr('已暂停', 'Paused') : ['failed', 'interrupted'].includes(source.lastRun?.status ?? '') ? tr('采集异常', 'Failed') : tr('已启用', 'Enabled')}</span><span><span class="topic-mobile-label">${tr('内容数量：', 'Items: ')}</span><span data-source-item-count="${esc(source.id)}">${this.metrics.get(source.id)?.itemCount !== undefined ? number(this.metrics.get(source.id)!.itemCount) : source.itemCount !== undefined ? number(source.itemCount) : '…'}</span></span><span class="topic-operation-time"><span class="topic-mobile-label">${tr('最近采集：', 'Last collection: ')}</span>${time(source.lastRun?.startedAt)}</span></button>`,
             )
             .join('') ||
           `<p class="topic-operation-empty">${tr('没有匹配的来源。', 'No matching sources.')}</p>`;
       };
+      const fetchMetrics = () => {
+        clearTimeout(this.metricTimer);
+        const round = ++this.metricRound;
+        this.metricTimer = setTimeout(async () => {
+          const cells = [
+            ...root.querySelectorAll<HTMLElement>('[data-source-item-count]'),
+          ];
+          const ids = cells
+            .map((cell) => cell.dataset.sourceItemCount!)
+            .filter((id) => {
+              const value = this.metrics.get(id);
+              return (
+                !selected.find(
+                  (source) =>
+                    source.id === id && source.itemCount !== undefined,
+                ) &&
+                (!value || Date.now() - value.at > 20_000)
+              );
+            });
+          if (!ids.length) return;
+          try {
+            const { items } = await this.api<{
+              items: { id: string; itemCount: number }[];
+            }>('/sources/metrics?ids=' + ids.join(','));
+            if (
+              round !== this.metricRound ||
+              request !== this.request ||
+              !root.isConnected
+            )
+              return;
+            if (!Array.isArray(items)) throw Error('Unavailable');
+            for (const id of ids)
+              if (!items.some((item) => item.id === id)) {
+                const cell = root.querySelector<HTMLElement>(
+                  `[data-source-item-count="${CSS.escape(id)}"]`,
+                );
+                if (cell) cell.textContent = tr('暂不可用', 'Unavailable');
+              }
+            for (const item of items) {
+              this.metrics.set(item.id, {
+                itemCount: item.itemCount,
+                at: Date.now(),
+              });
+              const cell = root.querySelector<HTMLElement>(
+                `[data-source-item-count="${CSS.escape(item.id)}"]`,
+              );
+              if (cell) cell.textContent = number(item.itemCount);
+            }
+            root.querySelector<HTMLElement>(
+              '[data-topic-metrics-retry]',
+            )!.hidden = false;
+            root.querySelector<HTMLElement>(
+              '[data-topic-metrics-retry]',
+            )!.textContent = tr('更新数量', 'Refresh counts');
+          } catch {
+            if (
+              round !== this.metricRound ||
+              request !== this.request ||
+              !root.isConnected
+            )
+              return;
+            for (const cell of cells)
+              if (cell.textContent === '…')
+                cell.textContent = tr('暂不可用', 'Unavailable');
+            root.querySelector<HTMLElement>(
+              '[data-topic-metrics-retry]',
+            )!.hidden = false;
+          }
+        }, 120);
+      };
+      root.querySelector<HTMLButtonElement>(
+        '[data-topic-source-prev]',
+      )!.onclick = () => {
+        this.sourcePage--;
+        render();
+        fetchMetrics();
+      };
+      root.querySelector<HTMLButtonElement>(
+        '[data-topic-source-next]',
+      )!.onclick = () => {
+        this.sourcePage++;
+        render();
+        fetchMetrics();
+      };
+      root.querySelector<HTMLButtonElement>(
+        '[data-topic-metrics-retry]',
+      )!.onclick = () => {
+        this.metrics.clear();
+        fetchMetrics();
+      };
       search.addEventListener('input', () => {
         this.sourceQuery = search.value;
+        this.sourcePage = 0;
         render();
+        fetchMetrics();
       });
       filter.addEventListener('change', () => {
         this.sourceStatus = filter.value;
+        this.sourcePage = 0;
         render();
+        fetchMetrics();
       });
       render();
+      fetchMetrics();
     }
+    if (
+      focusSelector &&
+      !focus?.isConnected &&
+      document.activeElement === document.body
+    )
+      root
+        .querySelector<HTMLElement>(`[${focusSelector}]`)
+        ?.focus({ preventScroll: true });
   }
 }

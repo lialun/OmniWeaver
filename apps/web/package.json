@@ -2,6 +2,7 @@
   "name": "@omniweaver/web",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -19,7 +20,7 @@
     "@dagrejs/dagre": "^3.1.4",
     "@xyflow/react": "^13.0.3",
     "ai": "7.0.159",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "exceljs": "^4.4.0",
     "marked": "18.1.2",
     "react": "^19.3.1",

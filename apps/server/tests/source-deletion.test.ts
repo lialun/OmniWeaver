@@ -5,7 +5,6 @@ import type { AddressInfo } from 'node:net';
 import { createApiServer } from '../src/http/server.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createSourceService } from '../src/source/service.ts';
-import type { RepairService } from '../src/repair/service.ts';
 import { setup } from './helpers.ts';
 
 test('source deletion foreign-key checks have leading indexes throughout the cleanup path', async () => {
@@ -47,29 +46,22 @@ test('HTTP deletion clears thousands of historical runs and item events while pr
   const sources = createSourceService({
     engine: app.engine,
     locks: createLockManager(),
-    repair: {} as RepairService,
   });
   const token = 'test-only-token-not-for-real-deployment';
-  const server = createApiServer(
-    app.engine,
-    token,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    { sources } as Parameters<typeof createApiServer>[10],
-  );
+  const server = createApiServer({
+    engine: app.engine,
+    apiToken: token,
+    dependencies: { sources } as Parameters<
+      typeof createApiServer
+    >[0]['dependencies'],
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const request = (id: string, method = 'GET') =>
+  const request = (id: string, method = 'GET', revision?:string) =>
     fetch(`${origin}/api/sources/${id}`, {
       method,
-      headers: { authorization: `Bearer ${token}` },
+      headers: { authorization: `Bearer ${token}`, ...(revision && {'if-match':JSON.stringify(revision)}) },
     });
   try {
     const create = (name: string) =>
@@ -126,7 +118,7 @@ test('HTTP deletion clears thousands of historical runs and item events while pr
       ['00000000-0000-4000-8000-000000000002'],
     );
     assert.doesNotMatch(JSON.stringify(plan.rows), /Seq Scan/);
-    const response = await request(removed.id, 'DELETE');
+    const response = await request(removed.id, 'DELETE',removed.updatedAt);
     assert.equal(response.status, 200, await response.clone().text());
     assert.deepEqual(await response.json(), { deleted: true });
     assert.equal((await request(removed.id)).status, 404);

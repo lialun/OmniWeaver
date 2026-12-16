@@ -90,16 +90,48 @@ export const feed = (
   <item><guid>entry-2</guid><title>Second entry</title><link>https://example.com/2</link></item>
 </channel></rss>`;
 
+export async function testDatabase(directory?: string): Promise<Database> {
+  const adminUrl = process.env.OMNIWEAVER_POSTGRES_SMOKE_ADMIN;
+  if (adminUrl && !directory) {
+    const { connectPostgres } = await import('../src/persistence/postgres.ts');
+    const { randomUUID } = await import('node:crypto');
+    const admin = connectPostgres(adminUrl);
+    const name = 'lifecycle_' + randomUUID().replaceAll('-', '');
+    try { await admin.exec(`CREATE DATABASE ${name}`); } finally { await admin.close(); }
+    const url = new URL(adminUrl);
+    url.pathname = '/' + name;
+    const database = connectPostgres(url.href);
+    let closing: Promise<void> | undefined;
+    return {
+      ...database,
+      close() {
+        return (closing ??= (async () => {
+          await database.close();
+          const cleanup = connectPostgres(adminUrl);
+          try {
+            await cleanup.exec(`DROP DATABASE IF EXISTS ${name}`);
+          } finally {
+            await cleanup.close();
+          }
+        })());
+      },
+    };
+  }
+  return embeddedDatabase(directory);
+}
+
 export async function setup(
   options: {
+    database?: Database;
     directory?: string;
     requestText?: (url: string) => Promise<string>;
     request?: HttpRequester;
     browserRuntime?: BrowserRuntime;
     removeUnusedItemAssets?: EngineOptions['removeUnusedItemAssets'];
+    validateItem?: EngineOptions['validateItem'];
   } = {},
 ) {
-  const db = embeddedDatabase(options.directory);
+  const db = options.database ?? (await testDatabase(options.directory));
   await db.exec(
     await readFile(new URL('../schema.sql', import.meta.url), 'utf8'),
   );
@@ -113,6 +145,7 @@ export async function setup(
   const engine = createCollectorEngine({ execute: fixtureExecute,
     store,
     removeUnusedItemAssets: options.removeUnusedItemAssets,
+    validateItem: options.validateItem,
     capabilities: (source, helpers) =>
       createCollectorCapabilities({
         sourceId: source.id,
@@ -130,4 +163,11 @@ export async function setup(
   });
   await engine.initialize();
   return { db, store, engine, secretStore, settingsStore };
+}
+
+/** Standalone service tests have no installed catalog. Load the release as
+ * source text for the fixture executor. Production reads only installed PG rows. */
+export async function fixturePolicy(id:'topics-page'|'collection-catalog'|'collection-retry'|'accounts-exchange'|'accounts-renewal'|'report-retry'|'repair'|'repair-flow'|'research'|'research-flow'){
+  const {readBundled}=await import('../src/applications/packages.ts');
+  return (await readBundled(id==='topics-page'?'topics':id.startsWith('collection-')?'collection':id.startsWith('accounts-')?'accounts':id==='report-retry'?'report':id.startsWith('repair')?'repair':'research')).modules[id];
 }

@@ -12,3 +12,6 @@ RUN apk add --no-cache libstdc++ util-linux e2fsprogs curl zstd tar \
  && tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin \
  && rm /tmp/gvisor.tar.zstd /tmp/gvisor.tar.zstd.sha512
 RUN mkdir -p /etc/docker && printf '%s\n' '{"runtimes":{"runsc":{"path":"/usr/local/bin/runsc","runtimeArgs":["--platform=systrap","--host-uds=open"]}}}' > /etc/docker/daemon.json
+
+COPY host-cgroup.ts host-daemon.sh /usr/local/lib/omniweaver/
+COPY LICENSE /usr/local/share/licenses/omniweaver/LICENSE

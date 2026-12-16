@@ -2,6 +2,7 @@
 export interface TopicReadingContext {
   state(): URLSearchParams;
   navigate(state: URLSearchParams, replace?: boolean): void;
+  openOriginal?(id: string, trigger: HTMLElement, signal: AbortSignal): Promise<void>;
 }
 
 export interface TopicReadingSurface {

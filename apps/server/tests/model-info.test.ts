@@ -1,9 +1,74 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   createModelInfoService,
   type ModelInfoService,
 } from '../src/ai/llm/model-info.ts';
+
+test('catalog shutdown cancels and drains a refresh without later admission', async () => {
+  const entered = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const service = createModelInfoService({
+    fetchJson: async (_url, signal) => {
+      calls++;
+      signal!.addEventListener('abort', () => aborted.resolve(), {
+        once: true,
+      });
+      entered.resolve();
+      await release.promise;
+      return { data: [] };
+    },
+  });
+  const refresh = service.refreshIfStale();
+  await entered.promise;
+  let stopped = false;
+  const closing = service.close().then(() => {
+    stopped = true;
+  });
+  await aborted.promise;
+  assert.equal(stopped, false);
+  release.resolve();
+  await closing;
+  await refresh;
+  await service.refreshIfStale();
+  assert.equal(calls, 1);
+});
+
+test('the default catalog transport bounds decoded response data', async (t) => {
+  const body = JSON.stringify({
+    data: [],
+    padding: 'x'.repeat(9 * 1024 * 1024),
+  });
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const nativeFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (_input: unknown, init?: RequestInit) =>
+    nativeFetch(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/catalog`,
+      init,
+    ),
+  );
+  const service = createModelInfoService();
+  try {
+    assert.equal(await service.resolve('fixture'), undefined);
+    assert.equal(
+      service.status().fetchedAt,
+      undefined,
+      'oversized metadata must not become a cached catalog',
+    );
+  } finally {
+    await service.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 const catalog = {
   data: [
@@ -67,7 +132,11 @@ test('a catalog that only carries dated revisions still matches bare names', asy
     now: () => 1_000_000_000_000,
   });
   const dated = await info.resolve('deepseek-v4.1-flash');
-  assert.equal(dated?.matchedId, 'deepseek/deepseek-v4.1-flash-20260910', 'newest revision wins');
+  assert.equal(
+    dated?.matchedId,
+    'deepseek/deepseek-v4.1-flash-20260910',
+    'newest revision wins',
+  );
   assert.equal(dated?.contextTokens, 1048576);
 });
 

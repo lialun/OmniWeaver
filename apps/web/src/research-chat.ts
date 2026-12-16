@@ -102,7 +102,7 @@ function contentSamples(candidate: Candidate, extra: Sample[] = []) {
 }
 
 /** Only actual named tool outputs establish a research reference. Prose never does. */
-export function researchCardPlaceholders(parts: readonly unknown[]) {
+export function researchCardPlaceholders(parts: readonly unknown[], resultView: (name:unknown)=>string|undefined) {
   const refs = new Map<string, string>();
   for (const raw of parts) {
     const part = object(raw);
@@ -119,15 +119,8 @@ export function researchCardPlaceholders(parts: readonly unknown[]) {
       name === 'platform_tool_call'
         ? object(object(part.input)?.input)
         : object(part.input);
-    if (
-      ![
-        'research_tasks_save',
-        'research_tasks_get',
-        'research_tasks_run',
-        'research_runs_get',
-      ].includes(String(actual))
-    )
-      continue;
+    const view=resultView(actual);
+    if(view!=='discoverySaved' && view!=='discoveryTask' && view!=='discoveryRun')continue;
     let out = part.output;
     if (typeof out === 'string') {
       try {
@@ -140,14 +133,12 @@ export function researchCardPlaceholders(parts: readonly unknown[]) {
     if (!value || value.error || value.isError) continue;
     const task = object(value.task);
     const id =
-      actual === 'research_tasks_save'
+      view === 'discoverySaved'
         ? value.id
-        : actual === 'research_tasks_get'
+        : view === 'discoveryTask'
           ? (task?.id ?? (value.truncated === true ? args?.taskId : undefined))
           : value.taskId;
-    const runId = ['research_tasks_run', 'research_runs_get'].includes(
-      String(actual),
-    )
+    const runId = view === 'discoveryRun'
       ? value.id
       : undefined;
     if (typeof id === 'string' && uuid.test(id))

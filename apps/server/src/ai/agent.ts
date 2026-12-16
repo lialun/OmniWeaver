@@ -1,3 +1,5 @@
+import {z} from 'zod';
+import {discoveryTools, dispatchName, dispatchDescription, dispatchSchema, dispatchTarget} from './tools/dispatch.ts';
 import { usageScope } from './usage.ts';
 import { taskSelectionSchema, type TaskSelection } from '../tasks/contracts.ts';
 import { researchSelection, type ResearchSelection } from '../research/contracts.ts';
@@ -26,6 +28,7 @@ import {
   type UIMessage,
 } from 'ai';
 import { CollectionError } from '@omniweaver/collector-engine';
+import { textPrefix } from '@omniweaver/runtime';
 import type {
   CompactionRecord,
   ConversationStore,
@@ -35,6 +38,9 @@ import {
   type SettingsStore,
 } from '../persistence/settings.ts';
 import type { ModelInfo, ModelInfoService } from './llm/model-info.ts';
+import { chatServiceDescription } from './tools/services.ts';
+import { guardCatalogRead } from '../applications/catalog.ts';
+import {loadGuidance} from './guidance.ts';
 import { chatContext, readPrompt } from './context.ts';
 import { sessionModel } from './llm/provider.ts';
 import { isSerializedToolCall, toolProtocolRecovery } from './llm/tool-protocol.ts';
@@ -42,8 +48,9 @@ import type { LlmSettingsPrivate } from './llm/settings.ts';
 import type { LlmSettings } from './llm/settings.ts';
 import { redact } from './redaction.ts';
 import type { OmniToolRegistry } from './tools/index.ts';
-import { toolResourceUris } from './resources.ts';
+import { applicationReviewSummary, toolResourceUris } from './resources.ts';
 import { publicToolError } from './tools/common.ts';
+import type { TaskQuestionService } from '../tasks/questions.ts';
 
 /**
  * Budget layers (industry practice; see docs/development.ts):
@@ -163,7 +170,7 @@ function historyBudgetTokens(
   modelInfo: ModelInfo | undefined,
   systemPrompt: string,
 ): number {
-  const window = windowTokens || DEFAULT_WINDOW_TOKENS;
+  const window = windowTokens || modelInfo?.contextTokens || DEFAULT_WINDOW_TOKENS;
   const systemTokens = estimateTextTokens(systemPrompt);
   const outputReserve = modelInfo?.maxOutputTokens ?? 0;
   const usable =
@@ -175,17 +182,15 @@ function historyBudgetTokens(
 // subsequent steps. The shared router remains available for existing clients.
 const DIRECT_TOOLS = new Set([
   'platform_overview',
+  'platform_applications_list',
+  'platform_tools_find',
+  'platform_runtime',
+  'services_list',
   'platform_contract',
   'platform_tool_describe',
   'platform_errors',
   'skills_list',
   'skills_read',
-  'sources_summary',
-  'sources_list',
-  'sources_get',
-  'runs_list',
-  'items_list',
-  'auth_groups',
   'settings_get',
 ]);
 
@@ -203,6 +208,8 @@ export interface ChatMetadata {
 export type AgentUIMessage = UIMessage<ChatMetadata, { 'task-context': TaskSelection; 'research-context': ResearchSelection }>;
 
 export interface AgentInput {
+  /** Stable user-turn identity across transport loss. Also reserves a new conversation. */
+  turnId?: string;
   purpose?: 'topic';
   researchContext?: ResearchSelection;
   taskContext?: TaskSelection;
@@ -213,7 +220,7 @@ export interface AgentInput {
 }
 
 export interface UiAgentService {
-  chat(input: AgentInput): Promise<{
+  chat(input: AgentInput, signal?: AbortSignal): Promise<{
     conversationId: string;
     message: string;
     model: string;
@@ -295,7 +302,7 @@ function storedMessage(
   };
 }
 
-function boundedToolOutput(value: unknown, resources: string[] = []): unknown {
+function boundedToolOutput(name:string, value: unknown, resources: string[] = [], limit=MAX_TOOL_OUTPUT_CHARS): unknown {
   if (value === undefined) return value;
   // Stable key order: the SDK serializes tool outputs into wire text with
   // JSON.stringify. Object key order would drift when a stored UIMessage is
@@ -305,12 +312,13 @@ function boundedToolOutput(value: unknown, resources: string[] = []): unknown {
   try {
     const serialized = JSON.stringify(ordered);
     if (serialized === undefined) return value;
-    if (serialized.length <= MAX_TOOL_OUTPUT_CHARS) return ordered;
+    if (serialized.length <= limit) return ordered;
+    if (name === 'platform_applications_review') return applicationReviewSummary(ordered);
     return normalizeToolOutputKeys({
       ...toolReferences(ordered),
       truncated: true,
       originalChars: serialized.length,
-      preview: serialized.slice(0, MAX_TOOL_OUTPUT_CHARS),
+      preview: textPrefix(serialized, limit),
       resources,
       hint: resources.length ? 'Read the full content with platform_resources_read({uri,offset,limit}). Follow nextOffset.' : 'Tool output was capped. Use pagination or a narrower query.',
     });
@@ -323,7 +331,7 @@ function boundedToolOutput(value: unknown, resources: string[] = []): unknown {
 function toolReferences(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object') return {};
   const references: Record<string, string> = {};
-  for (const key of ['id', 'taskId', 'runId', 'sourceId', 'connectionId', 'flowId', 'repairId']) {
+  for (const key of ['id', 'taskId', 'runId', 'requestId', 'sourceId', 'connectionId', 'flowId', 'repairId']) {
     const reference = (value as Record<string, unknown>)[key];
     if (typeof reference === 'string' && /^[0-9a-f-]{36}$/i.test(reference)) references[key] = reference;
   }
@@ -372,36 +380,105 @@ function buildTools(
   registry: OmniToolRegistry,
   conversationId: string,
   messages: AgentUIMessage[],
+  userMessage: AgentUIMessage,
   operationId?: string,
+  compact=false,
 ) {
   const tools: ToolSet = {};
-  const available = new Set([...DIRECT_TOOLS, 'platform_tool_call']);
+  const available = new Set<string>([
+    ...(compact ? discoveryTools : DIRECT_TOOLS),
+    dispatchName,
+  ]);
+  // Offer at most one explicitly named instance tool. This only adds its
+  // contract to the model context. The registry still validates every call.
+  if (!compact) {
+    const request = userMessage.parts
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text)
+      .join(' ');
+    const entries=registry.entries();
+    for (const entry of entries) if (entry.direct) available.add(entry.name);
+    const matches = entries.filter(({ name, title, release }) =>
+      (name.startsWith('biz_') || Boolean(release)) &&
+      (request.includes(name) || (title.length >= 2 && request.includes(title))),
+    );
+    if (matches.length === 1) available.add(matches[0].name);
+  }
+  const replay=new Set<string>(discoveryTools);
   function exposeContract(name: string) {
+    if (compact) return;
+    // Offer the concrete follow-up schemas only after reading the catalog or
+    // the update plan. The registry still checks state, revision and approval.
+    if (name === 'platform_applications_list') {
+      available.add('platform_applications_change');
+      available.add('platform_applications_review');
+    }
+    if (name === 'platform_applications_review') {
+      available.add('platform_resources_read');
+      available.add('platform_applications_upgrade');
+    }
     if (!name.endsWith('_contract')) return;
     const group = registry.groups().find((group) => group.tools.includes(name));
     for (const member of group?.tools ?? []) available.add(member);
   }
-  for (const message of messages) for (const part of message.parts) {
-    if (!('state' in part) || part.state !== 'output-available' || !('input' in part)) continue;
-    const executed = part.type === 'tool-platform_tool_call'
-      ? (part.input as { name?: unknown })?.name
-      : part.type === 'dynamic-tool' ? part.toolName : part.type.slice('tool-'.length);
-    if (typeof executed === 'string') exposeContract(executed);
-    const name = part.type === 'tool-platform_tool_describe'
-      ? (part.input as { name?: unknown })?.name
-      : part.type === 'tool-platform_tool_call' && (part.input as { name?: unknown })?.name === 'platform_tool_describe'
-        ? (part.input as { input?: { name?: unknown } })?.input?.name : undefined;
-    if (typeof name === 'string') available.add(name);
-  }
+  for (const message of messages)
+    for (const part of message.parts) {
+      if (
+        !('state' in part) ||
+        part.state !== 'output-available' ||
+        !('input' in part)
+      )
+        continue;
+      const executed =
+        part.type === 'tool-platform_tool_call'
+          ? (part.input as { name?: unknown })?.name
+          : part.type === 'dynamic-tool'
+            ? part.toolName
+            : part.type.slice('tool-'.length);
+      if (typeof executed === 'string'){
+        exposeContract(executed);
+        if(part.type!=='tool-platform_tool_call')replay.add(executed);
+      }
+      const name =
+        part.type === 'tool-platform_tool_describe'
+          ? (part.input as { name?: unknown })?.name
+          : part.type === 'tool-platform_tool_call' &&
+              (part.input as { name?: unknown })?.name ===
+                'platform_tool_describe'
+            ? (part.input as { input?: { name?: unknown } })?.input?.name
+            : undefined;
+      if (!compact && typeof name === 'string') available.add(name);
+    }
   const imageCache = new Map<string, { data: string; mimeType: string }>();
   async function execute(name: string, input: unknown, signal?: AbortSignal) {
     try {
+      // The stored user ID survives retry. The workflow store checks the
+      // request per task and rejects reuse with different input or revision.
+      if ((name.startsWith('biz_') || name === 'services_call') &&
+          input && typeof input === 'object' && !Array.isArray(input) &&
+          !Object.hasOwn(input, 'requestId')) {
+        input = { ...input, requestId: userMessage.id };
+      }
       const result = await registry.call(name, input, { authInfo: { clientId: `chat:${conversationId}` }, aiOperationId: operationId, signal });
+      const priorSize=available.size;
       exposeContract(name);
-      if (name === 'platform_tool_describe' && result.value && typeof result.value === 'object' &&
-          'name' in result.value && typeof result.value.name === 'string')
-        available.add(result.value.name);
-      const value = boundedToolOutput(result.value, toolResourceUris(name, input, result.value));
+      if (!compact && result.value && typeof result.value === 'object') {
+        const described = name === 'platform_tool_describe'
+          ? result.value
+          : name === 'services_list' && 'item' in result.value
+            ? result.value.item
+            : undefined;
+        if (described && typeof described === 'object' && 'name' in described &&
+            typeof described.name === 'string') {
+          available.add(described.name);
+          // A workflow may have been published earlier in this same turn.
+          install([described.name]);
+        } else if (available.size!==priorSize) {
+          install([...available].filter((key) => !Object.hasOwn(tools, key)));
+        }
+      }
+      const resources=toolResourceUris(name,input,result.value);
+      const value=boundedToolOutput(name,result.value,resources,compact&&resources.length?2048:MAX_TOOL_OUTPUT_CHARS);
       if (result.content.length) {
         for (const image of result.content) imageCache.set(image.assetId, image);
         // Store managed references, not binary image copies in the transcript.
@@ -433,50 +510,48 @@ function buildTools(
     }
     return { type: 'content', value };
   }
-  for (const definition of registry.definitions()) {
-    const schema = { ...definition.inputSchema };
-    delete schema.$schema;
-    tools[definition.name] = tool({
-      description: definition.description,
-      inputSchema: jsonSchema(schema as JSONSchema7),
-      execute: (input, { abortSignal }) => execute(definition.name, input, abortSignal),
-      toModelOutput,
-    });
+  function install(names: string[]) {
+    for (const definition of registry.definitions(names)) {
+      const schema = { ...definition.inputSchema };
+      delete schema.$schema;
+      let description = definition.description;
+      let pinnedRelease: string | undefined;
+      if (definition.name.startsWith('biz_') && schema.properties && Array.isArray(schema.required)) {
+        const properties = { ...(schema.properties as Record<string, unknown>) };
+        // Bind the revision offered to the model. Never look up a newer
+        // one at execution time or replace an explicit stale revision.
+        const release = (properties.release as { const?: unknown })?.const;
+        if (typeof release === 'string') pinnedRelease = release;
+        delete properties.requestId;
+        schema.properties = properties;
+        schema.required = schema.required.filter(key => key !== 'requestId' && !(pinnedRelease && key === 'release'));
+        description = chatServiceDescription(description);
+      }
+      tools[definition.name] = tool({
+        description,
+        inputSchema: jsonSchema(schema as JSONSchema7),
+        execute: (input, { abortSignal }) => {
+          const args = pinnedRelease && input && typeof input === 'object' && !Array.isArray(input)
+            ? { release: pinnedRelease, ...input }
+            : input;
+          return execute(definition.name, args, abortSignal);
+        },
+        toModelOutput,
+      });
+    }
   }
-  tools.platform_tool_call = tool({
-    description:
-      'Invoke a platform tool that is not exposed directly. Discover names with platform_overview and read the input schema with platform_tool_describe first. Never invent a tool name.',
-    inputSchema: jsonSchema({
-      type: 'object',
-      properties: {
-        name: {
-          type: 'string',
-          description: 'Exact platform tool name.',
-        },
-        input: {
-          type: 'object',
-          description: 'Arguments matching that tool input schema.',
-          additionalProperties: true,
-        },
-      },
-      required: ['name', 'input'],
-      additionalProperties: false,
-    } as JSONSchema7),
+  // History needs its tool serializers, even for currently hidden tools.
+  // Avoid materializing the whole instance catalog on every turn.
+  install([...new Set([...available, ...replay])]);
+  const schema = z.toJSONSchema(dispatchSchema, { io: 'input' });
+  delete schema.$schema;
+  tools[dispatchName] = tool({
+    description: dispatchDescription,
+    inputSchema: jsonSchema(schema as JSONSchema7),
     toModelOutput,
     execute: async (input, { abortSignal }) => {
-      const value = input as { name?: unknown; input?: unknown };
-      if (typeof value.name !== 'string' || !value.name)
-        throw new Error('INVALID_ARGUMENT');
-      if (value.name === 'platform_tool_call')
-        throw new Error('TOOL_NOT_ALLOWED');
-      if (
-        value.input !== undefined &&
-        (!value.input ||
-          typeof value.input !== 'object' ||
-          Array.isArray(value.input))
-      )
-        throw new Error('INVALID_ARGUMENT');
-      return execute(value.name, value.input ?? {}, abortSignal);
+      const target = dispatchTarget(input);
+      return execute(target.name, target.input, abortSignal);
     },
   });
   return { tools, activeTools: () => [...available].filter((name) => Object.hasOwn(tools, name)) };
@@ -519,9 +594,21 @@ function createAgent(
     instructions: context.content,
     tools: prepared.tools,
     temperature: 0,
-    maxOutputTokens:
-      modelInfo?.maxOutputTokens &&
-      modelInfo.maxOutputTokens < DEFAULT_MAX_TOKENS
+    maxOutputTokens: context.compact
+      ? Math.min(
+          modelInfo?.maxOutputTokens || 2048,
+          2048,
+          Math.max(
+            128,
+            Math.floor(
+              (settings.contextTokens ||
+                modelInfo?.contextTokens ||
+                DEFAULT_WINDOW_TOKENS) / 5,
+            ),
+          ),
+        )
+      : modelInfo?.maxOutputTokens &&
+          modelInfo.maxOutputTokens < DEFAULT_MAX_TOKENS
         ? modelInfo.maxOutputTokens
         : DEFAULT_MAX_TOKENS,
     maxRetries: 2,
@@ -530,13 +617,18 @@ function createAgent(
     // malformed-stream regressions verify buffering and the one-retry bound.
     // Opt into buffered tool parts and one callback-requested retry: a broken
     // provider stream cannot execute partial calls or replay completed steps.
-    ...({ streamRetries: 0 } satisfies Pick<Parameters<typeof streamText>[0], 'streamRetries'>),
+    ...({ streamRetries: 0 } satisfies Pick<
+      Parameters<typeof streamText>[0],
+      'streamRetries'
+    >),
     toolCallConcurrency: 1,
     // The SDK default logs the raw error, whose request/response body carries
     // the full prompt. Only the classified safe message may reach the logs.
-    onError: streamErrorHandler as StreamTextOnErrorCallback & StreamTextOnErrorRetryCallback,
+    onError: streamErrorHandler as StreamTextOnErrorCallback &
+      StreamTextOnErrorRetryCallback,
     prepareStep: ({ steps }) => {
-      if (modelSettings.telemetry) modelSettings.telemetry.context.logicalCallId = randomUUID();
+      if (modelSettings.telemetry)
+        modelSettings.telemetry.context.logicalCallId = randomUUID();
       onModelFailure(undefined);
       return forcesFinalStep(steps)
         ? { activeTools: [], toolChoice: 'none' }
@@ -569,12 +661,14 @@ function createAgent(
 }
 
 export function createUiAgentService(options: {
+  applications?: import('../applications/catalog.ts').Applications;
   settings: LlmSettings;
   settingsStore: SettingsStore;
   conversations: ConversationStore;
+  taskQuestions?: TaskQuestionService;
   tools: OmniToolRegistry;
   skillsRoot: string;
-  promptsRoot?: string;
+  promptsRoot?: import('../ai/context.ts').PromptSource;
   /** Model metadata (context window etc.); unmatched models keep defaults. */
   modelInfo?: ModelInfoService;
 }): UiAgentService {
@@ -616,6 +710,7 @@ export function createUiAgentService(options: {
   async function history(
     conversationId: string,
     budget: number,
+    questionMessageId?: string,
   ): Promise<AgentUIMessage[]> {
     // Per-message token estimates computed once (pi-style single-pass
     // budgeting) and reused by trimming, replay accounting and compaction.
@@ -627,9 +722,7 @@ export function createUiAgentService(options: {
       const placeholderMessage: AgentUIMessage = {
         id: 'compaction-summary',
         role: 'user',
-        parts: [
-          { type: 'text', text: compactSummaryMessage(compaction) },
-        ],
+        parts: [{ type: 'text', text: compactSummaryMessage(compaction) }],
       };
       replay.push({
         message: placeholderMessage,
@@ -659,10 +752,17 @@ export function createUiAgentService(options: {
       while (boundary > 0 && replay[boundary].message.role !== 'user')
         boundary -= 1;
       start = boundary;
-    } else if (start < replay.length && replay[start].message.role !== 'user') {
+    } else if (
+      start < replay.length &&
+      replay[start].message.role !== 'user' &&
+      replay[start].message.id !== questionMessageId
+    ) {
       // Trimmed inside an exchange: move forward to the next user boundary.
       let boundary = start;
-      while (boundary < replay.length && replay[boundary].message.role !== 'user')
+      while (
+        boundary < replay.length &&
+        replay[boundary].message.role !== 'user'
+      )
         boundary += 1;
       if (boundary < replay.length) start = boundary;
       else {
@@ -676,7 +776,6 @@ export function createUiAgentService(options: {
     if (!replay.length) return [];
     return replay.slice(start).map((item) => item.message);
   }
-
 
   function compactSummaryMessage(compaction: CompactionRecord): string {
     // The placeholder is language-neutral: the summary was written in the
@@ -712,15 +811,13 @@ export function createUiAgentService(options: {
         chunks.push(
           `[tool ${toolPart.toolName ?? part.type.slice('tool-'.length)}${
             toolPart.input
-              ? ` ${JSON.stringify(toolPart.input).slice(0, 200)}`
+              ? ` ${textPrefix(JSON.stringify(toolPart.input), 200)}`
               : ''
-          }]${toolPart.state === 'output-available' ? `\n[executed result] ${JSON.stringify(toolReferences(output))} ${(JSON.stringify(toolPart.output) ?? 'null').slice(0, 4_000)}` : ''}`,
+          }]${toolPart.state === 'output-available' ? `\n[executed result] ${JSON.stringify(toolReferences(output))} ${textPrefix(JSON.stringify(toolPart.output) ?? 'null', 4_000)}` : ''}`,
         );
       }
     }
-    return chunks
-      .join('\n')
-      .slice(0, 12_000);
+    return textPrefix(chunks.join('\n'), 12_000);
   }
 
   function summaryInstruction(
@@ -744,12 +841,17 @@ export function createUiAgentService(options: {
       settings,
       keepTokens,
       announce = true,
+      signal,
+      beforeMessageId,
     }: {
       reason: 'manual' | 'auto' | 'recovery';
       settings: LlmSettingsPrivate;
       /** Verbatim recent tail preserved beside the summary. */
       keepTokens: number;
       announce?: boolean;
+      signal?: AbortSignal;
+      /** Leave an already admitted incoming turn outside automatic summaries. */
+      beforeMessageId?: string;
     },
   ): Promise<{ ok: boolean; receipt: string }> {
     const state = await getPlatformLanguage(options.settingsStore);
@@ -761,12 +863,19 @@ export function createUiAgentService(options: {
     // recent verbatim tail (manual /compact and context-overflow recovery
     // keep nothing — the operator asked for it / the provider rejected the
     // full request, so everything must fit).
-    const working = stored.items
-      .filter((item) => item.sequence > covered)
-      .map((item) => ({
-        message: item.message,
-        tokens: estimateMessageTokens(item.message),
-      }));
+    const boundary = beforeMessageId
+      ? stored.items.find((item) => item.message.id === beforeMessageId)
+          ?.sequence
+      : undefined;
+    const eligible = stored.items.filter(
+      (item) =>
+        item.sequence > covered &&
+        (boundary === undefined || item.sequence < boundary),
+    );
+    const working = eligible.map((item) => ({
+      message: item.message,
+      tokens: estimateMessageTokens(item.message),
+    }));
     let keepStart = working.length;
     if (keepTokens > 0) {
       let kept = 0;
@@ -788,121 +897,398 @@ export function createUiAgentService(options: {
       };
     const coveredSequence = Math.max(
       covered,
-      ...stored.items
-        .filter((item) => item.sequence > covered)
-        .slice(0, toSummarize.length)
-        .map((item) => item.sequence),
+      ...eligible.slice(0, toSummarize.length).map((item) => item.sequence),
     );
     const transcript = toSummarize
-      .map((working_item) => `[history] ${transcriptText(working_item.message)}`)
+      .map(
+        (working_item) => `[history] ${transcriptText(working_item.message)}`,
+      )
       .join('\n');
+    signal?.throwIfAborted();
     const raw = await generateText({
-      model: sessionModel({ ...settings, ...usageScope(settings, { module: 'chat', phase: 'compaction', conversationId, trigger: reason, logicalCallId: randomUUID() }) }, conversationId),
+      model: sessionModel(
+        {
+          ...settings,
+          ...usageScope(settings, {
+            module: 'chat',
+            phase: 'compaction',
+            conversationId,
+            trigger: reason,
+            logicalCallId: randomUUID(),
+          }),
+        },
+        conversationId,
+      ),
       messages: [
         {
           role: 'user',
-          content: `${summaryInstruction(english, priorSummary)}\n\n=== ${english
-            ? 'conversation history'
-            : '对话历史'} ===\n${transcript}`,
+          content: `${summaryInstruction(english, priorSummary)}\n\n=== ${
+            english ? 'conversation history' : '对话历史'
+          } ===\n${transcript}`,
         },
       ],
       temperature: 0,
-      abortSignal: AbortSignal.timeout(settings.timeoutSeconds * 1000),
+      abortSignal: signal
+        ? AbortSignal.any([
+            signal,
+            AbortSignal.timeout(settings.timeoutSeconds * 1000),
+          ])
+        : AbortSignal.timeout(settings.timeoutSeconds * 1000),
     });
     // The summary response bypasses request-cache bookkeeping on purpose
     // (single generate call); nothing else persists it.
+    if (
+      ['length', 'content-filter', 'tool-calls', 'error'].includes(
+        raw.finishReason,
+      )
+    )
+      throw new CollectionError(
+        'LLM_INCOMPLETE_RESPONSE',
+        '模型未返回完整摘要，请重试压缩。',
+      );
     const summaryText = String(
       redact(raw.text.trim(), [settings.apiKey ?? '']),
-    ).slice(0, 8_000);
-    if (!summaryText)
-      throw new CollectionError('LLM_INVALID_RESPONSE', '模型没有返回内容');
+    );
+    if (
+      !summaryText ||
+      summaryText.length > 8_000 ||
+      !summaryText.isWellFormed()
+    )
+      throw new CollectionError(
+        'LLM_INVALID_RESPONSE',
+        '模型摘要不符合保存要求，请重试压缩。',
+      );
     const record: CompactionRecord = {
       summary: summaryText,
       coveredSequence,
       model: settings.model,
       updatedAt: new Date().toISOString(),
     };
+    signal?.throwIfAborted();
     await options.conversations.setCompaction(conversationId, record);
     const receipt = compactText('receipt', {
-        explicit: state.explicit,
-        language: state.language,
-      });
-    if (announce) await options.conversations.append(conversationId, 'assistant', {
-      uiMessage: {
-        id: randomUUID(),
-        role: 'assistant',
-        parts: [{ type: 'text', text: receipt }],
-        metadata: { model: settings.model, status: 'completed', compaction: true },
-      } satisfies AgentUIMessage,
+      explicit: state.explicit,
+      language: state.language,
     });
+    if (announce)
+      await options.conversations.append(conversationId, 'assistant', {
+        uiMessage: {
+          id: randomUUID(),
+          role: 'assistant',
+          parts: [{ type: 'text', text: receipt }],
+          metadata: {
+            model: settings.model,
+            status: 'completed',
+            compaction: true,
+          },
+        } satisfies AgentUIMessage,
+      });
     return { ok: true, receipt };
   }
 
-  async function prepare(input: AgentInput) {
-    if (input.purpose !== undefined && input.purpose !== 'topic') throw new CollectionError('INVALID_ARGUMENT', '对话用途不合法');
-    const researchContext = input.researchContext === undefined ? undefined : researchSelection.safeParse(input.researchContext);
-    if (researchContext && !researchContext.success) throw new CollectionError('INVALID_ARGUMENT','来源反馈上下文不合法');
-    const savedConversation = input.conversationId ? await options.conversations.get(input.conversationId, 1, 0) : undefined;
-    if (input.conversationId && !savedConversation) throw new CollectionError('CONVERSATION_NOT_FOUND');
-    if (savedConversation?.kind === 'auto_repair') throw new CollectionError('INVALID_ARGUMENT','修复记录不能作为交互对话继续');
-    const purpose = input.purpose ?? savedConversation?.purpose;
-    const selection = input.taskContext === undefined
-      ? undefined
-      : taskSelectionSchema.safeParse(input.taskContext);
+  async function persistReceipt(
+    conversationId: string,
+    receipt: string,
+    metadata: ChatMetadata,
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
+    const messageId = randomUUID();
+    await options.conversations.upsert(
+      conversationId,
+      'assistant',
+      {
+        uiMessage: {
+          id: messageId,
+          role: 'assistant',
+          parts: [{ type: 'text', text: receipt }],
+          metadata,
+        } satisfies AgentUIMessage,
+      },
+      messageId,
+    );
+    return {
+      kind: 'receipt' as const,
+      conversationId,
+      receipt,
+      messageId,
+      model: metadata.model ?? '',
+    };
+  }
+
+  async function prepare(input: AgentInput, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      Array.isArray(input) ||
+      typeof input.message !== 'string' ||
+      !input.message.isWellFormed() ||
+      (input.retry !== undefined && typeof input.retry !== 'boolean')
+    )
+      throw new CollectionError('INVALID_ARGUMENT', '对话参数不合法');
+    if (options.applications && !options.applications.enabled('chat'))
+      throw new CollectionError('APPLICATION_DISABLED');
+    if (input.purpose !== undefined && input.purpose !== 'topic')
+      throw new CollectionError('INVALID_ARGUMENT', '对话用途不合法');
+    const researchContext =
+      input.researchContext === undefined
+        ? undefined
+        : researchSelection.safeParse(input.researchContext);
+    if (researchContext && !researchContext.success)
+      throw new CollectionError('INVALID_ARGUMENT', '来源反馈上下文不合法');
+    const selection =
+      input.taskContext === undefined
+        ? undefined
+        : taskSelectionSchema.safeParse(input.taskContext);
     if (selection && !selection.success)
       throw new CollectionError('INVALID_ARGUMENT', '任务上下文不合法');
     const message = input.message?.trim();
     if (!message || message.length > 32_000)
       throw new CollectionError('INVALID_ARGUMENT', '消息为空或过长');
-    const settings = await options.settings.getPrivate(undefined, { usages: ['chat'] });
-    if (!settings.endpoint || !settings.model)
-      throw new CollectionError('LLM_NOT_CONFIGURED', '请先配置 AI 模型');
-    const state = await getPlatformLanguage(options.settingsStore);
-    const modelInfo = options.modelInfo?.peek(settings.model);
-    void options.modelInfo?.refreshIfStale().catch(() => {});
-    const context = await chatContext(
-      options.skillsRoot,
-      options.promptsRoot,
-      state,
-    );
-    if (purpose === 'topic') {
-      context.content += '\n\n' + await readPrompt('topic',options.promptsRoot);
-      context.bytes = Buffer.byteLength(context.content);
-    }
-    // History budget: reserve system prompt, output and margin from the
-    // window. Always token-estimated; matched metadata or the
-    // industry-default window supplies the capacity.
-    const historyBudget = historyBudgetTokens(
-      settings.contextTokens,
-      modelInfo,
-      context.content,
-    );
-    let conversationId = input.conversationId;
-    if (!conversationId) {
-      const created = await options.conversations.create({
-        kind: 'internal_chat',
-        title: String(redact(message, [settings.apiKey ?? ''])).slice(0, 80),
-      });
-      conversationId = created.id;
-    }
-    if (active.has(conversationId))
+    const uuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (
+      (input.turnId !== undefined && !uuid.test(input.turnId)) ||
+      (input.conversationId !== undefined && !uuid.test(input.conversationId))
+    )
+      throw new CollectionError('INVALID_ARGUMENT', '对话请求标识不合法');
+    const turnId = input.turnId?.toLowerCase();
+    let conversationId = input.conversationId?.toLowerCase() ?? turnId;
+    if (conversationId && active.has(conversationId))
       throw new CollectionError('CONVERSATION_BUSY');
-    Object.assign(settings, usageScope(settings, { module: 'chat', phase: 'reply', operationId: randomUUID(), conversationId, trigger: input.retry ? 'retry' : 'manual' }));
-    active.add(conversationId);
+    let ownsLock = Boolean(conversationId);
+    if (conversationId) active.add(conversationId);
+    let started = false;
     try {
+      let savedConversation = conversationId
+        ? await options.conversations.get(conversationId, 1, 0)
+        : undefined;
+      if (input.conversationId && !savedConversation)
+        throw new CollectionError('CONVERSATION_NOT_FOUND');
+      if (savedConversation?.kind === 'auto_repair')
+        throw new CollectionError(
+          'INVALID_ARGUMENT',
+          '修复记录不能作为交互对话继续',
+        );
+      const purpose = input.purpose ?? savedConversation?.purpose;
       const compactCommand = message === '/compact';
-      // Compaction receipts must not change whether a failed turn is retryable.
-      let retryUser: AgentUIMessage | undefined;
-      if (input.retry && input.conversationId) {
-        const previous = (await storedHistory(conversationId)).items.map(item => item.message);
-        const last = previous.at(-1);
-        retryUser = previous.findLast(item => item.role === 'user');
-        if (!retryUser || !last || (last.role !== 'user' && last.metadata?.status !== 'failed' && last.metadata?.status !== 'aborted'))
-          throw new CollectionError('CONVERSATION_NOT_RETRYABLE');
+      const linkedQuestion = Boolean(
+        !compactCommand &&
+        savedConversation &&
+        conversationId &&
+        (await options.taskQuestions?.ownsConversation(conversationId)),
+      );
+      const settings = await options.settings
+        .getPrivate(undefined, { usages: ['chat'] })
+        .catch((error) => {
+          if (
+            linkedQuestion &&
+            error instanceof CollectionError &&
+            ['LLM_NOT_CONFIGURED', 'LLM_PROFILE_NOT_FOUND'].includes(error.code)
+          )
+            return undefined;
+          throw error;
+        });
+      if ((!settings?.endpoint || !settings.model) && !linkedQuestion)
+        throw new CollectionError('LLM_NOT_CONFIGURED', '请先配置 AI 模型');
+      const proposedUser: AgentUIMessage = {
+        id: turnId ?? randomUUID(),
+        role: 'user',
+        parts: [
+          {
+            type: 'text',
+            text: String(redact(message, [settings?.apiKey ?? ''])),
+          },
+        ],
+      };
+      if (selection?.success)
+        proposedUser.parts.push({
+          type: 'data-task-context',
+          data: selection.data,
+        });
+      if (researchContext?.success)
+        proposedUser.parts.push({
+          type: 'data-research-context',
+          data: researchContext.data,
+        });
+      if (purpose) proposedUser.metadata = { purpose };
+      async function reconcileUser(id: string) {
+        const recorded = turnId
+          ? await options.conversations.getUiMessage(id, turnId)
+          : undefined;
+        const recordedUser =
+          recorded && storedMessage(recorded.content, recorded.role);
+        if (
+          recorded &&
+          (recorded.conversationId !== id ||
+            recordedUser?.role !== 'user' ||
+            stableKey(recordedUser.parts) !==
+              stableKey(redact(proposedUser.parts)) ||
+            recordedUser.metadata?.purpose !== purpose)
+        )
+          throw new CollectionError(
+            'CONVERSATION_MESSAGE_CONFLICT',
+            '同一请求的内容或上下文已改变，请保留草稿并重新发送。',
+          );
+        let retryUser: AgentUIMessage | undefined;
+        if (recordedUser || (input.retry && input.conversationId && !turnId)) {
+          const previous = (await storedHistory(id)).items.map(
+            (item) => item.message,
+          );
+          const last = previous.at(-1);
+          retryUser = previous.findLast((item) => item.role === 'user');
+          if (
+            recordedUser &&
+            (!input.retry ||
+              savedConversation?.status === 'completed' ||
+              retryUser?.id !== turnId ||
+              (last?.role !== 'user' &&
+                last?.metadata?.status !== 'failed' &&
+                last?.metadata?.status !== 'aborted'))
+          )
+            throw new CollectionError(
+              'CONVERSATION_TURN_RECORDED',
+              '此请求已有保存记录，请查看结果后继续。',
+            );
+          if (
+            !retryUser ||
+            !last ||
+            (last.role !== 'user' &&
+              last.metadata?.status !== 'failed' &&
+              last.metadata?.status !== 'aborted')
+          )
+            throw new CollectionError('CONVERSATION_NOT_RETRYABLE');
+        }
+        return retryUser;
       }
+      let retryUser: AgentUIMessage | undefined;
+      let questionReplyMessage: AgentUIMessage | undefined;
+      if (linkedQuestion && conversationId) {
+        retryUser = await reconcileUser(conversationId);
+        signal?.throwIfAborted();
+        await options.conversations.finish(conversationId, 'running');
+        started = true;
+        signal?.throwIfAborted();
+        questionReplyMessage = retryUser ?? proposedUser;
+        if (!retryUser)
+          await options.conversations.append(conversationId, 'user', {
+            uiMessage: questionReplyMessage,
+          });
+        const captured = await options.taskQuestions!.captureReply(
+          conversationId,
+          questionReplyMessage.id,
+        );
+        if (!captured)
+          throw new CollectionError(
+            'TASK_NOT_FOUND',
+            '待确认问题已移除，请刷新工作流。',
+          );
+      }
+      const state = await getPlatformLanguage(options.settingsStore);
+      if (!settings?.endpoint || !settings.model) {
+        return await persistReceipt(
+          conversationId!,
+          state.explicit && state.language === 'en'
+            ? 'Your reply has been saved.'
+            : '回复已保存。',
+          { status: 'completed' },
+          signal,
+        );
+      }
+      const modelInfo = options.modelInfo?.peek(settings.model);
+      void options.modelInfo?.refreshIfStale().catch(() => {});
+      const verifyCatalog = guardCatalogRead(options.applications);
+      const guidance=await loadGuidance(options.settingsStore,options.applications?.methodBodies);
+      const windowTokens=settings.contextTokens||modelInfo?.contextTokens||DEFAULT_WINDOW_TOKENS;
+      const context = await chatContext(
+        options.skillsRoot,
+        options.promptsRoot,
+        state,
+        guidance,
+        content=>estimateTextTokens(content)>windowTokens/2,
+        options.applications,
+      );
+      if (purpose === 'topic') {
+        context.content +=
+          '\n\n' + (await readPrompt('topic', options.promptsRoot, guidance));
+        context.bytes = Buffer.byteLength(context.content);
+      }
+      verifyCatalog();
+      if (questionReplyMessage) {
+        context.content +=
+          '\n\nThis conversation contains a workflow question. The native user reply is already durably recorded for that workflow. A reply may be a clarification or an unknown answer, not confirmed identity. Answer the user normally; do not edit workflows or repeat external effects just to acknowledge a reply. Existing extracted text evidence is available in the question; do not recognize its images again unless the user requests it or identifies missing visual evidence. The workflow determines interpretation and continuation from the stored reply.';
+        context.bytes = Buffer.byteLength(context.content);
+      }
+      // A host question can precede the first user message. Retain that known
+      // persisted anchor when it fits, without changing ordinary chat replay.
+      const questionMessage =
+        questionReplyMessage && savedConversation?.messages[0];
+      const questionMessageId =
+        questionMessage?.role === 'assistant'
+          ? storedMessage(questionMessage.content, questionMessage.role)?.id
+          : undefined;
+      // History budget: reserve system prompt, output and margin from the
+      // window. Always token-estimated; matched metadata or the
+      // industry-default window supplies the capacity.
+      const historyBudget = historyBudgetTokens(
+        settings.contextTokens,
+        modelInfo,
+        context.content,
+      );
+      if (!savedConversation) {
+        try {
+          const created = await options.conversations.create({
+            ...(conversationId ? { id: conversationId } : {}),
+            kind: 'internal_chat',
+            title: textPrefix(
+              String(redact(message, [settings.apiKey ?? ''])),
+              80,
+            ),
+          });
+          conversationId = created.id;
+        } catch (error) {
+          if (
+            !(error instanceof CollectionError) ||
+            error.code !== 'CONVERSATION_ALREADY_EXISTS' ||
+            !conversationId
+          )
+            throw error;
+          savedConversation = await options.conversations.get(
+            conversationId,
+            1,
+            0,
+          );
+          if (!savedConversation || savedConversation.kind !== 'internal_chat')
+            throw new CollectionError('CONVERSATION_MESSAGE_CONFLICT');
+        }
+      }
+      if (!conversationId) throw new CollectionError('CONVERSATION_NOT_FOUND');
+      if (!ownsLock) {
+        if (active.has(conversationId))
+          throw new CollectionError('CONVERSATION_BUSY');
+        active.add(conversationId);
+        ownsLock = true;
+      }
+      if (!questionReplyMessage)
+        retryUser = await reconcileUser(conversationId);
+      Object.assign(
+        settings,
+        usageScope(settings, {
+          module: 'chat',
+          phase: 'reply',
+          operationId: randomUUID(),
+          conversationId,
+          trigger: input.retry ? 'retry' : 'manual',
+        }),
+      );
       // Manual /compact runs inline against the stored history. It only
       // requires an existing conversation with messages to summarize.
-      await options.conversations.finish(conversationId, 'running');
+      signal?.throwIfAborted();
+      if (!started) {
+        await options.conversations.finish(conversationId, 'running');
+        started = true;
+      }
       let compactReceipt: string | undefined;
       if (compactCommand) {
         const compacted = await runCompaction(conversationId, {
@@ -910,6 +1296,7 @@ export function createUiAgentService(options: {
           settings,
           keepTokens: 0,
           announce: false,
+          signal,
         });
         compactReceipt = compacted
           ? compacted.receipt
@@ -926,7 +1313,11 @@ export function createUiAgentService(options: {
           modelInfo,
           context.content,
         );
-        const first = await history(conversationId, budget);
+        const first = await history(
+          conversationId,
+          budget,
+          questionMessageId || undefined,
+        );
         if (computeUncoveredTokens(first, budget) > 0) {
           // Auto compaction is best effort: a channel that rejects the
           // summary request must never take the whole chat down. The trimmed
@@ -937,6 +1328,11 @@ export function createUiAgentService(options: {
               reason: 'auto',
               settings,
               keepTokens: COMPACT_KEEP_TOKENS,
+              signal,
+              beforeMessageId:
+                questionReplyMessage && !retryUser
+                  ? questionReplyMessage.id
+                  : undefined,
             });
           } catch {
             // keep going with the trimmed replay
@@ -945,49 +1341,42 @@ export function createUiAgentService(options: {
       }
       // Window precedence: operator override, then matched model metadata.
       // `historyBudget` above is already the effective replay budget.
-      const existing = await history(conversationId, historyBudget);
+      signal?.throwIfAborted();
+      const existing = await history(
+        conversationId,
+        historyBudget,
+        questionMessageId || undefined,
+      );
       let messages: AgentUIMessage[];
       let userMessage: AgentUIMessage;
-      if (retryUser) {
-        userMessage = retryUser;
-        messages = existing.some(item => item.id === userMessage.id)
+      if (questionReplyMessage || retryUser) {
+        userMessage = questionReplyMessage ?? retryUser!;
+        messages = existing.some((item) => item.id === userMessage.id)
           ? existing
-          : [...existing, retryUser];
+          : [...existing, userMessage];
       } else {
-        userMessage = {
-          id: randomUUID(),
-          role: 'user',
-          parts: [
-            {
-              type: 'text',
-              text: String(redact(message, [settings.apiKey ?? ''])),
-            },
-          ],
-        };
-        if (selection?.success) userMessage.parts.push({ type: 'data-task-context', data: selection.data });
-        if (researchContext?.success) userMessage.parts.push({type:'data-research-context',data:researchContext.data});
-        if (purpose) userMessage.metadata = {purpose};
+        userMessage = proposedUser;
         await options.conversations.append(conversationId, 'user', {
           uiMessage: userMessage,
         });
         messages = [...existing, userMessage];
       }
       if (compactReceipt !== undefined) {
-        const messageId = randomUUID();
-        await options.conversations.upsert(conversationId, 'assistant', { uiMessage: {
-          id: messageId, role: 'assistant', parts: [{ type: 'text', text: compactReceipt }],
-          metadata: { model: settings.model, status: 'completed', compaction: true },
-        } satisfies AgentUIMessage }, messageId);
-        return {
-          kind: 'compact' as const,
+        return await persistReceipt(
           conversationId,
-          settings,
-          context,
-          receipt: compactReceipt,
-          messageId,
-        };
+          compactReceipt,
+          { model: settings.model, status: 'completed', compaction: true },
+          signal,
+        );
       }
-      const tools = buildTools(options.tools, conversationId, messages, settings.telemetry?.context.operationId);
+      const tools = buildTools(
+        options.tools,
+        conversationId,
+        messages,
+        userMessage,
+        settings.telemetry?.context.operationId,
+        context.compact,
+      );
       let protocolFailure: CollectionError | undefined;
       let modelFailure: unknown;
       return {
@@ -997,13 +1386,33 @@ export function createUiAgentService(options: {
         context,
         messages,
         tools: tools.tools,
-        agent: createAgent(settings, context, tools, conversationId, modelInfo, error => { protocolFailure = error; }, error => { modelFailure = error; }),
+        agent: createAgent(
+          settings,
+          context,
+          tools,
+          conversationId,
+          modelInfo,
+          (error) => {
+            protocolFailure = error;
+          },
+          (error) => {
+            modelFailure = error;
+          },
+        ),
         protocolFailure: () => protocolFailure,
         modelFailure: () => modelFailure,
       };
     } catch (error) {
-      active.delete(conversationId);
-      await options.conversations.finish(conversationId, 'failed').catch(() => {});
+      try {
+        if (conversationId && started)
+          await options.conversations
+            .finish(conversationId, signal?.aborted ? 'aborted' : 'failed')
+            .catch(() =>
+              console.error('Conversation failure status could not be saved.'),
+            );
+      } finally {
+        if (conversationId && ownsLock) active.delete(conversationId);
+      }
       throw error;
     }
   }
@@ -1024,24 +1433,26 @@ export function createUiAgentService(options: {
   }
 
   return {
-    async chat(input) {
-      const prepared = await prepare(input);
-      if (prepared.kind === 'compact') {
+    async chat(input, signal) {
+      const turnSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(CHAT_TURN_TIMEOUT_MS)]) : AbortSignal.timeout(CHAT_TURN_TIMEOUT_MS);
+      const prepared = await prepare(input, turnSignal);
+      if (prepared.kind === 'receipt') {
         await options.conversations.finish(prepared.conversationId, 'completed').finally(() => active.delete(prepared.conversationId));
         return {
           conversationId: prepared.conversationId,
           message: prepared.receipt,
-          model: prepared.settings.model,
+          model: prepared.model,
           toolExecutions: [],
         };
       }
       let recoveryUsed = false;
       let responseMessage: AgentUIMessage | undefined;
       try {
+        turnSignal.throwIfAborted();
         const messages = await convertToModelMessages(prepared.messages, { tools: prepared.tools, convertDataPart: taskContextForModel });
         const result = await prepared.agent.stream({
           messages,
-          abortSignal: AbortSignal.timeout(CHAT_TURN_TIMEOUT_MS),
+          abortSignal: turnSignal,
         });
         for await (const update of readUIMessageStream<AgentUIMessage>({
           stream: toUIMessageStream({
@@ -1118,11 +1529,13 @@ export function createUiAgentService(options: {
       } catch (error) {
         error = prepared.protocolFailure() ?? error;
         if (error instanceof Error && error.name === 'AI_NoOutputGeneratedError' && prepared.modelFailure()) error = prepared.modelFailure();
+        const status = signal?.aborted ? 'aborted' : 'failed';
         const failedMessage: AgentUIMessage = responseMessage ?? { id: randomUUID(), role: 'assistant', parts: [] };
         await options.conversations.upsert(prepared.conversationId, 'assistant', {
-          uiMessage: { ...failedMessage, metadata: { ...failedMessage.metadata, status: 'failed', error: safeAgentError(error) } },
+          uiMessage: { ...failedMessage, metadata: { ...failedMessage.metadata, status, error: safeAgentError(error) } },
         }, failedMessage.id);
-        await options.conversations.finish(prepared.conversationId, 'failed');
+        await options.conversations.finish(prepared.conversationId, status);
+        if (signal?.aborted) throw new CollectionError('EXECUTION_CANCELLED', '对话已停止');
         // Provider context-overflow recovery (OpenCode-style): compact once,
         // tell the operator clearly, and surface an actionable retry so the
         // next message continues from the summarized history.
@@ -1139,6 +1552,7 @@ export function createUiAgentService(options: {
               reason: 'recovery',
               settings: prepared.settings,
               keepTokens: 0,
+              signal: turnSignal,
             });
             throw new CollectionError(
               'CONTEXT_COMPACTED_RETRY',
@@ -1167,10 +1581,10 @@ export function createUiAgentService(options: {
     },
 
     async stream(input, response, signal) {
-      const prepared = await prepare(input);
-      if (prepared.kind === 'compact') {
-        // Manual /compact receipt over the same UIMessage stream, so the web
-        // client renders it like any other turn.
+      const turnSignal = AbortSignal.any([signal, AbortSignal.timeout(CHAT_TURN_TIMEOUT_MS)]);
+      const prepared = await prepare(input, turnSignal);
+      if (prepared.kind === 'receipt') {
+        // Deterministic host receipts use the same native UIMessage stream.
         const messageId = prepared.messageId;
         await options.conversations
           .finish(prepared.conversationId, 'completed')
@@ -1193,6 +1607,7 @@ export function createUiAgentService(options: {
         return;
       }
       let latestResponseMessage: AgentUIMessage | undefined;
+      let recovery: Promise<unknown> | undefined;
       try {
         response.setHeader('x-conversation-id', prepared.conversationId);
         let lastUsage: LanguageModelUsage | undefined;
@@ -1204,18 +1619,19 @@ export function createUiAgentService(options: {
           convertDataPart: taskContextForModel,
           originalMessages: prepared.messages,
           generateMessageId: () => randomUUID(),
-          abortSignal: signal,
+          abortSignal: turnSignal,
           timeout: CHAT_TURN_TIMEOUT_MS,
           sendReasoning: true,
           onError: (error) => {
             // Background self-heal: if the provider rejected the request as
             // too long, compact now so the NEXT turn fits. The surfaced
             // error stays the classified safe message.
-            if (isContextTooLong(error))
-              void runCompaction(prepared.conversationId, {
+            if (!turnSignal.aborted && isContextTooLong(error))
+              recovery ??= runCompaction(prepared.conversationId, {
                 reason: 'recovery',
                 settings: prepared.settings,
                 keepTokens: 0,
+                signal: turnSignal,
               }).catch(() => {});
             return safeAgentError(prepared.protocolFailure() ?? error);
           },
@@ -1287,6 +1703,7 @@ export function createUiAgentService(options: {
           .catch(() => {});
         throw error;
       } finally {
+        await recovery;
         active.delete(prepared.conversationId);
       }
     },

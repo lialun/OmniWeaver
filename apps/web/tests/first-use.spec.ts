@@ -1,3 +1,4 @@
+import { openNavigation } from './navigation';
 import { expect, test, type Page } from '@playwright/test';
 import { assertAccessible, auditAcrossThemes } from './accessibility-check';
 
@@ -8,7 +9,7 @@ async function emptyPlatform(page: Page) {
       path = new URL(request.url()).pathname;
     if (request.method() !== 'GET') writes.push(path);
     let json: unknown = { items: [] };
-    if (path === '/api/overview')
+    if (path === '/api/overview' || path === '/api/sources/catalog')
       json = { sources: [], serverTime: '2026-12-03T00:00:00Z' };
     if (path === '/api/settings')
       json = {
@@ -119,15 +120,22 @@ for (const theme of ['light', 'dark'] as const)
           await page.keyboard.press('Tab');
           await expect(page.locator('#llm-name')).toBeFocused();
         } else {
-          const action =
-            route === 'topics'
-              ? '新建专题'
-              : route === 'sources'
-                ? '添加数据源'
-                : route === 'tasks'
-                  ? '新建工作流'
+          if (route === 'tasks') {
+            await expect(page.locator('[data-task-create]')).toHaveCount(0);
+            await openNavigation(page);
+            await page.locator('#nav-chat').click();
+            await page.locator('[data-chat-starter="create-workflow"]').click();
+          } else {
+            const action =
+              route === 'topics'
+                ? '新建专题'
+                : route === 'sources'
+                  ? '添加数据源'
                   : '在 AI 对话中接入网站';
-          await page.getByRole('button', { name: action, exact: true }).click();
+            await page
+              .getByRole('button', { name: action, exact: true })
+              .click();
+          }
           await expect(page.locator('#chat-page')).toBeVisible();
           await expect(
             page.locator('#chat-messages .chat-guide'),
@@ -158,7 +166,7 @@ test('an unread or failed source inventory never claims the installation is empt
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await page.route('**/api/overview', async (route) => {
+  await page.route('**/api/{overview,sources/catalog}*', async (route) => {
     await gate;
     return failed
       ? route.fulfill({ status: 503, json: { error: 'SERVICE_UNAVAILABLE' } })
@@ -176,6 +184,12 @@ test('an unread or failed source inventory never claims the installation is empt
     page.getByText('数据源暂时无法读取', { exact: true }),
   ).toBeVisible();
   await expect(page.getByText('还没有数据源', { exact: true })).toHaveCount(0);
+  await expect(page.locator('#connection-error')).toContainText(
+    '尚未读取到概览数据',
+  );
+  await expect(page.locator('#connection-error')).not.toContainText(
+    '已保留上次',
+  );
   await auditAcrossThemes(page, info, 'first-use-sources-unavailable');
   failed = false;
   await page.locator('#retry').click();

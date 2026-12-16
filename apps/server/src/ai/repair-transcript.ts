@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { UIMessage } from 'ai';
 import type { ConversationStore } from '../persistence/conversation-store.ts';
-import type { RepairProgress } from './repair.ts';
+import type { RepairProgress } from '../repair/host.ts';
 import type { RepairReport, RepairStatus } from '../persistence/repair-store.ts';
 
 type RepairResult = {

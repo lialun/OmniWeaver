@@ -141,8 +141,8 @@ test('dynamic auth compiles, starts, accepts a sensitive interaction and commits
     assert.equal(group?.sourceIds[0], source.id);
 
     const [started, concurrent] = await Promise.all([
-      auth.start('demo-auth', 'token_import'),
-      auth.start('demo-auth', 'token_import'),
+      auth.start('demo-auth', { method: 'token_import' }),
+      auth.start('demo-auth', { method: 'token_import' }),
     ]);
     assert.equal(
       concurrent.sessionId,
@@ -150,7 +150,7 @@ test('dynamic auth compiles, starts, accepts a sensitive interaction and commits
       'concurrent openings share one login',
     );
     assert.equal(
-      (await auth.start('demo-auth', 'token_import')).sessionId,
+      (await auth.start('demo-auth', { method: 'token_import' })).sessionId,
       started.sessionId,
       'an active login can be reopened',
     );
@@ -187,9 +187,9 @@ test('dynamic auth compiles, starts, accepts a sensitive interaction and commits
     assert.equal(refreshed.status, 'succeeded', JSON.stringify(refreshed));
 
     // A mask preview is not a credential and must never overwrite the real one.
-    const abandoned = await auth.start('demo-auth', 'token_import');
+    const abandoned = await auth.start('demo-auth', { method: 'token_import' });
     assert.equal((await auth.cancel(abandoned.sessionId)).status, 'cancelled');
-    const second = await auth.start('demo-auth', 'token_import');
+    const second = await auth.start('demo-auth', { method: 'token_import' });
     assert.notEqual(second.sessionId, abandoned.sessionId);
     const secondInteraction = (
       second as Extract<typeof second, { status: 'waiting_user' }>
@@ -276,7 +276,7 @@ test('auth interactions reject stale steps and secrets cannot escape state', asy
       enabled: false,
       intervalSeconds: 600,
     });
-    const started = await auth.start('demo-auth', 'token_import');
+    const started = await auth.start('demo-auth', { method: 'token_import' });
     const interaction = (
       started as Extract<typeof started, { status: 'waiting_user' }>
     ).interaction!;
@@ -386,7 +386,7 @@ test('cancelling waits for slow browser cleanup before releasing and restarting 
       ],
       defaultMethod: 'native',
     });
-    const old = await auth.start('browser-fixture-account', 'native');
+    const old = await auth.start('browser-fixture-account', { method: 'native' });
     let returned = false;
     const stopping = auth.cancel(old.sessionId).then((value) => {
       returned = true;
@@ -398,7 +398,7 @@ test('cancelling waits for slow browser cleanup before releasing and restarting 
     release();
     assert.equal((await stopping).status, 'cancelled');
     assert.equal(locks.describe('auth:browser-fixture-account'), undefined);
-    const fresh = await auth.start('browser-fixture-account', 'native');
+    const fresh = await auth.start('browser-fixture-account', { method: 'native' });
     assert.notEqual(fresh.sessionId, old.sessionId);
     await auth.cancel(fresh.sessionId);
     assert.equal(closed, 2, 'each browser scope closes exactly once');

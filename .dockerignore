@@ -1,9 +1,13 @@
 **/node_modules
 **/.data
 .git
-.env
-.env.*
+**/.env
+**/.env.*
 **/dist
+**/test-results
+**/playwright-report
+**/coverage
 
 # Never copy database files, media or browser state into build contexts
 data
+apps/server/data

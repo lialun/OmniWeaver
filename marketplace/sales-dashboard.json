@@ -1,0 +1,277 @@
+{
+  "name": "sales-dashboard",
+  "title": "门店销售看板",
+  "description": "登记销售单并按门店汇总销售额，查看门店销售看板。",
+  "version": "1.1.0",
+  "license": "MIT",
+  "resources": [
+    {
+      "id": "main",
+      "kind": "bundle",
+      "definition": {
+        "format": "omniweaver.bundle/1",
+        "key": "sales_dashboard",
+        "title": "门店销售看板",
+        "version": "1.1.0",
+        "tables": [
+          {
+            "id": "shop_sales",
+            "title": "销售明细",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "ticket": {
+                  "type": "string",
+                  "title": "销售单号",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "store": {
+                  "type": "string",
+                  "title": "门店名称",
+                  "minLength": 1,
+                  "maxLength": 40
+                },
+                "units": {
+                  "type": "integer",
+                  "title": "销售件数",
+                  "minimum": 0,
+                  "maximum": 999999
+                },
+                "recordedAt": {
+                  "type": "string",
+                  "title": "登记时间",
+                  "minLength": 1,
+                  "maxLength": 32
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "ticket",
+                "store",
+                "units",
+                "recordedAt"
+              ]
+            },
+            "publisher": "biz_record_sale"
+          }
+        ],
+        "workflows": [
+          {
+            "name": "门店销售看板",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "ticket": {
+                  "type": "string",
+                  "title": "销售单号",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "store": {
+                  "type": "string",
+                  "title": "门店名称",
+                  "minLength": 1,
+                  "maxLength": 40
+                },
+                "units": {
+                  "type": "integer",
+                  "title": "销售件数",
+                  "minimum": 0,
+                  "maximum": 999999
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "ticket",
+                "store",
+                "units"
+              ]
+            },
+            "service": {
+              "name": "biz_record_sale",
+              "version": "1.1.0",
+              "description": "登记一张销售单。单号在全部门店中唯一，重复单号不会覆盖已有记录。",
+              "target": "workspace",
+              "outputNode": "result",
+              "page": {
+                "views": [
+                  {
+                    "id": "sales",
+                    "tableId": "shop_sales",
+                    "fields": [
+                      "ticket",
+                      "store",
+                      "units",
+                      "recordedAt"
+                    ],
+                    "orderBy": {
+                      "field": "recordedAt",
+                      "direction": "desc"
+                    }
+                  }
+                ],
+                "html": "<main>\n<header><div><h1>门店销售看板</h1><p>每张销售单登记一次。汇总包含全部门店，不受搜索条件影响。</p></div><div class=\"actions\"><button data-topic-service=\"biz_record_sale\">登记销售</button><button data-topic-service=\"biz_sales_by_store\">按门店汇总</button></div></header>\n<section data-topic-view=\"sales\"><h2>销售明细</h2>\n<div class=\"controls\"><input data-topic-search type=\"search\" placeholder=\"搜索门店或单号\" aria-label=\"搜索门店或单号\"><select data-topic-sort aria-label=\"排列顺序\"><option value=\"recordedAt:desc\">最近登记</option><option value=\"recordedAt:asc\">最早登记</option><option value=\"store:asc\">按门店排列</option></select><button data-topic-refresh>刷新</button><button data-topic-reset>重置</button></div>\n<p data-topic-status></p>\n<template><article><div><strong data-field=\"store\"></strong><p>单号 <span data-field=\"ticket\"></span></p><small>登记时间（UTC） <span data-field=\"recordedAt\"></span></small></div><div class=\"quantity\"><b data-field=\"units\"></b> 件</div></article></template>\n<footer><button data-topic-previous>上一页</button><button data-topic-next>下一页</button></footer></section>\n</main>",
+                "css": "body{margin:0;font-family:system-ui,sans-serif;color:var(--topic-text);background:var(--topic-surface);line-height:1.55}\nmain{max-width:58rem;margin:auto;padding:clamp(12px,4vw,36px)}\nheader,.actions,.controls,article,footer{display:flex;align-items:center;flex-wrap:wrap;gap:10px}\nheader,article{justify-content:space-between}\nh1,h2,p{margin:0}h1{font-size:1.6rem}h2{font-size:1.1rem;margin:2rem 0 .8rem}\np,small{font-size:.86rem;opacity:.82}p{margin:.4rem 0}\nbutton,input,select{font:inherit;color:inherit;min-height:44px;border:1px solid #819b98;border-radius:8px;background:transparent;padding:6px 12px;box-sizing:border-box;max-width:100%}\ninput{flex:1 1 14rem;min-width:0}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}\nheader button:first-child{background:#06594e;border-color:#06594e;color:white;font-weight:600}\narticle{padding:1rem 0;border-top:1px solid #819b9866;overflow-wrap:anywhere}\narticle>div:first-child{flex:1 1 12rem;min-width:0}\n.quantity{font-variant-numeric:tabular-nums}.quantity b{font-size:1.5rem}\nfooter{justify-content:flex-end;margin-top:1.2rem}",
+                "actions": [
+                  "biz_sales_by_store"
+                ]
+              }
+            },
+            "nodes": [
+              {
+                "id": "result",
+                "name": "门店销售看板",
+                "tools": [
+                  "table_rows_list",
+                  "table_rows_apply"
+                ],
+                "tables": [
+                  {
+                    "id": "shop_sales",
+                    "access": "write"
+                  }
+                ],
+                "code": "import type {TaskContext} from '@omniweaver/task';\nexport default async function record(ctx:TaskContext){\n  const {ticket,store,units}=ctx.input as {ticket:string;store:string;units:number};\n  if(!ticket.trim() || !store.trim()) throw Error('销售单号和门店名称不能为空');\n  const value={ticket:ticket.trim(),store:store.trim(),units,recordedAt:new Date().toISOString()};\n  await ctx.tools.call('table_rows_apply',{tableId:'shop_sales',operations:[{operation:'put',key:value.ticket,ifVersion:null,value}]});\n  return value;\n}",
+                "outputSchema": {
+                  "type": "object",
+                  "properties": {
+                    "ticket": {
+                      "type": "string",
+                      "title": "销售单号",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "store": {
+                      "type": "string",
+                      "title": "门店名称",
+                      "minLength": 1,
+                      "maxLength": 40
+                    },
+                    "units": {
+                      "type": "integer",
+                      "title": "销售件数",
+                      "minimum": 0,
+                      "maximum": 999999
+                    },
+                    "recordedAt": {
+                      "type": "string",
+                      "title": "登记时间",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "ticket",
+                    "store",
+                    "units",
+                    "recordedAt"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "name": "按门店汇总",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "page": {
+                  "type": "integer",
+                  "title": "页码",
+                  "minimum": 1,
+                  "maximum": 1000000
+                }
+              },
+              "additionalProperties": false
+            },
+            "service": {
+              "name": "biz_sales_by_store",
+              "version": "1.1.0",
+              "description": "按门店汇总全部销售单的件数。每页最多 20 家门店，留空从第 1 页开始。只读。",
+              "target": "workspace",
+              "outputNode": "result"
+            },
+            "nodes": [
+              {
+                "id": "result",
+                "name": "按门店汇总",
+                "tools": [
+                  "table_rows_aggregate"
+                ],
+                "tables": [
+                  {
+                    "id": "shop_sales",
+                    "access": "read"
+                  }
+                ],
+                "code": "import type {TaskContext} from '@omniweaver/task';\nexport default async function summarize(ctx:TaskContext){\n  const page=(ctx.input as {page?:number}).page ?? 1;\n  const result=await ctx.tools.call('table_rows_aggregate',{tableId:'shop_sales',groupBy:'store',fields:['units'],offset:(page-1)*20,limit:20}) as {\n    total:number;totalGroups:number;nextOffset:number|null;\n    items:{group:string;count:number;fields:{units:{sum:number}}}[];\n  };\n  return {tickets:result.total,storeCount:result.totalGroups,stores:result.items.map(row=>({store:row.group,tickets:row.count,units:row.fields.units.sum})),nextPage:result.nextOffset===null?null:page+1};\n}",
+                "outputSchema": {
+                  "type": "object",
+                  "properties": {
+                    "tickets": {
+                      "type": "integer",
+                      "title": "总单数",
+                      "minimum": 0
+                    },
+                    "storeCount": {
+                      "type": "integer",
+                      "title": "门店总数",
+                      "minimum": 0
+                    },
+                    "stores": {
+                      "type": "array",
+                      "title": "本页门店",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "store": {
+                            "type": "string",
+                            "title": "门店",
+                            "minLength": 1,
+                            "maxLength": 40
+                          },
+                          "tickets": {
+                            "type": "integer",
+                            "title": "单数",
+                            "minimum": 0
+                          },
+                          "units": {
+                            "type": "integer",
+                            "title": "总件数",
+                            "minimum": 0
+                          }
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                          "store",
+                          "tickets",
+                          "units"
+                        ]
+                      }
+                    },
+                    "nextPage": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "title": "下一页"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "tickets",
+                    "storeCount",
+                    "stores",
+                    "nextPage"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

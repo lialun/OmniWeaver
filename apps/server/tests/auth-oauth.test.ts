@@ -14,32 +14,17 @@ import { createLockManager } from '../src/persistence/locks.ts';
 import { createCollectionStore } from '../src/persistence/collection-store.ts';
 import { embeddedDatabase, seedDriver, seedConnection } from './helpers.ts';
 
-const oauthDriver = `import type { AuthContext, AuthOutput } from '@omniweaver/collector-sdk/auth';
-export default async function auth(ctx: AuthContext): Promise<AuthOutput> {
-  if (ctx.event.type === 'begin') {
-    const started = await ctx.sdk.oauth2.begin({ profile: 'demo', grant: 'authorization_code' });
-    return {
-      outcome: 'wait', state: {},
-      interaction: {
-        title: 'OAuth', blocks: started.blocks, fields: [],
-        actions: [{ id: 'cancel', label: '取消', submitFields: [] }],
-      },
-    };
-  }
-  if (ctx.event.type === 'protocol' && ctx.event.status === 'completed') {
-    const status = await ctx.sdk.protocol.status(ctx.event.operation);
-    if (status.status !== 'completed') return { outcome: 'fail', code: 'OAUTH_FAILED', message: 'bad status' };
-    return {
-      outcome: 'complete',
-      credentials: { oauth2: ctx.event.result! },
-      verification: { status: 'verified', evidence: status.evidence },
-    };
-  }
-  return { outcome: 'fail', code: 'UNEXPECTED_EVENT', message: '不接受' };
-}`;
+import {createSettingsStore} from '../src/persistence/settings.ts';
+import {createPolicies} from '../src/policies/service.ts';
+import {openApplications} from '../src/applications/catalog.ts';
+import {installedPolicy} from '../src/applications/packages.ts';
+import {oauthDriver} from './oauth-fixture.ts';
 
 test('OAuth callback exchanges once and concurrent consumers share one refresh and rotated bundle', async () => {
+  let refreshField = 'refresh_token';
+  const exchangeFormats:boolean[]=[];
   let refreshCount = 0;
+  let refreshStatus = 200;
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const jwk = { ...(await exportJWK(publicKey)), kid: 'fixture' };
   let nonce = '',
@@ -53,7 +38,9 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
     }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+    const raw=Buffer.concat(chunks).toString('utf8');
+    const json=request.headers['content-type']==='application/json';
+    const form = new URLSearchParams(json ? JSON.parse(raw) : raw);
     const idToken = await new SignJWT(
       form.get('grant_type') === 'authorization_code' ? { nonce } : {},
     )
@@ -64,12 +51,15 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       .setIssuedAt()
       .setExpirationTime('5m')
       .sign(privateKey);
-    response.writeHead(200, { 'content-type': 'application/json' });
+    response.writeHead(
+      form.get('grant_type') === 'refresh_token' ? refreshStatus : 200,
+      { 'content-type': 'application/json' },
+    );
     if (form.get('grant_type') === 'refresh_token') {
       refreshCount++;
       assert.ok(
         ['oauth-refresh', 'oauth-refresh-2'].includes(
-          form.get('refresh_token')!,
+          form.get(refreshField)!,
         ),
       );
       response.end(
@@ -83,8 +73,9 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       );
       return;
     }
+    exchangeFormats.push(json);
     assert.equal(form.get('grant_type'), 'authorization_code');
-    assert.equal(form.get('code'), 'test-code');
+    assert.equal(form.get(json?'login_code':'code'), 'test-code');
     assert.equal(form.get('client_id'), 'demo-client');
     assert.ok(form.get('code_verifier'));
     response.end(
@@ -109,12 +100,28 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
     apiToken: 'test-only-token-not-for-real-deployment',
   });
   const locks = createLockManager();
-  const engine = createCollectorEngine({ execute: fixtureExecute,
+  await openApplications(db);
+  const settings=createSettingsStore(db,{apiToken:'test-only-token-not-for-real-deployment'});
+  const policies=createPolicies(settings,fixtureExecute,id=>installedPolicy(db,id));
+  const engine = createCollectorEngine({
+    execute: fixtureExecute,
     store: createCollectionStore(db),
     capabilities: () => ({}),
   });
   await engine.initialize();
-  const auth = createAuthService({ execute: fixtureExecute,
+  let enabled=true;
+  const auth = createAuthService({
+    enabled:()=>enabled,
+    exchange:async(input,signal)=>{
+      assert.deepEqual(Object.keys(input).sort(),['grant','profileId','tokenHost']);
+      return (await policies.snapshot('accounts-exchange'))(input,signal);
+    },
+    renewal:async(input,signal)=>{
+      assert.deepEqual(Object.keys(input).sort(),['hasRefreshToken','profileId','remainingSeconds','tokenHost']);
+      return (await policies.snapshot('accounts-renewal'))(input,signal);
+    },
+    execute: fixtureExecute,
+    privateNetworkAllowlist: async () => ['127.0.0.1/32'],
     store,
     assets: createFileAssetStore('/tmp/omniweaver-oauth-assets'),
     locks,
@@ -215,7 +222,20 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       enabled: false,
       intervalSeconds: 600,
     });
-    const started = await auth.start('oauth-auth', 'oauth');
+    // An outstanding callback belongs to the old activation, even after
+    // the account application is enabled again.
+    const old = await auth.start('oauth-auth', {method:'oauth'});
+    assert.equal(old.status,'waiting_user');
+    const linkBefore = old.interaction.blocks.find(b=>b.type==='link');
+    assert.ok(linkBefore?.type==='link');
+    const oldState = new URL(linkBefore.href).searchParams.get('state')!;
+    enabled=false;
+    await auth.suspend();
+    assert.equal(auth.getSession(old.sessionId),undefined);
+    await assert.rejects(auth.resolveCredential('oauth-auth','oauth_bundle'),{code:'APPLICATION_DISABLED'});
+    enabled=true;
+    assert.equal((await auth.handleOAuthCallback('oauth-auth','demo',new URLSearchParams({state:oldState,code:'unused'}))).status,'rejected');
+    const started = await auth.start('oauth-auth', { method: 'oauth' });
     assert.equal(started.status, 'waiting_user');
     const link = started.interaction?.blocks.find(
       (block) => block.type === 'link',
@@ -224,6 +244,16 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
     const state = new URL(link.href).searchParams.get('state')!;
     nonce = new URL(link.href).searchParams.get('nonce')!;
     assert.ok(state);
+    const exchangeRule = await policies.get('accounts-exchange');
+    const customized = {
+      id:'accounts-exchange',
+      code:exchangeRule.code.replace("'form'", "'json'").replace("'code'", "'login_code'"),
+      sample:exchangeRule.sample,
+    };
+    for (const bad of ['code_verifier','client_secret','refresh_token'])
+      await assert.rejects(policies.preview({...customized,code:customized.code.replace("'login_code'","'"+bad+"'")}),{code:'POLICY_INVALID'});
+    const checked=await policies.preview(customized);
+    await policies.change({action:'save',trial:customized,expectedRevision:null,expectedHash:checked.hash});
     const callback = await auth.handleOAuthCallback(
       'oauth-auth',
       'demo',
@@ -264,6 +294,7 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
         state: draftUrl.searchParams.get('state')!,
       }),
     );
+    assert.deepEqual(exchangeFormats,[false,true], 'started authorization pins the prior wire format');
     const completedDraft = auth.getSession(draft.sessionId);
     assert.ok(completedDraft?.status === 'succeeded');
     assert.equal(completedDraft.result.connectionId, connection.id);
@@ -282,6 +313,42 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       metadata: '{}',
       credentialSetId: crypto.randomUUID(),
     });
+    refreshStatus = 503;
+    const retained = await store.getCredentialBundle(
+      'oauth-auth',
+      'oauth_bundle',
+    );
+    await assert.rejects(auth.resolveCredential('oauth-auth', 'oauth_bundle'), {
+      code: 'HTTP_STATUS_503',
+    });
+    assert.deepEqual(
+      await store.getCredentialBundle('oauth-auth', 'oauth_bundle'),
+      retained,
+    );
+    assert.equal(
+      (await store.getConnection('oauth-auth'))?.lastError,
+      null,
+      'a temporary token endpoint outage does not invalidate the saved account',
+    );
+    const id = 'accounts-renewal';
+    const {code,sample}=await policies.get(id);
+    for(const unsafe of ["{action:'reuse'}","{action:'refresh',refreshField:'client_secret'}","{action:'refresh',refreshField:'refresh_token',url:'https://other.invalid'}"]){
+      await assert.rejects(policies.preview({id,sample:{...sample,remainingSeconds:0},code:'export default ()=>('+unsafe+' as never)'}),{code:'POLICY_INVALID'});
+    }
+    // A provider-specific refresh field can be changed without a host edit.
+    refreshField = 'renewal_key';
+    const trial={id,sample,code:code.replace("'refresh_token'","'renewal_key'")};
+    const {hash}=await policies.preview(trial);
+    await policies.change({action:'save',trial,expectedRevision:null,expectedHash:hash});
+    refreshStatus = 200;
+    const requestsBeforeSuccess = refreshCount;
+    const updateBundle = store.updateOAuthBundle;
+    let persistenceAttempts = 0;
+    store.updateOAuthBundle = async (value) => {
+      if (++persistenceAttempts === 1)
+        throw Error('fixture-private-database-detail');
+      return updateBundle(value);
+    };
     assert.deepEqual(
       await Promise.all(
         Array.from({ length: 5 }, (_, i) =>
@@ -293,7 +360,13 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       ),
       Array(5).fill('oauth-access-2'),
     );
-    assert.equal(refreshCount, 1);
+    assert.equal(refreshCount, requestsBeforeSuccess + 1);
+    assert.equal(
+      persistenceAttempts,
+      2,
+      'retry only the same local commit after remote rotation',
+    );
+    store.updateOAuthBundle = updateBundle;
     const refreshed = JSON.parse(
       (await store.getCredentialBundle('oauth-auth', 'oauth_bundle'))?.value ??
         '{}',
@@ -331,6 +404,45 @@ test('OAuth callback exchanges once and concurrent consumers share one refresh a
       new URLSearchParams({ code: 'test-code', state }),
     );
     assert.equal(repeated.status, 'rejected');
+    subject = 'fixture-account';
+    const beforeFailedCommit = await store.getCredentialBundle(
+      'oauth-auth',
+      'oauth_bundle',
+    );
+    const priorRequests = refreshCount;
+    const candidates: Parameters<typeof updateBundle>[0][] = [];
+    store.updateOAuthBundle = async (value) => {
+      candidates.push(value);
+      throw Error('fixture-private-refresh-token-and-database-detail');
+    };
+    await assert.rejects(
+      auth.resolveCredential('oauth-auth', 'oauth_bundle'),
+      (error) => {
+        assert.equal((error as { code?: string }).code, 'AUTH_REAUTH_REQUIRED');
+        assert.equal(String(error).includes('fixture-private'), false);
+        return true;
+      },
+    );
+    assert.equal(candidates.length, 2);
+    assert.equal(
+      candidates[0],
+      candidates[1],
+      'both attempts persist exactly the same rotated candidate',
+    );
+    assert.equal(refreshCount, priorRequests + 1);
+    await assert.rejects(auth.resolveCredential('oauth-auth', 'oauth_alias'), {
+      code: 'AUTH_REAUTH_REQUIRED',
+    });
+    assert.equal(
+      refreshCount,
+      priorRequests + 1,
+      'the old refresh token must not be sent again',
+    );
+    assert.deepEqual(
+      await store.getCredentialBundle('oauth-auth', 'oauth_bundle'),
+      beforeFailedCommit,
+    );
+    store.updateOAuthBundle = updateBundle;
   } finally {
     tokenServer.closeAllConnections();
     await auth.close();

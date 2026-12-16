@@ -93,7 +93,7 @@ export type AuthOutput =
         { status: 'unverified' } | { status: 'verified'; evidence: AuthRef };
       /** Host-issued identity evidence from verify/identify; never a user-provided identifier. */
       account?: AuthRef;
-      /** Persisted custom renewal recipe; due non-OAuth credentials renew on their next host resolution. */
+      /** Persisted custom renewal recipe: JSON without session refs/secrets and an ISO timestamp with timezone. Due non-OAuth credentials renew on their next host resolution. */
       refresh?: { data: AuthJson; notBefore: string };
     }
   | {
@@ -227,6 +227,7 @@ export interface AuthSdk {
   };
   assets: {
     image(
+      /** Encodes the complete public QR text within platform_contract.authLimits.qrTextCharacters; never truncates an authorization payload. */
       input: { response: AuthRef } | { qrText: string | AuthRef },
     ): Promise<AuthAssetView>;
   };

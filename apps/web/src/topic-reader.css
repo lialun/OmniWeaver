@@ -145,11 +145,67 @@
   );
   padding: 17px 22px 15px;
 }
-.reader-highlight > div {
+[data-reader-content] {
+  container-type: inline-size;
+}
+.reader-feed-stream {
+  min-width: 0;
+}
+.reader-card-feed :is(h2, .reader-summary, .reader-note) {
+  max-inline-size: min(80ch, 48em);
+}
+@container (min-width: 1120px) {
+  .reader-feed-layout:has(> .reader-highlight) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
+    align-items: start;
+    gap: 28px;
+  }
+  .reader-feed-layout > .reader-highlight {
+    grid-column: 2;
+    grid-row: 1;
+    margin-top: 14px;
+    padding: 18px;
+  }
+  .reader-feed-layout > .reader-feed-stream {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .reader-feed-layout > .reader-highlight li {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 4px 10px;
+    padding: 12px 0;
+  }
+  .reader-feed-layout > .reader-highlight li + li {
+    border-top: 1px solid var(--reader-rule);
+  }
+  .reader-feed-layout
+    > .reader-highlight
+    li
+    > :is(.reader-metric, .reader-hot-coverage) {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+.reader-highlight > summary {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+.reader-highlight > summary::-webkit-details-marker {
+  display: none;
+}
+.reader-highlight > summary::after {
+  content: '⌄';
+  color: var(--reader-muted);
+  font-size: 14px;
+}
+.reader-highlight:not([open]) > summary::after {
+  transform: rotate(-90deg);
 }
 .reader-highlight h2 {
   margin: 0;
@@ -157,7 +213,8 @@
   font-size: 13px;
   font-weight: 650;
 }
-.reader-highlight > div > a {
+.reader-highlight > summary > a {
+  margin-left: auto;
   color: var(--reader-muted);
   font-size: 12px;
 }
@@ -495,12 +552,22 @@
   line-height: 2;
   color: var(--theme-muted, #4c596c);
   margin: 27px 0;
-  white-space: pre-line;
+}
+.reader-lead > :first-child {
+  margin-top: 0;
+}
+.reader-lead > :last-child {
+  margin-bottom: 0;
 }
 .reader-field {
   margin-top: 24px;
   font-size: 15px;
   line-height: 1.95;
+}
+.reader-lead a,
+.reader-field a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
 }
 .reader-original {
   margin-top: 28px;

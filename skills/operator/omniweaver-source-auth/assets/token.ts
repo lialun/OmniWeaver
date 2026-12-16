@@ -9,11 +9,17 @@ export default async function tokenImport(
       state: {},
       interaction: {
         title: '导入 Token',
-        blocks: [{ type: 'text', text: 'Token 只用于已配置的来源。' }],
+        // Replace these fictional instructions/URL with the site's observed official flow;
+        // allow the help-link origin in the installation's externalOrigins.
+        blocks: [
+          { type: 'text', text: '1. 打开官方令牌设置并登录。\n2. 按采集需要选择最小权限和有效期，创建令牌。\n3. 复制完整值，返回本页粘贴并验证。' },
+          { type: 'link', href: 'https://example.com/settings/tokens', label: '打开官方令牌设置', purpose: 'help' },
+        ],
         fields: [
           {
             name: 'token',
             label: 'Token',
+            help: '只粘贴 Token 值，不包含 Bearer、引号或其他请求头。',
             control: 'password',
             sensitive: true,
             required: true,

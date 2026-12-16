@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 import QRCode from 'qrcode';
 import { browserProviderSchema } from '@omniweaver/collector-sdk/contracts';
 import {
@@ -11,9 +11,12 @@ import {
   type BrowserScope,
   type HttpRequester,
   type HttpDependencies,
+  type HttpPolicy,
 } from '@omniweaver/collector-sdk/host';
 import {
   authContextFactory,
+  authComputationEntryCheck,
+  authDeclarations,
   computationContextFactory,
 } from '@omniweaver/collector-sdk/auth/host';
 import type {
@@ -39,23 +42,32 @@ import type {
   ProtocolStatus,
   SecureValue,
 } from '@omniweaver/collector-sdk/auth';
-import { authSiteSetupInputSchema } from '@omniweaver/collector-sdk/auth';
+import { authRefreshSchema, authSiteSetupInputSchema } from '@omniweaver/collector-sdk/auth';
 import {
   CollectionError,
   authFailureCode,
   credentialStatus,
   toCollectionError,
 } from '@omniweaver/collector-engine';
-import { execute, CapabilityError } from '@omniweaver/runtime';
+import {
+  textPrefix,
+  compile,
+  execute,
+  CapabilityError,
+} from '@omniweaver/runtime';
 import type { Capability, PreparedCode } from '@omniweaver/runtime';
 import {
   authContextKey,
   connectionConfig,
   type AuthStore,
+  type CredentialCommitValue,
 } from '../persistence/auth-store.ts';
 import type { LockManager } from '../persistence/locks.ts';
 import {
   CAPABILITIES,
+  authSessionLimits,
+  authLoginRequestFields,
+  authEventOutputBytes,
   compileDriver,
   validateDriverInput,
   validateBinding,
@@ -76,6 +88,7 @@ type RefValue = {
   observation?: Observation;
   account?: { key?: string; name?: string };
   value: AuthJson;
+  valueBytes: number;
   secret: boolean;
   protocolPrivate: boolean;
   useAt: string[];
@@ -92,6 +105,9 @@ type InteractionRecord = InteractionView & {
 
 type LoginSession = {
   id: string;
+  lifetime: AbortController;
+  protocolRequests: Set<Promise<void>>;
+  persistence?: Promise<void>;
   connection: AuthConnectionRecord;
   draft?: boolean;
   storedSources?: string[];
@@ -105,12 +121,17 @@ type LoginSession = {
   mode: 'login' | 'verify' | 'refresh';
   state: AuthJson;
   refs: Map<string, RefValue>;
+  sealedBytes: number;
+  hostCalls: number;
+  resourceLimitHit: boolean;
   interaction: InteractionRecord | null;
   status: LoginSessionView['status'];
   createdAt: number;
   expiresAt: number;
   deadline: number;
   timer?: NodeJS.Timeout;
+  deadlineTimer?: NodeJS.Timeout;
+  retentionTimer?: NodeJS.Timeout;
   timerKey?: string;
   submissions: Map<string, string>;
   cooldowns: Map<string, number>;
@@ -155,10 +176,12 @@ interface OperationRecord {
   ref: string;
   kind: 'oauth' | 'device';
   profile: OAuthProfile;
+  exchange?: import('../policies/contracts/accounts-exchange.ts').Decision;
   status: 'pending' | 'completed' | 'denied' | 'failed';
   result?: string;
   evidence?: string;
   errorCode?: string;
+  timer?: NodeJS.Timeout;
   state?: string;
   verifier?: string;
   nonce?: string;
@@ -254,13 +277,23 @@ export function isMaskedSecret(value: string): boolean {
   return text === '••••••••' || /^[\s\S]{4}\*{4}[\s\S]{4}$/.test(text);
 }
 
+export interface LoginStartOptions {
+  method?: string;
+  clientId?: string;
+  requestId?: string;
+  retry?: boolean;
+}
+export interface SiteLoginOptions extends LoginStartOptions {
+  label?: string;
+  templateConnectionId?: string;
+}
 export interface AuthService {
   drivers(): Promise<
     Array<Pick<LoginDriverRecord, 'key' | 'name' | 'description' | 'updatedAt'>>
   >;
   driver(key: string): Promise<LoginDriverRecord | undefined>;
-  saveDriver(input: unknown): Promise<LoginDriverRecord>;
-  deleteDriver(key: string): Promise<void>;
+  saveDriver(input: unknown, expectedUpdatedAt?:string|null): Promise<LoginDriverRecord>;
+  deleteDriver(key: string, expectedUpdatedAt?:string): Promise<void>;
   saveConnection(input: unknown): Promise<AuthConnectionRecord>;
   renameConnection(id: string, label: string): Promise<AuthConnectionView>;
   sites(): Promise<AuthSiteView[]>;
@@ -268,16 +301,12 @@ export interface AuthService {
   saveSiteSetup(driverKey: string, input: unknown): Promise<AuthSiteSetupView>;
   siteLogin(
     driverKey: string,
-    method?: string,
-    label?: string,
-    clientId?: string,
-    templateConnectionId?: string,
+    options?: SiteLoginOptions,
   ): Promise<LoginSessionView>;
   deleteConnection(id: string): Promise<void>;
   startNew(
     input: unknown,
-    method?: string,
-    clientId?: string,
+    options?: LoginStartOptions,
   ): Promise<LoginSessionView>;
   applicationSecrets(key: string): Promise<string[]>;
   setApplicationSecret(
@@ -296,8 +325,7 @@ export interface AuthService {
   credentialsClear(key: string): Promise<AuthConnectionView>;
   start(
     key: string,
-    method: string | undefined,
-    clientId?: string,
+    options?: LoginStartOptions,
   ): Promise<LoginSessionView>;
   getSession(id: string): LoginSessionView | undefined;
   submit(
@@ -334,10 +362,17 @@ export interface AuthService {
     method?: string,
     data?: AuthJson,
   ): Promise<LoginSessionView>;
+  suspend(): Promise<void>;
   close(): Promise<void>;
 }
 
 const nowIso = () => new Date().toISOString();
+function oauthBasic(clientId: string, secret: string) {
+  const encoded = (value: string) =>
+    new URLSearchParams({ v: value }).toString().slice(2);
+  return `Basic ${Buffer.from(encoded(clientId) + ':' + encoded(secret)).toString('base64')}`;
+}
+let valueTestProgram: Promise<PreparedCode> | undefined;
 
 function asJson(value: unknown): AuthJson {
   return value as AuthJson;
@@ -377,6 +412,10 @@ function describeAuthFailure(code: string, hasBrowserSession: boolean): string {
       return '本次登录的账号与原连接不一致，原凭据已保留';
     case 'AUTH_ACCOUNT_EXISTS':
       return '该账号已有登录连接，请使用已有连接重新登录';
+    case 'AUTH_BUSY':
+      return '该账号正在登录或更新，请稍后重试';
+    case 'AUTH_RESOURCE_LIMIT':
+      return '本次登录的数据或操作已达到上限，请重新开始；若持续发生请检查登录方式';
     case 'AUTH_IDENTITY_CONFIRMATION_REQUIRED':
       return '无法确认是否为原账号，请明确确认替换或另存登录，原凭据已保留';
     case 'AUTH_EVIDENCE_CREDENTIAL_MISMATCH':
@@ -415,13 +454,14 @@ function describeAuthFailure(code: string, hasBrowserSession: boolean): string {
 function pointer(value: unknown, path: string): unknown {
   if (!path) return value;
   if (!path.startsWith('/')) throw new CapabilityError('AUTH_POINTER_INVALID');
-  let current: any = value;
+  let current: unknown = value;
   for (const segment of path.slice(1).split('/')) {
     if (current === null || typeof current !== 'object')
       throw new CapabilityError('AUTH_POINTER_NOT_FOUND');
     const key = segment.replace(/~1/g, '/').replace(/~0/g, '~');
-    if (!(key in current)) throw new CapabilityError('AUTH_POINTER_NOT_FOUND');
-    current = current[key];
+    if (!Object.hasOwn(current, key))
+      throw new CapabilityError('AUTH_POINTER_NOT_FOUND');
+    current = (current as Record<string, unknown>)[key];
   }
   return current;
 }
@@ -515,6 +555,9 @@ function applicationSecretName(
 }
 
 export function createAuthService(options: {
+  exchange?: import('../policies/service.ts').Policy<'accounts-exchange'>;
+  renewal?: import('../policies/service.ts').Policy<'accounts-renewal'>;
+  enabled?: () => boolean;
   store: AuthStore;
   privateNetworkAllowlist?: () => Promise<readonly string[]>;
   execute?: typeof execute;
@@ -528,16 +571,48 @@ export function createAuthService(options: {
   /** Same DNS/proxy wiring as collector HTTP so login verification works behind DoH/fake-IP. */
   resolve?: HttpDependencies['resolve'];
   proxy?: string;
+  proxyProvider?: () => Promise<string | undefined>;
   /** Trusted host transport; production defaults to the public-network broker. */
   request?: HttpRequester;
 }): AuthService {
   const runCode = options.execute ?? execute;
   const runComputation = options.executeComputation ?? runCode;
+  let stopping = new AbortController();
+  let closed = false;
+  let draining: Promise<void> | undefined;
+  const preparations = new Set<Promise<void>>();
+  function assertAvailable() {
+    if (options.enabled?.() === false) throw new CollectionError('APPLICATION_DISABLED');
+    if (stopping.signal.aborted) throw new CollectionError('SERVICE_RESTARTED');
+  }
+  function beginPreparation() {
+    assertAvailable();
+    const pending = Promise.withResolvers<void>();
+    preparations.add(pending.promise);
+    return () => {
+      preparations.delete(pending.promise);
+      pending.resolve();
+    };
+  }
+  const protocolRequests = new Set<Promise<void>>();
   const sessions = new Map<string, LoginSession>();
   const byConnection = new Map<string, string>();
   const drafts = new Map<string, AuthConnectionRecord>();
+  const identityCommits = new Map<string, Promise<void>>();
   const refreshes = new Map<string, Promise<string>>();
   const loginStarts = new Map<string, Promise<LoginSessionView>>();
+  const preparingLogins = new Set<StartReceipt>();
+  type StartReceipt = {
+    hash: string;
+    promise: Promise<LoginSessionView>;
+    sessionId?: string;
+    clientId: string;
+    cancelled: boolean;
+  };
+  const pendingLoginRequests = new Set<StartReceipt>();
+  const cancellingClients = new Map<string, Promise<void>>();
+  const startReceipts = new Map<string, StartReceipt>();
+  let startDigestKey = randomBytes(32);
   const refreshFailures = new Map<
     string,
     { until: number; credentialHash: string; error: CollectionError }
@@ -612,17 +687,99 @@ export function createAuthService(options: {
     return ref.account.key;
   }
 
+  async function requestFor(
+    connection: AuthConnectionRecord,
+    policy: HttpPolicy,
+  ): Promise<HttpRequester> {
+    if (options.request) return options.request;
+    const proxy = connection.useProxy
+      ? ((await options.proxyProvider?.()) ?? options.proxy)
+      : undefined;
+    if (connection.useProxy && !proxy)
+      throw new CollectionError('PROXY_NOT_CONFIGURED');
+    return createHttpBroker(policy, {
+      privateNetworkAllowlist: options.privateNetworkAllowlist,
+      resolve: options.resolve,
+      ...(proxy ? { proxy } : {}),
+    });
+  }
+
+  async function protocolRequest(
+    connection: AuthConnectionRecord,
+    url: string,
+    init: {
+      method: 'GET' | 'POST';
+      headers?: HeadersInit;
+      body?: string;
+      signal?: AbortSignal;
+    },
+    session?: LoginSession,
+  ): Promise<Response> {
+    const signals = [
+      stopping.signal,
+      ...(session ? [session.lifetime.signal] : []),
+      ...(init.signal ? [init.signal] : []),
+    ];
+    const signal = AbortSignal.any(signals);
+    if (signal.aborted) throw new CapabilityError('AUTH_CANCELLED');
+    const pending = Promise.withResolvers<void>();
+    protocolRequests.add(pending.promise);
+    session?.protocolRequests.add(pending.promise);
+    try {
+      const timeoutMs = Math.max(
+        1,
+        Math.min(15_000, session ? session.deadline - Date.now() : 15_000),
+      );
+      const request = await requestFor(connection, {
+        maxRedirects: 0,
+        maxTextBytes: 1024 * 1024,
+        timeoutMs,
+      });
+      const response = await request(
+        url,
+        {
+          method: init.method,
+          headers: Object.fromEntries(new Headers(init.headers)),
+          body: init.body,
+          maxRedirects: 0,
+          maxBytes: 1024 * 1024,
+          timeoutMs,
+        },
+        signal,
+      );
+      if (signal.aborted) throw new CapabilityError('AUTH_CANCELLED');
+      return new Response(
+        [204, 205, 304].includes(response.status)
+          ? null
+          : Uint8Array.from(response.body),
+        {
+          status: response.status,
+          headers: response.headers,
+        },
+      );
+    } finally {
+      protocolRequests.delete(pending.promise);
+      session?.protocolRequests.delete(pending.promise);
+      pending.resolve();
+    }
+  }
+
   async function oidcIdentity(
+    connection: AuthConnectionRecord,
     profile: OAuthProfile,
     data: Record<string, unknown>,
     nonce?: string,
+    session?: LoginSession,
   ) {
     if (!profile.oidc) return undefined;
     if (typeof data.id_token !== 'string')
       throw new CollectionError('AUTH_OAUTH_ID_TOKEN_MISSING');
     const { payload } = await jwtVerify(
       data.id_token,
-      createRemoteJWKSet(new URL(profile.oidc.jwksUri)),
+      createRemoteJWKSet(new URL(profile.oidc.jwksUri), {
+        [customFetch]: (url, init) =>
+          protocolRequest(connection, url, init, session),
+      }),
       {
         issuer: profile.oidc.issuer,
         audience: profile.oidc.audience,
@@ -668,16 +825,117 @@ export function createAuthService(options: {
       spec: CallbackSpec;
     }
   >();
-  const MAX_SESSIONS = 4;
+  const MAX_SESSIONS = authSessionLimits.activeLogins;
   const TERMINAL_TTL = 10 * 60 * 1000;
 
+  function reserveLogin(receipt: StartReceipt) {
+    assertLoginAvailable(receipt);
+    if (preparingLogins.has(receipt)) return;
+    const active = [...sessions.values()].filter(session =>
+      ['waiting_user', 'validating'].includes(session.status),
+    ).length;
+    if (preparingLogins.size + active >= MAX_SESSIONS)
+      throw new CollectionError('AUTH_LIMIT', '同时登录会话过多');
+    preparingLogins.add(receipt);
+  }
+
+  function assertLoginAvailable(receipt: StartReceipt) {
+    assertAvailable();
+    if (receipt.cancelled)
+      throw new CollectionError('LOGIN_SESSION_UNAVAILABLE', '登录所属客户端已停止，请读取已保存账号。');
+  }
+  async function loginRequest(
+    intent: unknown,
+    request: LoginStartOptions,
+    launch: (receipt: StartReceipt) => Promise<LoginSessionView>,
+  ) {
+    assertAvailable();
+    const clientId = request.clientId ?? 'owner';
+    if (cancellingClients.has(clientId))
+      throw new CollectionError('LOGIN_SESSION_UNAVAILABLE');
+    const parsed = z
+      .object(authLoginRequestFields)
+      .safeParse({ requestId: request.requestId, retry: request.retry });
+    if (!parsed.success || (parsed.data.retry && !parsed.data.requestId))
+      throw new CollectionError('INVALID_ARGUMENT', '登录请求标识不合法');
+    const key = parsed.data.requestId
+      ? JSON.stringify([clientId, parsed.data.requestId])
+      : undefined;
+    let hash = '';
+    if (key) {
+      try {
+        hash = createHmac('sha256', startDigestKey)
+          .update(canonical(asJson(JSON.parse(JSON.stringify(intent)))))
+          .digest('hex');
+      } catch {
+        throw new CollectionError('INVALID_ARGUMENT', '登录请求参数不合法');
+      }
+      const previous = startReceipts.get(key);
+      if (previous) {
+        if (previous.hash !== hash)
+          throw new CollectionError(
+            'INPUT_CONFLICT',
+            '同一登录请求的参数已改变，请读取原状态或明确重新开始。',
+          );
+        if (!previous.sessionId) await previous.promise;
+        const session = previous.sessionId
+          ? sessions.get(previous.sessionId)
+          : undefined;
+        if (!session)
+          throw new CollectionError(
+            'LOGIN_SESSION_UNAVAILABLE',
+            '原登录请求已不可用，请检查已保存账号，再明确重新开始。',
+          );
+        return view(session);
+      }
+      if (parsed.data.retry)
+        throw new CollectionError(
+          'LOGIN_SESSION_UNAVAILABLE',
+          '原登录请求已不可用，请检查已保存账号，再明确重新开始。',
+        );
+      if (startReceipts.size >= authSessionLimits.startRequests)
+        throw new CollectionError(
+          'AUTH_LIMIT',
+          '保留的登录请求过多，请稍后再试。',
+        );
+    }
+    const release = beginPreparation();
+    const receipt: StartReceipt = {
+      hash,
+      clientId,
+      cancelled: false,
+      promise: undefined!,
+    };
+    receipt.promise = Promise.resolve()
+      .then(() => {
+        assertLoginAvailable(receipt);
+        return launch(receipt);
+      })
+      .then((result) => {
+        receipt.sessionId = result.sessionId;
+        return result;
+      })
+      .catch((error) => {
+        if (key && !receipt.sessionId && startReceipts.get(key) === receipt)
+          startReceipts.delete(key);
+        throw error;
+      })
+      .finally(() => {
+        pendingLoginRequests.delete(receipt);
+        preparingLogins.delete(receipt);
+        release();
+      });
+    pendingLoginRequests.add(receipt);
+    if (key) startReceipts.set(key, receipt);
+    return receipt.promise;
+  }
   const publicBase = options.publicBaseUrl.replace(/\/$/, '');
 
-  function redact(session: LoginSession, text: string): string {
+  function redact(session: LoginSession, text: string, minimumSecretLength = 4): string {
     let result = text;
     for (const entry of session.refs.values()) {
       if (!entry.secret) continue;
-      if (typeof entry.value === 'string' && entry.value.length >= 4)
+      if (typeof entry.value === 'string' && entry.value.length >= minimumSecretLength)
         result = result.split(entry.value).join('[redacted]');
     }
     return result;
@@ -798,16 +1056,37 @@ export function createAuthService(options: {
       );
     return JSON.stringify(list);
   }
+  function checkRefBudget(session: LoginSession, bytes: number) {
+    if (
+      session.resourceLimitHit ||
+      session.refs.size >= authSessionLimits.handles ||
+      session.sealedBytes + bytes > authSessionLimits.sealedBytes
+    ) {
+      session.resourceLimitHit = true;
+      throw new CapabilityError('AUTH_RESOURCE_LIMIT');
+    }
+  }
   function putRef(
     session: LoginSession,
     value: AuthJson,
     input: Partial<RefValue> = {},
   ): AuthRef {
-    if (session.refs.size >= 2048)
-      throw new CapabilityError('AUTH_RESOURCE_LIMIT');
+    if (
+      session.lifetime.signal.aborted ||
+      ['succeeded', 'failed', 'expired', 'cancelled'].includes(session.status)
+    )
+      throw new CapabilityError('AUTH_CANCELLED');
+    checkRefBudget(session, 0);
+    const valueBytes = Buffer.byteLength(
+      typeof value === 'string' ? value : canonical(value),
+    );
+    const bytes = Math.max(valueBytes, input.raw?.byteLength ?? 0);
+    checkRefBudget(session, bytes);
+    session.sealedBytes += bytes;
     const ref = randomUUID();
     session.refs.set(ref, {
       value,
+      valueBytes,
       sources: input.sources ?? (input.kind === 'oauth_bundle' ? [ref] : []),
       ...(input.observation ? { observation: input.observation } : {}),
       ...(input.account ? { account: input.account } : {}),
@@ -887,7 +1166,7 @@ export function createAuthService(options: {
       'cookies',
       String((page.value as { sessionId?: string }).sessionId),
       {},
-      new AbortController().signal,
+      executionBudget(session, 15_000).signal,
     );
     const filtered = filterCookies(
       session.connection.policy.cookieDomains,
@@ -922,37 +1201,57 @@ export function createAuthService(options: {
     allowProtocolPrivate = false,
     requestUrl?: string,
   ): AuthJson {
-    if (isRef(value)) {
-      const entry = getRef(session, value);
-      if (
-        entry.requestAt &&
-        useAt.length &&
-        !entry.requestAt.includes(requestUrl ?? '')
-      )
-        throw new CapabilityError('AUTH_DESTINATION_DENIED');
-      if (entry.protocolPrivate && !allowProtocolPrivate)
-        throw new CapabilityError('AUTH_REF_FORBIDDEN');
-      if (
-        entry.secret &&
-        entry.useAt.length &&
-        useAt.length &&
-        !entry.useAt.some((origin) => useAt.includes(origin))
-      )
-        throw new CapabilityError('AUTH_DESTINATION_DENIED');
-      return entry.value;
+    let remaining = authSessionLimits.sealedBytes;
+    function spend(bytes: number) {
+      remaining -= bytes;
+      if (remaining < 0) {
+        session.resourceLimitHit = true;
+        throw new CapabilityError('AUTH_RESOURCE_LIMIT');
+      }
     }
-    if (Array.isArray(value))
-      return value.map((item) =>
-        resolve(session, item, useAt, allowProtocolPrivate, requestUrl),
+    function read(value: SecureValue): AuthJson {
+      if (isRef(value)) {
+        const entry = getRef(session, value);
+        if (
+          entry.requestAt &&
+          useAt.length &&
+          !entry.requestAt.includes(requestUrl ?? '')
+        )
+          throw new CapabilityError('AUTH_DESTINATION_DENIED');
+        if (entry.protocolPrivate && !allowProtocolPrivate)
+          throw new CapabilityError('AUTH_REF_FORBIDDEN');
+        if (
+          entry.secret &&
+          entry.useAt.length &&
+          useAt.length &&
+          !entry.useAt.some((origin) => useAt.includes(origin))
+        )
+          throw new CapabilityError('AUTH_DESTINATION_DENIED');
+        spend(entry.valueBytes);
+        return entry.value;
+      }
+      if (Array.isArray(value)) {
+        spend(2 + Math.max(0, value.length - 1));
+        return value.map(read);
+      }
+      if (value && typeof value === 'object') {
+        const entries = Object.entries(value);
+        spend(2 + Math.max(0, entries.length - 1));
+        return Object.fromEntries(
+          entries.map(([key, item]) => {
+            spend(Buffer.byteLength(JSON.stringify(key)) + 1);
+            return [key, read(item)];
+          }),
+        );
+      }
+      spend(
+        Buffer.byteLength(
+          typeof value === 'string' ? value : canonical(value as AuthJson),
+        ),
       );
-    if (value && typeof value === 'object')
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [
-          key,
-          resolve(session, item, useAt, allowProtocolPrivate, requestUrl),
-        ]),
-      );
-    return value as AuthJson;
+      return value as AuthJson;
+    }
+    return read(value);
   }
   function hasSecretRef(session: LoginSession, value: SecureValue): boolean {
     if (isRef(value)) return getRef(session, value).secret;
@@ -1084,13 +1383,15 @@ export function createAuthService(options: {
     session.finishedAt = Date.now();
     void cleanup(session, true);
   }
-  function cleanup(
-    session: LoginSession,
-    closeBrowser: boolean,
-  ): Promise<void> {
+  function cleanup(session: LoginSession, closeBrowser: boolean): Promise<void> {
     if (session.cleanup) return session.cleanup;
     session.cleanup = Promise.resolve().then(async () => {
+      session.lifetime.abort();
       session.eventAbort?.abort();
+      if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
+      session.deadlineTimer = undefined;
+      await Promise.allSettled([...session.protocolRequests]);
+      if (session.persistence) await Promise.allSettled([session.persistence]);
       if (session.timer) clearTimeout(session.timer);
       session.timer = undefined;
       if (closeBrowser && session.browserScope)
@@ -1101,11 +1402,7 @@ export function createAuthService(options: {
         byConnection.delete(session.connection.id);
       byConnection.delete(session.lockKey.slice(5));
       drafts.delete(session.lockKey.slice(5));
-      try {
-        session.lockToken.release();
-      } catch {
-        // already released
-      }
+      if (session.mode === 'login') session.lockToken.release();
       for (const [state, receiver] of [...customStates.entries()] as Array<
         [string, { sessionId: string }]
       >) {
@@ -1117,17 +1414,31 @@ export function createAuthService(options: {
       for (const [state, entry] of oauthStates.entries())
         if (entry.sessionId === session.id) oauthStates.delete(state);
       for (const operation of session.operations.values()) {
+        if (operation.timer) clearTimeout(operation.timer);
+        operation.timer = undefined;
         if (operation.state) oauthStates.delete(operation.state);
       }
-      const ttl = setTimeout(() => {
+      session.refs.clear();
+      session.sealedBytes = 0;
+      session.operations.clear();
+      session.callbacks.clear();
+      session.browserRefs.clear();
+      session.state = null;
+      session.interaction = null;
+      session.cookieJar = createCookieJar();
+      session.prepared = { code: '', hash: session.prepared.hash };
+      session.computations = {};
+      session.driver = { ...session.driver, code: '', computations: {} };
+      session.retentionTimer = setTimeout(() => {
         if (
-          ['succeeded', 'failed', 'expired', 'cancelled'].includes(
-            session.status,
-          )
-        )
+          ['succeeded', 'failed', 'expired', 'cancelled'].includes(session.status)
+        ) {
           sessions.delete(session.id);
+          for (const [key, receipt] of startReceipts)
+            if (receipt.sessionId === session.id) startReceipts.delete(key);
+        }
       }, TERMINAL_TTL);
-      ttl.unref?.();
+      session.retentionTimer.unref?.();
     });
     return session.cleanup;
   }
@@ -1335,21 +1646,16 @@ export function createAuthService(options: {
       throw new CapabilityError('AUTH_IDENTITY_INVALID');
     let ok = observation.status === rule.status;
     if (ok && rule.computation) {
+      if (!Object.hasOwn(session.computations, rule.computation))
+        throw new CapabilityError('AUTH_COMPUTE_NOT_FOUND');
       const module = session.computations[rule.computation];
       if (!module) throw new CapabilityError('AUTH_COMPUTE_NOT_FOUND');
-      const result = await runComputation({
-        prepared: module,
-        ...executionBudget(session, 5000),
-        input: {
-          input: {
-            response: { status: observation.status, body: entry.value },
-          },
-          now: nowIso(),
-        },
-        contextFactory: computationContextFactory,
-        capabilities: { 'auth.randomBytes': async () => [] },
-        limits: { timeoutMs: 5000, maxCalls: 2 },
-      });
+      const result = await computeInSession(
+        session,
+        module,
+        { response: { status: observation.status, body: entry.value } },
+        { 'auth.randomBytes': async () => [] },
+      );
       ok = result === true;
     } else if (ok && rule.pointer !== undefined) {
       try {
@@ -1461,7 +1767,7 @@ export function createAuthService(options: {
           const message =
             error instanceof Error &&
             (/^AUTH_[A-Z0-9_]+$/.test(error.message) ||
-              /^(HTTP_(TIMEOUT|FAILED|ABORTED|BODY_LIMIT|HEADER_LIMIT|STATUS_[0-9]{3})|NETWORK_DENIED|REDIRECT_LIMIT|URL_LIMIT|INVALID_HTTP_HEADER|INVALID_HTTP_METHOD|BROWSER_(OPERATION_FAILED|UNAVAILABLE|CANCELLED|TIMEOUT|SESSION_NOT_FOUND|SESSION_INVALID|RESULT_TOO_LARGE|LIMIT|FRAME_NOT_FOUND|DIALOG_NOT_FOUND))$/.test(
+              /^(HTTP_(TIMEOUT|FAILED|ABORTED|BODY_LIMIT|HEADER_LIMIT|STATUS_[0-9]{3})|NETWORK_DENIED|REDIRECT_LIMIT|URL_LIMIT|INVALID_HTTP_HEADER|INVALID_HTTP_METHOD|BROWSER_(EGRESS_CONFIG_INVALID|EGRESS_NOT_CONFIGURED|EGRESS_UNSUPPORTED|OPERATION_FAILED|UNAVAILABLE|CANCELLED|TIMEOUT|SESSION_NOT_FOUND|SESSION_INVALID|RESULT_TOO_LARGE|LIMIT|FRAME_NOT_FOUND|DIALOG_NOT_FOUND))$/.test(
                 error.message,
               ))
               ? error.message
@@ -1473,49 +1779,30 @@ export function createAuthService(options: {
     return {
       'auth.compute': cap(async (args) => {
         const options = args[0] as { name?: unknown; input?: SecureValue };
-        if (session.computeCalls >= 100 || session.computeMs >= 10_000)
-          throw new CapabilityError('AUTH_COMPUTE_LIMIT');
-        session.computeCalls++;
-        const started = Date.now();
         if (!options || typeof options.name !== 'string')
           throw new CapabilityError('AUTH_COMPUTE_INVALID');
-        if (!session.driver.computations[options.name])
+        if (!Object.hasOwn(session.driver.computations, options.name) || !Object.hasOwn(session.computations, options.name))
           throw new CapabilityError('AUTH_COMPUTE_NOT_FOUND');
         if (hasSecretRef(session, options.input ?? null) && !allowSecretCompute)
           throw new CapabilityError('AUTH_COMPUTE_DENIED');
         const input = resolve(session, options.input ?? null, []);
         const prepared = session.computations[options.name];
         let randomUsed = 0;
-        const result = await runComputation({
-          prepared,
-          ...executionBudget(session, 5000),
-          input: { input, now: nowIso() },
-          contextFactory: computationContextFactory,
-          capabilities: {
-            'auth.randomBytes': async (values) => {
-              const length = values[0];
-              if (
-                typeof length !== 'number' ||
-                !Number.isInteger(length) ||
-                length < 0 ||
-                length > 4096 ||
-                randomUsed + length > 16 * 1024
-              )
-                throw new CapabilityError('AUTH_COMPUTE_LIMIT');
-              randomUsed += length;
-              return [...randomBytes(length)];
-            },
-          },
-          limits: {
-            timeoutMs: 5000,
-            maxCalls: 10,
-            maxMessageChars: 512 * 1024,
-            memoryBytes: 256 * 1024 * 1024,
+        const result = await computeInSession(session, prepared, input, {
+          'auth.randomBytes': async (values) => {
+            const length = values[0];
+            if (
+              typeof length !== 'number' ||
+              !Number.isInteger(length) ||
+              length < 0 ||
+              length > 4096 ||
+              randomUsed + length > 16 * 1024
+            )
+              throw new CapabilityError('AUTH_COMPUTE_LIMIT');
+            randomUsed += length;
+            return [...randomBytes(length)];
           },
         });
-        session.computeMs += Date.now() - started;
-        if (session.computeMs > 10_000)
-          throw new CapabilityError('AUTH_COMPUTE_LIMIT');
         return putRef(session, result, {
           secret: hasSecretRef(session, options.input ?? null),
           useAt: intersectUseAt(session, options.input ?? null),
@@ -1662,7 +1949,7 @@ export function createAuthService(options: {
           sources: sourcesOf(session, args[0]),
         });
       },
-      'auth.values.test': async (args) => {
+      'auth.values.test': cap(async (args) => {
         const entry = getRef(session, args[0]);
         const rule = args[1] as {
           op?: string;
@@ -1674,12 +1961,38 @@ export function createAuthService(options: {
         if (rule?.op === 'exists') return value !== null && value !== undefined;
         if (rule?.op === 'equals') return text === String(rule.expected ?? '');
         if (rule?.op === 'matches') {
-          if (typeof rule.pattern !== 'string' || rule.pattern.length > 256)
+          if (
+            typeof rule.pattern !== 'string' ||
+            rule.pattern.length > 256 ||
+            Buffer.byteLength(text) > 64 * 1024
+          )
             throw new CapabilityError('AUTH_TEST_INVALID');
-          return new RegExp(rule.pattern).test(text);
+          const prepared = await (valueTestProgram ??= compile(
+            `import type { AuthComputation } from '@omniweaver/collector-sdk/auth';
+             export default ((ctx) => {
+               const input = ctx.input as { text: string; pattern: string };
+               try { return new RegExp(input.pattern).test(input.text); }
+               catch { return null; }
+             }) satisfies AuthComputation;`,
+            {
+              moduleName: '@omniweaver/collector-sdk/auth',
+              declarations: authDeclarations,
+              entryCheck: authComputationEntryCheck,
+            },
+          ));
+          const result = await computeInSession(
+            session,
+            prepared,
+            { text, pattern: rule.pattern },
+            {},
+            1000,
+          );
+          if (typeof result !== 'boolean')
+            throw new CapabilityError('AUTH_TEST_INVALID');
+          return result;
         }
         throw new CapabilityError('AUTH_TEST_INVALID');
-      },
+      }),
       'auth.assets.image': async (args) => {
         const input = args[0] as
           { response?: AuthRef; qrText?: unknown } | undefined;
@@ -1690,8 +2003,9 @@ export function createAuthService(options: {
           const resolved = resolve(session, input.qrText as never, []);
           const text =
             typeof resolved === 'string' ? resolved : canonical(resolved);
-          if (!text) throw new CapabilityError('AUTH_IMAGE_INVALID');
-          const image = await QRCode.toBuffer(text.slice(0, 4096), {
+          if (!text || !text.isWellFormed() || text.length > authSessionLimits.qrTextCharacters)
+            throw new CapabilityError('AUTH_IMAGE_INVALID');
+          const image = await QRCode.toBuffer(text, {
             type: 'png',
             margin: 1,
             width: 320,
@@ -1737,7 +2051,7 @@ export function createAuthService(options: {
             'cookies',
             browserSessionId,
             {},
-            new AbortController().signal,
+            executionBudget(session, 15_000).signal,
           );
         } else {
           const jar = await session.cookieJar.serialize();
@@ -1885,7 +2199,7 @@ export function createAuthService(options: {
             provider: provider.data,
             waitUntil: 'domcontentloaded',
           },
-          new AbortController().signal,
+          executionBudget(session, 15_000).signal,
         );
         const page = putRef(session, result, {
           secret: false,
@@ -1912,8 +2226,8 @@ export function createAuthService(options: {
           network: 'network',
           screenshot: 'screenshot',
         };
+        if (!Object.hasOwn(map, name)) throw new CapabilityError('AUTH_BROWSER_INVALID');
         const command = map[name];
-        if (!command) throw new CapabilityError('AUTH_BROWSER_INVALID');
         const paramsInput = (args[2] ?? {}) as SecureValue;
         const secretFill = hasSecretRef(session, paramsInput);
         const params = resolve(session, paramsInput, page.useAt);
@@ -1941,7 +2255,7 @@ export function createAuthService(options: {
           command,
           browserSessionId,
           params,
-          new AbortController().signal,
+          executionBudget(session, 15_000).signal,
         );
         if (command === 'screenshot') {
           const asset = result as { assetId?: string };
@@ -2004,7 +2318,7 @@ export function createAuthService(options: {
           'evaluateWithInput',
           String((page.value as { sessionId?: string }).sessionId),
           { expression: input.expression, input: value },
-          new AbortController().signal,
+          executionBudget(session, 15_000).signal,
         );
         return {
           ref: putRef(session, result, {
@@ -2031,7 +2345,7 @@ export function createAuthService(options: {
           'close',
           String((page.value as { sessionId?: string }).sessionId),
           {},
-          new AbortController().signal,
+          executionBudget(session, 15_000).signal,
         );
         session.browserRefs.delete((args[0] as AuthRef).ref);
         return null;
@@ -2343,27 +2657,22 @@ export function createAuthService(options: {
       url.protocol !== 'https:'
     )
       throw new CapabilityError('AUTH_HTTPS_REQUIRED');
-    const requestFn =
-      options.request ??
-      createHttpBroker(
-        {
-          maxTextBytes: 8 * 1024 * 1024,
-          maxBinaryBytes: 16 * 1024 * 1024,
-          timeoutMs: 20_000,
-          // A redirect can leave the approved grant origin/path. Drivers should
-          // request the final endpoint explicitly instead.
-          maxRedirects: 0,
-        },
-        {
-          privateNetworkAllowlist: options.privateNetworkAllowlist,
-          ...(options.resolve ? { resolve: options.resolve } : {}),
-          ...(options.proxy ? { proxy: options.proxy } : {}),
-        },
+    const requestFn = await requestFor(session.connection, {
+      maxTextBytes: 8 * 1024 * 1024,
+      maxBinaryBytes: 16 * 1024 * 1024,
+      timeoutMs: 20_000,
+      // An approved grant is an exact destination boundary, not redirect authority.
+      maxRedirects: 0,
+    });
+    const signal = executionBudget(session, timeoutMs ?? 20_000).signal;
+    const abortError = () =>
+      new CapabilityError(
+        stopping.signal.aborted ||
+          session.lifetime.signal.aborted ||
+          session.eventAbort?.signal.aborted
+          ? 'AUTH_CANCELLED'
+          : 'HTTP_TIMEOUT',
       );
-    const signal =
-      timeoutMs === undefined
-        ? new AbortController().signal
-        : AbortSignal.timeout(timeoutMs);
     const response = await requestFn(
       url.href,
       {
@@ -2375,19 +2684,20 @@ export function createAuthService(options: {
       },
       signal,
     ).catch((error) => {
-      if (timeoutMs !== undefined && signal.aborted)
-        throw new CapabilityError('HTTP_TIMEOUT');
+      if (signal.aborted) throw abortError();
       throw error;
     });
-    if (timeoutMs !== undefined && signal.aborted)
-      throw new CapabilityError('HTTP_TIMEOUT');
+    if (signal.aborted) throw abortError();
+    const responseCookies = session.cookieJar;
     for (const cookie of response.setCookies) {
       try {
-        await session.cookieJar.setCookie(cookie, response.url);
+        await responseCookies.setCookie(cookie, response.url);
       } catch {
         // Ignore malformed third-party cookies.
       }
     }
+    if (signal.aborted) throw abortError();
+    checkRefBudget(session, response.body.byteLength);
     const text = response.body.toString('utf8');
     let parsed: AuthJson = text;
     try {
@@ -2445,13 +2755,7 @@ export function createAuthService(options: {
     for (const output of Object.keys(credentials))
       if (!method.outputs.includes(output))
         throw new CollectionError('AUTH_CREDENTIAL_OUTPUT_INVALID');
-    const values: Array<{
-      output: string;
-      secretName: string;
-      format: any;
-      value: string;
-      useAt: string[];
-    }> = [];
+    const values: CredentialCommitValue[] = [];
     for (const output of method.outputs) {
       const ref = credentials[output];
       const targets = session.connection.credentialTargets.filter(
@@ -2488,10 +2792,10 @@ export function createAuthService(options: {
                 ? Array.isArray(raw)
                   ? raw
                       .filter((item) => item && typeof item === 'object')
-                      .map(
-                        (item) =>
-                          `${(item as any).name}=${(item as any).value}`,
-                      )
+                      .map((item) => {
+                        const cookie = item as Record<string, AuthJson>;
+                        return `${cookie.name}=${cookie.value}`;
+                      })
                       .join('; ')
                   : typeof raw === 'string'
                     ? raw
@@ -2514,10 +2818,18 @@ export function createAuthService(options: {
     session: LoginSession,
     output: Extract<AuthOutput, { outcome: 'complete' }>,
   ) {
-    if (
-      ['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status)
-    )
+    if (['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status))
       return;
+    if (output.refresh !== undefined) {
+      const recipe = authRefreshSchema.safeParse(output.refresh);
+      const hasSessionReference = (value: unknown): boolean => {
+        if (typeof value === 'string') return session.refs.has(value);
+        if (!value || typeof value !== 'object') return false;
+        return Object.values(value).some(hasSessionReference);
+      };
+      if (!recipe.success || hasSessionReference(recipe.data.data))
+        throw new CollectionError('AUTH_DRIVER_OUTPUT_INVALID');
+    }
     const verification = output.verification?.status;
     if (verification !== 'verified' && verification !== 'unverified')
       throw new CollectionError('AUTH_DRIVER_OUTPUT_INVALID');
@@ -2536,131 +2848,182 @@ export function createAuthService(options: {
     if (method.verification === 'required' && verification !== 'verified')
       throw new CollectionError('AUTH_VERIFICATION_REQUIRED');
     const identity = await accountIdentity(session, output);
-    if (session.mode === 'verify') {
-      await options.store.markVerified(
-        session.connection,
-        verification === 'verified',
-        identity,
-        session.accountName,
-      );
-      session.status = 'succeeded';
-      session.result = {
-        credentialsSaved: true,
-        identity:
-          identity || session.connection.accountKey ? 'identified' : 'unknown',
-        verification: verification === 'verified' ? 'verified' : 'unverified',
-        connectionId: session.connection.id,
-        savedAt: nowIso(),
-      };
-      session.finishedAt = Date.now();
-      await cleanup(session, true);
+    if (['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status))
       return;
-    }
-    const { values } = resolveTargets(session, output.credentials);
-    if (values.some((value) => isMaskedSecret(value.value)))
-      throw new CollectionError('AUTH_CREDENTIAL_MASKED');
-    if (
-      session.mode === 'login' &&
-      !session.draft &&
-      session.connection.accountKey &&
-      !identity &&
-      !session.identityResetConfirmed
-    ) {
-      session.pendingCommit = output;
-      if (session.timer) clearTimeout(session.timer);
-      session.timer = undefined;
-      session.interaction = validateDraft(session, {
-        title: '无法确认本次登录的账号',
-        blocks: [
-          {
-            type: 'text',
-            text: '本次登录未能识别账号，尚未覆盖原凭据。你可以另存为独立记录；若选择替换，原账号身份和用户名会被清除，关联来源将使用本次凭据。关闭窗口会保留原记录。',
-          },
-        ],
-        fields: [],
-        actions: [
-          {
-            id: 'identity-save-new',
-            label: '另存为独立记录',
-            submitFields: [],
-          },
-          {
-            id: 'identity-replace',
-            label: '替换并清除原身份',
-            submitFields: [],
-          },
-        ],
-      });
-      session.status = 'waiting_user';
-      return;
-    }
-    let expiresAt: string | undefined;
-    for (const value of values) {
-      if (value.format !== 'oauth2') continue;
-      try {
-        const bundle = JSON.parse(value.value) as { expires_at?: unknown };
-        if (typeof bundle.expires_at === 'string')
-          expiresAt = bundle.expires_at;
-      } catch {
-        // A custom oauth2-shaped output may not be JSON; it is still stored.
+    const finish = async () => {
+      if (
+        ['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status)
+      )
+        return;
+      if (Date.now() >= session.deadline) {
+        cancelSession(session, 'expired');
+        return;
       }
-    }
-    const existing = identity
-      ? (await options.store.listConnections()).find(
-          (item) =>
-            item.id !== session.connection.id &&
-            item.driverKey === session.connection.driverKey &&
-            item.authContextKey === session.connection.authContextKey &&
-            item.accountKey === identity,
-        )
-      : undefined;
-    if (existing && !session.draft)
-      throw new CollectionError('AUTH_ACCOUNT_EXISTS');
-    const identityLock = existing
-      ? options.locks.acquire(`auth:${existing.id}`, 'credential replacement')
-      : undefined;
-    let committedId: string;
-    try {
-      committedId = await options.store.commitCredentials({
-        connection: session.connection,
-        driver: session.driver,
-        method: session.method,
-        values,
-        draft: session.draft,
-        accountKey: identity,
-        accountName: session.accountName,
-        partial: session.mode === 'refresh',
-        allowIdentityReset: session.identityResetConfirmed,
-        verification: verification === 'verified' ? 'verified' : 'unverified',
-        metadata: output.refresh
-          ? {
-              refresh: output.refresh.data,
-              notBefore: output.refresh.notBefore,
-            }
-          : undefined,
-        expiresAt,
-      });
-    } finally {
-      identityLock?.release();
-    }
-    if (session.draft) {
-      drafts.delete(session.connection.id);
-      session.connection = (await options.store.getConnection(committedId))!;
-    }
-    session.status = 'succeeded';
-    session.result = {
-      credentialsSaved: true,
-      identity:
-        identity ||
-        (session.mode === 'refresh' && session.connection.accountKey)
-          ? 'identified'
-          : 'unknown',
-      verification: verification === 'verified' ? 'verified' : 'unverified',
-      connectionId: committedId,
-      savedAt: nowIso(),
+      if (session.mode === 'verify') {
+        session.persistence = (async () => {
+          await options.store.markVerified(
+            session.connection,
+            verification === 'verified',
+            identity,
+            session.accountName,
+          );
+          session.status = 'succeeded';
+          session.result = {
+            credentialsSaved: true,
+            identity:
+              identity || session.connection.accountKey
+                ? 'identified'
+                : 'unknown',
+            verification: verification === 'verified' ? 'verified' : 'unverified',
+            connectionId: session.connection.id,
+            savedAt: nowIso(),
+          };
+          session.finishedAt = Date.now();
+        })();
+        await session.persistence;
+        await cleanup(session, true);
+        return;
+      }
+      const { values } = resolveTargets(session, output.credentials);
+      if (values.some((value) => isMaskedSecret(value.value)))
+        throw new CollectionError('AUTH_CREDENTIAL_MASKED');
+      if (
+        session.mode === 'login' &&
+        !session.draft &&
+        session.connection.accountKey &&
+        !identity &&
+        !session.identityResetConfirmed
+      ) {
+        session.pendingCommit = output;
+        if (session.timer) clearTimeout(session.timer);
+        session.timer = undefined;
+        session.interaction = validateDraft(session, {
+          title: '无法确认本次登录的账号',
+          blocks: [
+            {
+              type: 'text',
+              text: '本次登录未能识别账号，尚未覆盖原凭据。你可以另存为独立记录；若选择替换，原账号身份和用户名会被清除，关联来源将使用本次凭据。关闭窗口会保留原记录。',
+            },
+          ],
+          fields: [],
+          actions: [
+            {
+              id: 'identity-save-new',
+              label: '另存为独立记录',
+              submitFields: [],
+            },
+            {
+              id: 'identity-replace',
+              label: '替换并清除原身份',
+              submitFields: [],
+            },
+          ],
+        });
+        session.status = 'waiting_user';
+        return;
+      }
+      let expiresAt: string | undefined;
+      for (const value of values) {
+        if (value.format !== 'oauth2') continue;
+        try {
+          const bundle = JSON.parse(value.value) as { expires_at?: unknown };
+          if (typeof bundle.expires_at === 'string')
+            expiresAt = bundle.expires_at;
+        } catch {
+          // A custom oauth2-shaped output may not be JSON; it is still stored.
+        }
+      }
+      const existing = identity
+        ? (await options.store.listConnections()).find(
+            (item) =>
+              item.id !== session.connection.id &&
+              item.driverKey === session.connection.driverKey &&
+              item.authContextKey === session.connection.authContextKey &&
+              item.accountKey === identity,
+          )
+        : undefined;
+      if (existing && !session.draft)
+        throw new CollectionError('AUTH_ACCOUNT_EXISTS');
+      if (
+        ['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status)
+      )
+        return;
+      if (Date.now() >= session.deadline) {
+        cancelSession(session, 'expired');
+        return;
+      }
+      const identityLock = existing
+        ? options.locks.acquire(`auth:${existing.id}`, 'credential replacement')
+        : undefined;
+      session.persistence = (async () => {
+        try {
+          const committedId = await options.store.commitCredentials({
+            connection: session.connection,
+            driver: session.driver,
+            method: session.method,
+            values,
+            draft: session.draft,
+            accountKey: identity,
+            accountName: session.accountName,
+            partial: session.mode === 'refresh',
+            allowIdentityReset: session.identityResetConfirmed,
+            verification: verification === 'verified' ? 'verified' : 'unverified',
+            metadata: output.refresh
+              ? {
+                  refresh: output.refresh.data,
+                  notBefore: output.refresh.notBefore,
+                }
+              : undefined,
+            expiresAt,
+          });
+          if (session.draft) {
+            drafts.delete(session.connection.id);
+            // The transaction's returned ID confirms the write. A follow-up read
+            // cannot turn that committed result into a failed login.
+            session.connection =
+              existing?.id === committedId
+                ? existing
+                : { ...session.connection, id: committedId };
+          }
+          session.status = 'succeeded';
+          session.result = {
+            credentialsSaved: true,
+            identity:
+              identity ||
+              (session.mode === 'refresh' && session.connection.accountKey)
+                ? 'identified'
+                : 'unknown',
+            verification: verification === 'verified' ? 'verified' : 'unverified',
+            connectionId: committedId,
+            savedAt: nowIso(),
+          };
+          session.finishedAt = Date.now();
+        } finally {
+          identityLock?.release();
+        }
+      })();
+      await session.persistence;
+      await cleanup(session, true);
     };
-    session.finishedAt = Date.now();
-    await cleanup(session, true);
+    if (!identity) return finish();
+    // Database convergence can select a connection created by another draft.
+    // Keep its identity lookup and completion in one owned serial section.
+    const key = canonical([
+      session.connection.driverKey,
+      session.connection.authContextKey,
+      identity,
+    ]);
+    const pending = (identityCommits.get(key) ?? Promise.resolve()).then(finish);
+    const settled = pending.then(
+      () => {},
+      () => {},
+    );
+    identityCommits.set(key, settled);
+    try {
+      await pending;
+    } finally {
+      if (identityCommits.get(key) === settled) identityCommits.delete(key);
+    }
   }
 
   function dispatchEvent(session: LoginSession, event: AuthEvent) {
@@ -2688,15 +3051,75 @@ export function createAuthService(options: {
     return {
       waitForCapacity: true,
       signal: session.eventAbort
-        ? AbortSignal.any([session.eventAbort.signal, deadline])
-        : deadline,
+        ? AbortSignal.any([
+            stopping.signal,
+            session.lifetime.signal,
+            session.eventAbort.signal,
+            deadline,
+          ])
+        : AbortSignal.any([stopping.signal, session.lifetime.signal, deadline]),
     };
   }
 
-  async function runEvent(session: LoginSession, event: AuthEvent) {
+  async function computeInSession(
+    session: LoginSession,
+    prepared: PreparedCode,
+    input: AuthJson,
+    capabilities: Record<string, Capability>,
+    maxMs = 5000,
+  ): Promise<AuthJson> {
     if (
-      ['succeeded', 'failed', 'expired', 'cancelled'].includes(session.status)
+      session.computeCalls >= 100 ||
+      session.computeMs >= 10_000 ||
+      Buffer.byteLength(canonical(input)) > 256 * 1024
     )
+      throw new CapabilityError('AUTH_COMPUTE_LIMIT');
+    session.computeCalls++;
+    const timeoutMs = Math.min(maxMs, 10_000 - session.computeMs);
+    const started = Date.now();
+    let result: AuthJson;
+    try {
+      result = await runComputation({
+        prepared,
+        ...executionBudget(session, timeoutMs),
+        input: { input, now: nowIso() },
+        contextFactory: computationContextFactory,
+        capabilities,
+        limits: {
+          timeoutMs,
+          maxCalls: 10,
+          maxMessageChars: 512 * 1024,
+          memoryBytes: 256 * 1024 * 1024,
+        },
+      });
+    } catch (error) {
+      if (
+        stopping.signal.aborted ||
+        session.lifetime.signal.aborted ||
+        session.eventAbort?.signal.aborted
+      )
+        throw new CapabilityError('AUTH_CANCELLED');
+      throw new CapabilityError(
+        error instanceof Error &&
+          /^(EXECUTION_(TIMEOUT|LIMIT|CANCELLED)\b|SANDBOX_TIMEOUT\b|AUTH_COMPUTE_LIMIT$)/.test(
+            error.message,
+          )
+          ? 'AUTH_COMPUTE_LIMIT'
+          : 'AUTH_COMPUTE_FAILED',
+      );
+    } finally {
+      session.computeMs += Date.now() - started;
+    }
+    if (
+      session.computeMs > 10_000 ||
+      Buffer.byteLength(canonical(result)) > 256 * 1024
+    )
+      throw new CapabilityError('AUTH_COMPUTE_LIMIT');
+    return result;
+  }
+
+  async function runEvent(session: LoginSession, event: AuthEvent) {
+    if (['succeeded', 'failed', 'expired', 'cancelled'].includes(session.status))
       return;
     if (session.eventCount++ >= 512) {
       failSession(session, 'AUTH_RESOURCE_LIMIT', '登录事件过多');
@@ -2707,6 +3130,7 @@ export function createAuthService(options: {
       return;
     }
     session.status = 'validating';
+    session.computeMs = 0;
     try {
       if (session.pendingCommit) {
         if (event.type !== 'input') {
@@ -2731,6 +3155,30 @@ export function createAuthService(options: {
       }
       session.eventDeadline = Date.now() + 30_000;
       session.eventAbort = new AbortController();
+      const pending = new Set<Promise<AuthJson>>();
+      const capabilities: Record<string, Capability> = {};
+      for (const [name, capability] of Object.entries(
+        filterCapabilities(session, capabilitiesFor(session)),
+      )) {
+        capabilities[name] = (args, signal) => {
+          const operation = Promise.resolve().then(() => {
+            if (
+              session.resourceLimitHit ||
+              ++session.hostCalls > authSessionLimits.hostCalls
+            ) {
+              session.resourceLimitHit = true;
+              throw new CapabilityError('AUTH_RESOURCE_LIMIT');
+            }
+            return capability(args, signal);
+          });
+          pending.add(operation);
+          operation.then(
+            () => pending.delete(operation),
+            () => pending.delete(operation),
+          );
+          return operation;
+        };
+      }
       const output = await runCode({
         prepared: session.prepared,
         ...executionBudget(session, 30_000),
@@ -2742,19 +3190,29 @@ export function createAuthService(options: {
           now: nowIso(),
         },
         contextFactory: authContextFactory,
-        capabilities: filterCapabilities(session, capabilitiesFor(session)),
+        capabilities,
         limits: {
           timeoutMs: 30_000,
           maxCalls: 100,
           maxMessageChars: 512 * 1024,
           memoryBytes: 256 * 1024 * 1024,
         },
+      }).finally(async () => {
+        while (pending.size) await Promise.allSettled([...pending]);
       });
+      if (session.resourceLimitHit)
+        throw new CapabilityError('AUTH_RESOURCE_LIMIT');
       if (
         ['cancelled', 'expired', 'failed', 'succeeded'].includes(session.status)
       )
         return;
+      if (Date.now() >= session.deadline) {
+        cancelSession(session, 'expired');
+        return;
+      }
       const value = output as unknown as AuthOutput;
+      if (Buffer.byteLength(canonical(output)) > authEventOutputBytes)
+        throw new CapabilityError('AUTH_RESOURCE_LIMIT');
       if (
         !value ||
         typeof value !== 'object' ||
@@ -2764,14 +3222,38 @@ export function createAuthService(options: {
       )
         throw new CapabilityError('AUTH_DRIVER_OUTPUT_INVALID');
       if (value.outcome === 'fail') {
+        if (typeof value.code !== 'string' || typeof value.message !== 'string')
+          throw new CapabilityError('AUTH_DRIVER_OUTPUT_INVALID');
+        const code = value.code || 'AUTH_FAILED';
+        const safeCode = redact(session, code, 1);
+        let details: Record<string, string | number | boolean> | undefined;
+        if (value.details !== undefined) {
+          if (
+            !value.details ||
+            typeof value.details !== 'object' ||
+            Array.isArray(value.details)
+          )
+            throw new CapabilityError('AUTH_DRIVER_OUTPUT_INVALID');
+          details = Object.fromEntries(
+            Object.entries(value.details).map(([key, detail]) => {
+              if (
+                typeof detail !== 'string' &&
+                typeof detail !== 'boolean' &&
+                !(typeof detail === 'number' && Number.isFinite(detail))
+              )
+                throw new CapabilityError('AUTH_DRIVER_OUTPUT_INVALID');
+              return [
+                redact(session, key, 1),
+                typeof detail === 'string' ? redact(session, detail, 1) : detail,
+              ];
+            }),
+          );
+        }
         failSession(
           session,
-          String(value.code || 'AUTH_FAILED').slice(0, 128),
-          redact(
-            session,
-            String(value.message || '登录步骤失败').slice(0, 1000),
-          ),
-          value.details,
+          safeCode === code ? textPrefix(safeCode, 128) : 'AUTH_FAILED',
+          textPrefix(redact(session, value.message || '登录步骤失败', 1), 1000),
+          details,
         );
         return;
       }
@@ -2815,10 +3297,7 @@ export function createAuthService(options: {
         [...session.operations.values()].some((op) => op.status === 'pending');
       if (!progressing) throw new CapabilityError('AUTH_DRIVER_OUTPUT_INVALID');
     } catch (error) {
-      if (
-        error instanceof CapabilityError &&
-        error.message === 'AUTH_CANCELLED'
-      )
+      if (error instanceof CapabilityError && error.message === 'AUTH_CANCELLED')
         return;
       const code = driverErrorCode(error);
       failSession(
@@ -2843,6 +3322,41 @@ export function createAuthService(options: {
     session.timer.unref?.();
   }
 
+  // The application chooses the wire shape. Only this host boundary can
+  // resolve the client's secret, insert protected values and send the body.
+  async function requestToken(
+    connection: AuthConnectionRecord,
+    profile: OAuthProfile,
+    values: Record<string,string>,
+    encoding: 'form' | 'json',
+    session?: LoginSession,
+  ) {
+    assertAvailable();
+    const form = new URLSearchParams({...values,client_id:profile.clientId});
+    const headers: Record<string,string> = {
+      'content-type':encoding==='json'?'application/json':'application/x-www-form-urlencoded',
+    };
+    if (profile.clientAuthentication !== 'none') {
+      const secret = profile.clientSecretName
+        ? await options.store.getApplicationSecret(connection.driverKey,profile.clientSecretName)
+        : undefined;
+      if (!secret) throw new CollectionError('AUTH_OAUTH_SECRET_MISSING');
+      if (profile.clientAuthentication === 'client_secret_basic')
+        headers.authorization=oauthBasic(profile.clientId,secret);
+      else form.set('client_secret',secret);
+    }
+    for (const [key,value] of Object.entries(profile.tokenParameters ?? {})) {
+      if (form.has(key)) throw new CollectionError('AUTH_OAUTH_PROFILE_INVALID');
+      form.set(key,value);
+    }
+    assertAvailable();
+    return protocolRequest(connection,profile.tokenEndpoint,{
+      method:'POST',
+      headers,
+      body:encoding==='json'?JSON.stringify(Object.fromEntries(form)):form.toString(),
+    },session);
+  }
+
   async function beginOAuth(
     session: LoginSession,
     profile: OAuthProfile,
@@ -2855,9 +3369,25 @@ export function createAuthService(options: {
     const grant = input.grant ?? 'authorization_code';
     if (!['authorization_code', 'device_code'].includes(grant))
       throw new CapabilityError('AUTH_OAUTH_PROFILE_INVALID');
+    if (!allowedFor(session).has(`oauth2.${grant}`))
+      throw new CapabilityError('AUTH_OAUTH_GRANT_DENIED');
     const scopes = input.scopes ?? profile.scopes;
     if (scopes.some((scope) => !profile.scopes.includes(scope)))
       throw new CapabilityError('AUTH_OAUTH_SCOPE_DENIED');
+    // Pin the format before showing a link. Updating the installed rule
+    // must not rewrite an in-progress callback or device poll.
+    const exchange = options.exchange
+      ? await options.exchange({
+          tokenHost:new URL(profile.tokenEndpoint).hostname,
+          profileId:profile.id,
+          grant,
+        },session.lifetime.signal)
+      : undefined;
+    assertAvailable();
+    session.lifetime.signal.throwIfAborted();
+    if (exchange && Object.keys(profile.tokenParameters ?? {}).some(key =>
+        key.toLowerCase()===exchange.codeField.toLowerCase()))
+      throw new CapabilityError('AUTH_OAUTH_PROFILE_INVALID');
     const operation = putRef(
       session,
       { status: 'pending' },
@@ -2869,8 +3399,9 @@ export function createAuthService(options: {
     );
     const record: OperationRecord = {
       ref: operation.ref,
-      kind: 'oauth',
+      kind: grant === 'device_code' ? 'device' : 'oauth',
       profile,
+      exchange,
       status: 'pending',
       expiresAt: session.expiresAt,
     };
@@ -2894,26 +3425,54 @@ export function createAuthService(options: {
           : undefined;
         if (!secret) throw new CapabilityError('AUTH_OAUTH_SECRET_MISSING');
         if (profile.clientAuthentication === 'client_secret_basic')
-          deviceHeaders.authorization = `Basic ${Buffer.from(`${profile.clientId}:${secret}`).toString('base64')}`;
+          deviceHeaders.authorization = oauthBasic(profile.clientId, secret);
         else deviceForm.set('client_secret', secret);
       }
-      const response = await fetch(profile.deviceAuthorizationEndpoint, {
-        method: 'POST',
-        headers: deviceHeaders,
-        body: deviceForm.toString(),
-      });
+      const response = await protocolRequest(
+        session.connection,
+        profile.deviceAuthorizationEndpoint,
+        {
+          method: 'POST',
+          headers: deviceHeaders,
+          body: deviceForm.toString(),
+          signal: executionBudget(session, 15_000).signal,
+        },
+        session,
+      );
       const data = (await response.json().catch(() => ({}))) as Record<
         string,
         unknown
       >;
-      if (!response.ok || typeof data.device_code !== 'string')
+      if (
+        !response.ok ||
+        typeof data.device_code !== 'string' ||
+        !data.device_code ||
+        typeof data.user_code !== 'string' ||
+        !data.user_code ||
+        typeof data.verification_uri !== 'string' ||
+        !data.verification_uri ||
+        (data.verification_uri_complete !== undefined &&
+          (typeof data.verification_uri_complete !== 'string' ||
+            !data.verification_uri_complete)) ||
+        !Number.isSafeInteger(data.expires_in) ||
+        Number(data.expires_in) <= 0 ||
+        (data.interval !== undefined &&
+          (!Number.isSafeInteger(data.interval) || Number(data.interval) <= 0))
+      )
         throw new CapabilityError('AUTH_OAUTH_DEVICE_FAILED');
       record.deviceCode = data.device_code;
-      record.intervalMs = Math.max(5000, Number(data.interval ?? 5) * 1000);
-      const userCode = String(data.user_code ?? '');
-      const verifyUrl = String(
-        data.verification_uri ?? data.verification_uri_complete ?? '',
+      record.intervalMs = Number(data.interval ?? 5) * 1000;
+      record.expiresAt = Math.min(
+        session.expiresAt,
+        Date.now() + Number(data.expires_in) * 1000,
       );
+      session.expiresAt = record.expiresAt;
+      session.deadline = Math.min(session.deadline, record.expiresAt);
+      const userCode = data.user_code;
+      const verifyUrl =
+        typeof data.verification_uri_complete === 'string'
+          ? data.verification_uri_complete
+          : data.verification_uri;
       const blocks: DisplayBlock[] = [
         { type: 'text', text: '在授权页面输入设备码完成登录。' },
         { type: 'code', text: userCode, label: '设备码', copyable: true },
@@ -2982,61 +3541,64 @@ export function createAuthService(options: {
     session: LoginSession,
     operation: OperationRecord,
   ) {
+    const active = () =>
+      ['waiting_user', 'validating'].includes(session.status) &&
+      operation.status === 'pending' &&
+      !session.lifetime.signal.aborted;
+    const expire = () => {
+      operation.status = 'failed';
+      operation.errorCode = 'expired_token';
+      cancelSession(session, 'expired');
+    };
+    const arm = () => {
+      if (!active()) return;
+      const due = Math.min(
+        operation.expiresAt,
+        Date.now() + (operation.intervalMs ?? 5000),
+      );
+      const wake = () => {
+        operation.timer = undefined;
+        if (!active()) return;
+        const remaining = due - Date.now();
+        if (remaining > 0) {
+          operation.timer = setTimeout(wake, remaining);
+          operation.timer.unref?.();
+        } else void run();
+      };
+      operation.timer = setTimeout(wake, Math.max(0, due - Date.now()));
+      operation.timer.unref?.();
+    };
     const run = async () => {
-      if (!['waiting_user', 'validating'].includes(session.status)) return;
+      if (!active()) return;
+      if (Date.now() >= operation.expiresAt) {
+        expire();
+        return;
+      }
       try {
-        const tokenForm = new URLSearchParams({
-          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-          device_code: operation.deviceCode!,
-          client_id: operation.profile.clientId,
-        });
-        const tokenHeaders: Record<string, string> = {
-          'content-type': 'application/x-www-form-urlencoded',
-        };
-        if (operation.profile.clientAuthentication !== 'none') {
-          const secret = operation.profile.clientSecretName
-            ? await options.store.getApplicationSecret(
-                session.driver.key,
-                operation.profile.clientSecretName,
-              )
-            : undefined;
-          if (!secret) {
-            operation.status = 'failed';
-            operation.errorCode = 'AUTH_OAUTH_SECRET_MISSING';
-            await dispatchEvent(session, {
-              type: 'protocol',
-              operation: { ref: operation.ref },
-              status: 'failed',
-              errorCode: operation.errorCode,
-            });
-            return;
-          }
-          if (operation.profile.clientAuthentication === 'client_secret_basic')
-            tokenHeaders.authorization = `Basic ${Buffer.from(
-              `${operation.profile.clientId}:${secret}`,
-            ).toString('base64')}`;
-          else tokenForm.set('client_secret', secret);
-        }
-        const response = await fetch(operation.profile.tokenEndpoint, {
-          method: 'POST',
-          headers: tokenHeaders,
-          body: tokenForm.toString(),
-        });
+        const response = await requestToken(
+          session.connection,operation.profile,{
+            grant_type:'urn:ietf:params:oauth:grant-type:device_code',
+            [operation.exchange?.codeField ?? 'device_code']:operation.deviceCode!,
+          },operation.exchange?.encoding ?? 'form',session,
+        );
         const data = (await response.json().catch(() => ({}))) as Record<
           string,
           unknown
         >;
+        if (!active()) return;
+        if (Date.now() >= operation.expiresAt) {
+          expire();
+          return;
+        }
+        if (response.status === 429 || response.status >= 500)
+          throw new Error('OAUTH_RETRY');
         if (
           data.error === 'authorization_pending' ||
           data.error === 'slow_down'
         ) {
           if (data.error === 'slow_down')
-            operation.intervalMs = Math.max(
-              5000,
-              (operation.intervalMs ?? 5000) + 5000,
-            );
-          if (Date.now() < session.expiresAt)
-            setTimeout(run, operation.intervalMs ?? 5000).unref?.();
+            operation.intervalMs = (operation.intervalMs ?? 5000) + 5000;
+          arm();
           return;
         }
         if (data.error) {
@@ -3059,7 +3621,11 @@ export function createAuthService(options: {
           });
           return;
         }
-        if (typeof data.access_token !== 'string') {
+        if (
+          !response.ok ||
+          typeof data.access_token !== 'string' ||
+          !data.access_token
+        ) {
           operation.status = 'failed';
           await dispatchEvent(session, {
             type: 'protocol',
@@ -3069,7 +3635,18 @@ export function createAuthService(options: {
           });
           return;
         }
-        const identity = await oidcIdentity(operation.profile, data);
+        const identity = await oidcIdentity(
+          session.connection,
+          operation.profile,
+          data,
+          undefined,
+          session,
+        );
+        if (!active()) return;
+        if (Date.now() >= operation.expiresAt) {
+          expire();
+          return;
+        }
         const bundleData = {
           ...data,
           profile_id: operation.profile.id,
@@ -3111,12 +3688,19 @@ export function createAuthService(options: {
           status: 'completed',
           result: bundle,
         });
-      } catch {
-        if (Date.now() < session.expiresAt)
-          setTimeout(run, operation.intervalMs ?? 5000).unref?.();
+      } catch (error) {
+        if (error instanceof CollectionError && error.code==='AUTH_OAUTH_SECRET_MISSING') {
+          if (!active()) return;
+          operation.status='failed';
+          operation.errorCode=error.code;
+          await dispatchEvent(session,{type:'protocol',operation:{ref:operation.ref},status:'failed',errorCode:error.code});
+          return;
+        }
+        operation.intervalMs = (operation.intervalMs ?? 5000) * 2;
+        arm();
       }
     };
-    setTimeout(run, operation.intervalMs ?? 5000).unref?.();
+    arm();
   }
 
   async function exchangeCode(
@@ -3125,35 +3709,12 @@ export function createAuthService(options: {
     code: string,
   ) {
     const profile = operation.profile;
-    const form = new URLSearchParams({
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: operation.redirectUri!,
-      client_id: profile.clientId,
-      code_verifier: operation.verifier!,
-    });
-    const headers: Record<string, string> = {
-      'content-type': 'application/x-www-form-urlencoded',
-    };
-    if (profile.clientAuthentication !== 'none') {
-      const secret = profile.clientSecretName
-        ? await options.store.getApplicationSecret(
-            session.driver.key,
-            profile.clientSecretName,
-          )
-        : undefined;
-      if (!secret) throw new CollectionError('AUTH_OAUTH_SECRET_MISSING');
-      if (profile.clientAuthentication === 'client_secret_basic')
-        headers.authorization = `Basic ${Buffer.from(`${profile.clientId}:${secret}`).toString('base64')}`;
-      else form.set('client_secret', secret);
-    }
-    for (const [key, value] of Object.entries(profile.tokenParameters ?? {}))
-      form.set(key, value);
-    const response = await fetch(profile.tokenEndpoint, {
-      method: 'POST',
-      headers,
-      body: form.toString(),
-    });
+    const response = await requestToken(session.connection,profile,{
+      grant_type:'authorization_code',
+      [operation.exchange?.codeField ?? 'code']:code,
+      redirect_uri:operation.redirectUri!,
+      code_verifier:operation.verifier!,
+    },operation.exchange?.encoding ?? 'form',session);
     const data = (await response.json().catch(() => ({}))) as Record<
       string,
       unknown
@@ -3163,7 +3724,13 @@ export function createAuthService(options: {
         'AUTH_OAUTH_EXCHANGE_FAILED',
         String((data as { error?: unknown }).error ?? response.status),
       );
-    const identity = await oidcIdentity(profile, data, operation.nonce);
+    const identity = await oidcIdentity(
+      session.connection,
+      profile,
+      data,
+      operation.nonce,
+      session,
+    );
     const bundleData = {
       ...data,
       profile_id: profile.id,
@@ -3415,120 +3982,310 @@ export function createAuthService(options: {
     method: string | undefined,
     data: AuthJson,
   ): Promise<LoginSessionView> {
-    const lock = options.locks.acquire(`auth:${key}`, mode);
-    let initialized = false;
+    const release = beginPreparation();
     try {
-      const connection = await loadConnection(key);
-      if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
-      const driver = await options.store.getDriver(connection.driverKey);
-      if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
-      if (byConnection.has(key))
-        throw new CollectionError('AUTH_BUSY', '认证组有活动登录');
-      const selected =
-        method ?? connection.lastCompletedMethod ?? connection.defaultMethod;
-      if (!selected) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
-      if (!driver.definition.methods.some((item) => item.id === selected))
-        throw new CollectionError('AUTH_METHOD_NOT_FOUND');
-      const compiled = await compileDriver({
-        definition: driver.definition,
-        code: driver.code,
-        computations: driver.computations,
-      });
-      const session: LoginSession = {
-        id: randomUUID(),
-        connection,
-        driver,
-        prepared: compiled.prepared,
-        computations: compiled.computations,
-        method: selected,
-        mode,
-        state: null,
-        refs: new Map(),
-        interaction: null,
-        status: 'validating',
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 60_000,
-        deadline: Date.now() + 60_000,
-        submissions: new Map(),
-        cooldowns: new Map(),
-        acceptedActions: 0,
-        sensitiveInputs: 0,
-        eventCount: 0,
-        computeCalls: 0,
-        computeMs: 0,
-        secretKey: randomBytes(32),
-        cookieJar: createCookieJar(),
-        browserRefs: new Set(),
-        callbacks: new Map(),
-        operations: new Map(),
-        lockKey: `auth:${key}`,
-        lockToken: lock,
-        dispatch: Promise.resolve(),
-      };
-      const credentials: Record<string, AuthRef> = {};
-      for (const output of driver.definition.outputs) {
-        const target = connection.credentialTargets.find(
-          (item) => item.output === output.name,
-        );
-        if (!target) continue;
-        const value = (
-          await options.store.getCredentialBundle(key, target.secretName)
-        )?.value;
-        if (value === undefined) continue;
-        let stored: AuthJson = value;
-        if (
-          output.kind === 'oauth2' ||
-          target.format === 'browser_cookies_json'
-        ) {
-          try {
-            stored = JSON.parse(value) as AuthJson;
-          } catch {
-            stored = value;
-          }
-        }
-        credentials[output.name] = putRef(session, stored, {
-          secret: true,
-          useAt: target.useAt,
-          kind: output.kind === 'oauth2' ? 'oauth_bundle' : 'stored',
-          protocolPrivate: output.kind === 'oauth2',
-          sources: candidateSources(session, stored, target.format),
+      const lock = options.locks.acquire(`auth:${key}`, mode);
+      try {
+        const connection = await loadConnection(key);
+        if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
+        const driver = await options.store.getDriver(connection.driverKey);
+        if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
+        if (byConnection.has(key))
+          throw new CollectionError('AUTH_BUSY', '认证组有活动登录');
+        const selected =
+          method ?? connection.lastCompletedMethod ?? connection.defaultMethod;
+        if (!selected) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
+        if (!driver.definition.methods.some((item) => item.id === selected))
+          throw new CollectionError('AUTH_METHOD_NOT_FOUND');
+        const compiled = await compileDriver({
+          definition: driver.definition,
+          code: driver.code,
+          computations: driver.computations,
         });
-      }
-      session.storedSources = sourcesOf(session, credentials);
-      sessions.set(session.id, session);
-      byConnection.set(key, session.id);
-      initialized = true;
-      const timeout = setTimeout(
-        () => cancelSession(session, 'expired'),
-        Math.max(0, session.deadline - Date.now()),
-      );
-      timeout.unref?.();
-      if (mode === 'verify') {
-        await dispatchEvent(session, { type: 'verify', credentials });
-      } else {
-        await dispatchEvent(session, { type: 'refresh', credentials, data });
-      }
-      if (session.status === 'waiting_user') {
-        failSession(
-          session,
-          'AUTH_INTERACTION_UNSUPPORTED',
-          '后台验证/刷新不能展示交互',
+        const session: LoginSession = {
+          id: randomUUID(),
+          lifetime: new AbortController(),
+          protocolRequests: new Set(),
+          connection,
+          driver,
+          prepared: compiled.prepared,
+          computations: compiled.computations,
+          method: selected,
+          mode,
+          state: null,
+          refs: new Map(),
+          sealedBytes: 0,
+          hostCalls: 0,
+          resourceLimitHit: false,
+          interaction: null,
+          status: 'validating',
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          deadline: Date.now() + 60_000,
+          submissions: new Map(),
+          cooldowns: new Map(),
+          acceptedActions: 0,
+          sensitiveInputs: 0,
+          eventCount: 0,
+          computeCalls: 0,
+          computeMs: 0,
+          secretKey: randomBytes(32),
+          cookieJar: createCookieJar(),
+          browserRefs: new Set(),
+          callbacks: new Map(),
+          operations: new Map(),
+          lockKey: `auth:${key}`,
+          lockToken: lock,
+          dispatch: Promise.resolve(),
+        };
+        const credentials: Record<string, AuthRef> = {};
+        for (const output of driver.definition.outputs) {
+          const target = connection.credentialTargets.find(
+            (item) => item.output === output.name,
+          );
+          if (!target) continue;
+          const value = (
+            await options.store.getCredentialBundle(key, target.secretName)
+          )?.value;
+          if (value === undefined) continue;
+          let stored: AuthJson = value;
+          if (
+            output.kind === 'oauth2' ||
+            target.format === 'browser_cookies_json'
+          ) {
+            try {
+              stored = JSON.parse(value) as AuthJson;
+            } catch {
+              stored = value;
+            }
+          }
+          credentials[output.name] = putRef(session, stored, {
+            secret: true,
+            useAt: target.useAt,
+            kind: output.kind === 'oauth2' ? 'oauth_bundle' : 'stored',
+            protocolPrivate: output.kind === 'oauth2',
+            sources: candidateSources(session, stored, target.format),
+          });
+        }
+        session.storedSources = sourcesOf(session, credentials);
+        assertAvailable();
+        sessions.set(session.id, session);
+        byConnection.set(key, session.id);
+        session.deadlineTimer = setTimeout(
+          () => cancelSession(session, 'expired'),
+          Math.max(0, session.deadline - Date.now()),
         );
+        session.deadlineTimer.unref?.();
+        if (mode === 'verify') {
+          await dispatchEvent(session, { type: 'verify', credentials });
+        } else {
+          await dispatchEvent(session, { type: 'refresh', credentials, data });
+        }
+        if (session.status === 'waiting_user') {
+          failSession(
+            session,
+            'AUTH_INTERACTION_UNSUPPORTED',
+            '后台验证/刷新不能展示交互',
+          );
+        }
+        // A verification/refresh that rejects the credential must be visible on
+        // the provider/source status; other driver failures (e.g. a method that
+        // does not implement verify) leave the saved state untouched.
+        if (session.status === 'failed' && session.error) {
+          const code = authFailureCode(session.error.code);
+          if (code) await options.store.markFailure(key, code);
+        }
+        return view(session);
+      } finally {
+        lock.release();
       }
-      // A verification/refresh that rejects the credential must be visible on
-      // the provider/source status; other driver failures (e.g. a method that
-      // does not implement verify) leave the saved state untouched.
-      if (session.status === 'failed' && session.error) {
-        const code = authFailureCode(session.error.code);
-        if (code) await options.store.markFailure(key, code);
-      }
-      return view(session);
-    } catch (error) {
-      if (!initialized) lock.release();
-      throw error;
+    } finally {
+      release();
     }
   }
 
+  async function startNewConnection(
+    input: unknown,
+    { method, clientId }: LoginStartOptions,
+    receipt: StartReceipt,
+  ): Promise<LoginSessionView> {
+    reserveLogin(receipt);
+    const release = beginPreparation();
+    try {
+      const prepared = await prepareConnection(input);
+      assertLoginAvailable(receipt);
+      if (input && typeof input === 'object' && Object.hasOwn(input, 'id'))
+        throw new CollectionError('AUTH_CONNECTION_INVALID');
+      drafts.set(prepared.id, prepared);
+      try {
+        return await startConnection(prepared.id, { method, clientId }, receipt);
+      } catch (error) {
+        drafts.delete(prepared.id);
+        throw error;
+      }
+    } finally {
+      release();
+    }
+  }
+  async function startConnection(
+    key: string,
+    { method, clientId }: LoginStartOptions,
+    receipt: StartReceipt,
+  ): Promise<LoginSessionView> {
+    const release = beginPreparation();
+    try {
+      assertLoginAvailable(receipt);
+      const activeId = byConnection.get(key);
+      const active = activeId ? sessions.get(activeId) : undefined;
+      if (active && ['waiting_user', 'validating'].includes(active.status)) {
+        receipt.sessionId = active.id;
+        return view(active);
+      }
+      if (active) await cleanup(active, true);
+      const pending = loginStarts.get(key);
+      if (pending) {
+        const result = await pending;
+        receipt.sessionId = result.sessionId;
+        return result;
+      }
+      reserveLogin(receipt);
+      const starting = (async () => {
+        const lock = options.locks.acquire(`auth:${key}`, 'login');
+        let initialized = false;
+        try {
+          const connection = await loadConnection(key);
+          if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
+          const driver = await options.store.getDriver(connection.driverKey);
+          if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
+          const viewGroup = (await group(key))!;
+          const selected = method ?? viewGroup.defaultMethod;
+          if (!selected) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
+          const methodView = viewGroup.methods.find(
+            (item) => item.id === selected,
+          );
+          if (!methodView) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
+          if (!methodView.available)
+            throw new CollectionError(
+              'AUTH_SDK_UNSUPPORTED',
+              methodView.unavailableReason,
+            );
+          const active = byConnection.get(key);
+          if (active)
+            throw new CollectionError(
+              'AUTH_BUSY',
+              `登录连接已有活动会话：${active}`,
+            );
+          if (
+            [...sessions.values()].filter((session) =>
+              ['waiting_user', 'validating'].includes(session.status),
+            ).length >= MAX_SESSIONS
+          )
+            throw new CollectionError('AUTH_LIMIT', '同时登录会话过多');
+          const compiled = await compileDriver({
+            definition: driver.definition,
+            code: driver.code,
+            computations: driver.computations,
+          });
+          const draft = drafts.has(key);
+          assertLoginAvailable(receipt);
+          if (draft)
+            await options.store.initializeSiteTemplate(driver, connection);
+          assertLoginAvailable(receipt);
+          const session: LoginSession = {
+            id: randomUUID(),
+            lifetime: new AbortController(),
+            protocolRequests: new Set(),
+            connection,
+            draft,
+            driver,
+            prepared: compiled.prepared,
+            computations: compiled.computations,
+            method: selected,
+            mode: 'login',
+            state: null,
+            refs: new Map(),
+            sealedBytes: 0,
+            hostCalls: 0,
+            resourceLimitHit: false,
+            interaction: null,
+            status: 'validating',
+            createdAt: Date.now(),
+            expiresAt:
+              Date.now() +
+              Math.min(1800, connection.policy.maxSessionSeconds ?? 600) * 1000,
+            deadline:
+              Date.now() +
+              Math.min(1800, connection.policy.maxSessionSeconds ?? 600) * 1000,
+            submissions: new Map(),
+            cooldowns: new Map(),
+            acceptedActions: 0,
+            sensitiveInputs: 0,
+            eventCount: 0,
+            computeCalls: 0,
+            computeMs: 0,
+            secretKey: randomBytes(32),
+            cookieJar: createCookieJar(),
+            browserRefs: new Set(),
+            callbacks: new Map(),
+            operations: new Map(),
+            lockKey: `auth:${key}`,
+            lockToken: lock,
+            clientId,
+            dispatch: Promise.resolve(),
+          } as LoginSession;
+          sessions.set(session.id, session);
+          receipt.sessionId = session.id;
+          preparingLogins.delete(receipt);
+          byConnection.set(key, session.id);
+          initialized = true;
+          session.deadlineTimer = setTimeout(
+            () => cancelSession(session, 'expired'),
+            Math.max(0, session.deadline - Date.now()),
+          );
+          session.deadlineTimer.unref?.();
+          await dispatchEvent(session, { type: 'begin', method: selected });
+          return view(session);
+        } catch (error) {
+          if (!initialized) lock.release();
+          throw error;
+        }
+      })();
+      loginStarts.set(key, starting);
+      try {
+        return await starting;
+      } finally {
+        if (loginStarts.get(key) === starting) loginStarts.delete(key);
+      }
+    } finally {
+      release();
+    }
+  }
+  // Deactivation invalidates outstanding redirects and temporary login
+  // material. Stored accounts and their verified credentials stay in PG.
+  async function drain() {
+    stopping.abort();
+    for (const session of sessions.values())
+      cancelSession(session, 'cancelled');
+    await Promise.allSettled([...preparations]);
+    await Promise.allSettled([...protocolRequests, ...refreshes.values()]);
+    for (const session of sessions.values()) {
+      cancelSession(session, 'cancelled');
+      await session.dispatch;
+      await cleanup(session, true);
+      if (session.retentionTimer) clearTimeout(session.retentionTimer);
+      session.retentionTimer = undefined;
+    }
+    sessions.clear();
+    startReceipts.clear();
+    startDigestKey.fill(0);
+    preparingLogins.clear();
+    byConnection.clear();
+    drafts.clear();
+    identityCommits.clear();
+    if (closed) refreshFailures.clear();
+    oauthStates.clear();
+    customStates.clear();
+  }
   const service: AuthService = {
     async drivers() {
       return (await options.store.listDrivers()).map(
@@ -3541,16 +4298,16 @@ export function createAuthService(options: {
       );
     },
     driver: (key) => options.store.getDriver(key),
-    async saveDriver(input) {
+    async saveDriver(input,expectedUpdatedAt) {
       const validated = validateDriverInput(input);
       const compiled = await compileDriver(validated);
       return options.store.saveDriver({
         ...validated,
         codeHash: compiled.codeHash,
-      });
+      },expectedUpdatedAt);
     },
-    async deleteDriver(key) {
-      if (!(await options.store.deleteDriver(key)))
+    async deleteDriver(key,expectedUpdatedAt) {
+      if (!(await options.store.deleteDriver(key,expectedUpdatedAt)))
         throw new CollectionError('AUTH_NOT_FOUND');
     },
     async saveConnection(input) {
@@ -3739,45 +4496,58 @@ export function createAuthService(options: {
         lock.release();
       }
     },
-    async siteLogin(driverKey, method, label, clientId, templateConnectionId) {
-      const driver = await options.store.getDriver(driverKey);
-      if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
-      const selected =
-        templateConnectionId === undefined
-          ? undefined
-          : await options.store.getConnection(
-              z
-                .string()
-                .regex(/^[a-z0-9][a-z0-9_-]{0,127}$/)
-                .parse(templateConnectionId),
+    async siteLogin(driverKey, request = {}) {
+      const { method, label, clientId, templateConnectionId } = request;
+      return loginRequest(
+        { kind: 'site', driverKey, method, label, templateConnectionId },
+        request,
+        async (receipt) => {
+          reserveLogin(receipt);
+          const release = beginPreparation();
+          try {
+            const driver = await options.store.getDriver(driverKey);
+            if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
+            const selected =
+              templateConnectionId === undefined
+                ? undefined
+                : await options.store.getConnection(
+                    z
+                      .string()
+                      .regex(/^[a-z0-9][a-z0-9_-]{0,127}$/)
+                      .parse(templateConnectionId),
+                  );
+            if (
+              templateConnectionId !== undefined &&
+              (!selected || selected.driverKey !== driverKey)
+            )
+              throw new CollectionError('AUTH_DRIVER_MISMATCH');
+            const config =
+              selected ??
+              (await options.store.siteTemplate(driverKey)) ??
+              (await options.store.listConnections()).find(
+                (item) => item.driverKey === driverKey,
+              );
+            if (!config)
+              throw new CollectionError(
+                'AUTH_CONNECTION_INVALID',
+                '请先配置此网站的登录方式',
+              );
+            return startNewConnection(
+              {
+                ...connectionConfig(config),
+                driverKey,
+                label:
+                  label === undefined
+                    ? driver.name
+                    : z.string().trim().min(1).max(200).parse(label),
+              },
+              { method, clientId },
+              receipt,
             );
-      if (
-        templateConnectionId !== undefined &&
-        (!selected || selected.driverKey !== driverKey)
-      )
-        throw new CollectionError('AUTH_DRIVER_MISMATCH');
-      const config =
-        selected ??
-        (await options.store.siteTemplate(driverKey)) ??
-        (await options.store.listConnections()).find(
-          (item) => item.driverKey === driverKey,
-        );
-      if (!config)
-        throw new CollectionError(
-          'AUTH_CONNECTION_INVALID',
-          '请先配置此网站的登录方式',
-        );
-      return service.startNew(
-        {
-          ...connectionConfig(config),
-          driverKey,
-          label:
-            label === undefined
-              ? driver.name
-              : z.string().trim().min(1).max(200).parse(label),
+          } finally {
+            release();
+          }
         },
-        method,
-        clientId,
       );
     },
     async deleteConnection(id) {
@@ -3790,17 +4560,12 @@ export function createAuthService(options: {
         lock.release();
       }
     },
-    async startNew(input, method, clientId) {
-      const prepared = await prepareConnection(input);
-      if (input && typeof input === 'object' && Object.hasOwn(input, 'id'))
-        throw new CollectionError('AUTH_CONNECTION_INVALID');
-      drafts.set(prepared.id, prepared);
-      try {
-        return await service.start(prepared.id, method, clientId);
-      } catch (error) {
-        drafts.delete(prepared.id);
-        throw error;
-      }
+    async startNew(input, request = {}) {
+      return loginRequest(
+        { kind: 'new', input, method: request.method },
+        request,
+        (receipt) => startNewConnection(input, request, receipt),
+      );
     },
     applicationSecrets: (key) => options.store.applicationSecrets(key),
     async setApplicationSecret(key, name, value) {
@@ -3912,112 +4677,12 @@ export function createAuthService(options: {
       }
       return (await group(key))!;
     },
-    async start(key, method, clientId) {
-      const activeId = byConnection.get(key);
-      const active = activeId ? sessions.get(activeId) : undefined;
-      if (active && ['waiting_user', 'validating'].includes(active.status))
-        return view(active);
-      if (active) await cleanup(active, true);
-      const pending = loginStarts.get(key);
-      if (pending) return pending;
-      const starting = (async () => {
-        const lock = options.locks.acquire(`auth:${key}`, 'login');
-        let initialized = false;
-        try {
-          const connection = await loadConnection(key);
-          if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
-          const driver = await options.store.getDriver(connection.driverKey);
-          if (!driver) throw new CollectionError('AUTH_NOT_FOUND');
-          const viewGroup = (await group(key))!;
-          const selected = method ?? viewGroup.defaultMethod;
-          if (!selected) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
-          const methodView = viewGroup.methods.find(
-            (item) => item.id === selected,
-          );
-          if (!methodView) throw new CollectionError('AUTH_METHOD_NOT_FOUND');
-          if (!methodView.available)
-            throw new CollectionError(
-              'AUTH_SDK_UNSUPPORTED',
-              methodView.unavailableReason,
-            );
-          const active = byConnection.get(key);
-          if (active)
-            throw new CollectionError(
-              'AUTH_BUSY',
-              `登录连接已有活动会话：${active}`,
-            );
-          if (
-            [...sessions.values()].filter((session) =>
-              ['waiting_user', 'validating'].includes(session.status),
-            ).length >= MAX_SESSIONS
-          )
-            throw new CollectionError('AUTH_LIMIT', '同时登录会话过多');
-          const compiled = await compileDriver({
-            definition: driver.definition,
-            code: driver.code,
-            computations: driver.computations,
-          });
-          const draft = drafts.has(key);
-          if (draft)
-            await options.store.initializeSiteTemplate(driver, connection);
-          const session: LoginSession = {
-            id: randomUUID(),
-            connection,
-            draft,
-            driver,
-            prepared: compiled.prepared,
-            computations: compiled.computations,
-            method: selected,
-            mode: 'login',
-            state: null,
-            refs: new Map(),
-            interaction: null,
-            status: 'validating',
-            createdAt: Date.now(),
-            expiresAt:
-              Date.now() +
-              Math.min(1800, connection.policy.maxSessionSeconds ?? 600) * 1000,
-            deadline:
-              Date.now() +
-              Math.min(1800, connection.policy.maxSessionSeconds ?? 600) * 1000,
-            submissions: new Map(),
-            cooldowns: new Map(),
-            acceptedActions: 0,
-            sensitiveInputs: 0,
-            eventCount: 0,
-            computeCalls: 0,
-            computeMs: 0,
-            secretKey: randomBytes(32),
-            cookieJar: createCookieJar(),
-            browserRefs: new Set(),
-            callbacks: new Map(),
-            operations: new Map(),
-            lockKey: `auth:${key}`,
-            lockToken: lock,
-            clientId,
-            dispatch: Promise.resolve(),
-          } as LoginSession;
-          sessions.set(session.id, session);
-          byConnection.set(key, session.id);
-          initialized = true;
-          const timeout = setTimeout(
-            () => cancelSession(session, 'expired'),
-            Math.max(0, session.deadline - Date.now()),
-          );
-          timeout.unref?.();
-          await dispatchEvent(session, { type: 'begin', method: selected });
-          return view(session);
-        } catch (error) {
-          if (!initialized) lock.release();
-          throw error;
-        }
-      })();
-      loginStarts.set(key, starting);
-      try {
-        return await starting;
-      } finally {
-        if (loginStarts.get(key) === starting) loginStarts.delete(key);
-      }
+    async start(key, request = {}) {
+      return loginRequest(
+        { kind: 'connection', key, method: request.method },
+        request,
+        (receipt) => startConnection(key, request, receipt),
+      );
     },
     async verify(key, method) {
       return background(key, 'verify', method, {});
@@ -4135,68 +4800,73 @@ export function createAuthService(options: {
       return view(session);
     },
     async handleOAuthCallback(connectionId, profileId, params) {
-      const state = params.get('state') ?? '';
-      const entry = oauthStates.get(state);
-      if (
-        !entry ||
-        entry.connectionId !== connectionId ||
-        entry.profileId !== profileId
-      )
-        return { status: 'rejected' };
-      const session = sessions.get(entry.sessionId);
-      if (!session || Date.now() > session.expiresAt) {
-        oauthStates.delete(state);
-        return { status: 'expired' };
-      }
-      const operation = session.operations.get(entry.operation);
-      if (!operation) return { status: 'rejected' };
-      const error = params.get('error');
-      const issuer = params.get('iss');
-      if (
-        !error &&
-        operation.profile.issuer &&
-        issuer !== operation.profile.issuer
-      ) {
-        operation.status = 'failed';
-        operation.errorCode = 'AUTH_OAUTH_ISSUER_MISMATCH';
-        await dispatchEvent(session, {
-          type: 'protocol',
-          operation: { ref: operation.ref },
-          status: 'failed',
-          errorCode: operation.errorCode,
-        });
-        return { status: 'rejected' };
-      }
-      if (error) {
-        operation.status = 'denied';
-        operation.errorCode = error;
-        await dispatchEvent(session, {
-          type: 'protocol',
-          operation: { ref: operation.ref },
-          status: 'denied',
-          errorCode: error,
-        });
-        return { status: 'denied' };
-      }
-      const code = params.get('code');
-      if (!code) return { status: 'rejected' };
-      oauthStates.delete(state);
+      const release = beginPreparation();
       try {
-        await exchangeCode(session, operation, code);
-        return { status: 'completed' };
-      } catch (errorValue) {
-        operation.status = 'failed';
-        operation.errorCode =
-          errorValue instanceof CollectionError
-            ? errorValue.code
-            : 'AUTH_OAUTH_EXCHANGE_FAILED';
-        await dispatchEvent(session, {
-          type: 'protocol',
-          operation: { ref: operation.ref },
-          status: 'failed',
-          errorCode: operation.errorCode,
-        });
-        return { status: 'failed' };
+        const state = params.get('state') ?? '';
+        const entry = oauthStates.get(state);
+        if (
+          !entry ||
+          entry.connectionId !== connectionId ||
+          entry.profileId !== profileId
+        )
+          return { status: 'rejected' };
+        const session = sessions.get(entry.sessionId);
+        if (!session || Date.now() > session.expiresAt) {
+          oauthStates.delete(state);
+          return { status: 'expired' };
+        }
+        const operation = session.operations.get(entry.operation);
+        if (!operation) return { status: 'rejected' };
+        const error = params.get('error');
+        const issuer = params.get('iss');
+        if (
+          !error &&
+          operation.profile.issuer &&
+          issuer !== operation.profile.issuer
+        ) {
+          operation.status = 'failed';
+          operation.errorCode = 'AUTH_OAUTH_ISSUER_MISMATCH';
+          await dispatchEvent(session, {
+            type: 'protocol',
+            operation: { ref: operation.ref },
+            status: 'failed',
+            errorCode: operation.errorCode,
+          });
+          return { status: 'rejected' };
+        }
+        if (error) {
+          operation.status = 'denied';
+          operation.errorCode = error;
+          await dispatchEvent(session, {
+            type: 'protocol',
+            operation: { ref: operation.ref },
+            status: 'denied',
+            errorCode: error,
+          });
+          return { status: 'denied' };
+        }
+        const code = params.get('code');
+        if (!code) return { status: 'rejected' };
+        oauthStates.delete(state);
+        try {
+          await exchangeCode(session, operation, code);
+          return { status: 'completed' };
+        } catch (errorValue) {
+          operation.status = 'failed';
+          operation.errorCode =
+            errorValue instanceof CollectionError
+              ? errorValue.code
+              : 'AUTH_OAUTH_EXCHANGE_FAILED';
+          await dispatchEvent(session, {
+            type: 'protocol',
+            operation: { ref: operation.ref },
+            status: 'failed',
+            errorCode: operation.errorCode,
+          });
+          return { status: 'failed' };
+        }
+      } finally {
+        release();
       }
     },
     async handleCustomCallback(connectionId, channel, params) {
@@ -4233,298 +4903,360 @@ export function createAuthService(options: {
       return { status: 'accepted' };
     },
     async resolveCredential(connectionId, name, destination, format) {
-      const connection = await options.store.getConnection(connectionId);
-      if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
-      const target = connection.credentialTargets.find(
-        (target) => target.secretName === name,
-      );
-      if (!target) return undefined;
-      if (destination && !target.useAt.includes(new URL(destination).origin))
-        throw new CollectionError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
-      let entry = await options.store.getCredentialBundle(connection.id, name);
-      if (!entry) throw new CollectionError('SECRET_NOT_FOUND');
-      if (entry.kind !== 'oauth2') {
-        let recipe: { refresh?: AuthJson; notBefore?: string } = {};
-        if (entry.metadata) {
-          try {
-            recipe = JSON.parse(entry.metadata);
-          } catch {
-            /* No custom refresh recipe. */
-          }
-        }
-        if (
-          recipe.refresh !== undefined &&
-          recipe.notBefore &&
-          Date.parse(recipe.notBefore) <= Date.now()
-        ) {
-          const credentialHash = createHash('sha256')
-            .update(entry.value)
-            .update(entry.metadata ?? '')
-            .digest('hex');
-          const failure = refreshFailures.get(connection.id);
-          if (
-            failure &&
-            failure.credentialHash === credentialHash &&
-            failure.until > Date.now()
-          )
-            throw failure.error;
-          const driver = await options.store.getDriver(connection.driverKey);
-          let refreshing = refreshes.get(connection.id);
-          if (!refreshing) {
-            if (!driver || entry.driverHash !== driver.codeHash)
-              throw new CollectionError(
-                'AUTH_REAUTH_REQUIRED',
-                '登录实现已更新，请重新验证或登录',
-              );
-            refreshing = (async () => {
-              let result = await background(
-                connection.id,
-                'refresh',
-                connection.lastCompletedMethod ?? undefined,
-                recipe.refresh!,
-              );
-              while (
-                !['succeeded', 'failed', 'expired', 'cancelled'].includes(
-                  result.status,
-                )
-              ) {
-                await new Promise((resolve) => setTimeout(resolve, 50));
-                const session = sessions.get(result.sessionId);
-                if (!session) throw new CollectionError('AUTH_REFRESH_FAILED');
-                result = view(session);
-              }
-              if (result.status !== 'succeeded')
-                throw new CollectionError(
-                  'error' in result
-                    ? (result.error?.code ?? 'AUTH_REFRESH_FAILED')
-                    : 'AUTH_REFRESH_FAILED',
-                  '会话续期未完成',
-                );
-              refreshFailures.delete(connection.id);
-              return '';
-            })();
-            refreshes.set(connection.id, refreshing);
-          }
-          try {
-            await refreshing;
-          } catch (error) {
-            const failure =
-              error instanceof CollectionError
-                ? error
-                : new CollectionError('AUTH_REFRESH_FAILED');
-            refreshFailures.set(connection.id, {
-              until: Date.now() + 60_000,
-              credentialHash,
-              error: failure,
-            });
-            throw failure;
-          } finally {
-            if (refreshes.get(connection.id) === refreshing)
-              refreshes.delete(connection.id);
-          }
-          entry = await options.store.getCredentialBundle(connection.id, name);
-          if (!entry) throw new CollectionError('SECRET_NOT_FOUND');
-        }
-        if (
-          target.format === 'browser_cookies_json' &&
-          format === 'cookie_header'
-        ) {
-          if (!destination)
-            throw new CollectionError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
-          let cookies: AuthJson;
-          try {
-            cookies = JSON.parse(entry.value) as AuthJson;
-          } catch {
-            throw new CollectionError('AUTH_CREDENTIAL_INVALID');
-          }
-          return requestCookieHeader(cookies, new URL(destination));
-        }
-        return entry.value;
-      }
-      let bundle: Record<string, unknown>;
+      const release = beginPreparation();
       try {
-        bundle = JSON.parse(entry.value) as Record<string, unknown>;
-      } catch {
-        return entry.value;
-      }
-      const driver = await options.store.getDriver(connection.driverKey);
-      if (!driver || (entry.driverHash && entry.driverHash !== driver.codeHash))
-        throw new CollectionError(
-          'AUTH_REAUTH_REQUIRED',
-          'login driver changed; re-authorize',
+        const connection = await options.store.getConnection(connectionId);
+        if (!connection) throw new CollectionError('AUTH_NOT_FOUND');
+        const target = connection.credentialTargets.find(
+          (target) => target.secretName === name,
         );
-      const profile =
-        connection.oauthProfiles.find(
-          (item) => item.id === String(bundle.profile_id ?? ''),
-        ) ?? connection.oauthProfiles[0];
-      if (!profile) throw new CollectionError('AUTH_OAUTH_PROFILE_INVALID');
-      if (
-        typeof bundle.profile_hash === 'string' &&
-        bundle.profile_hash !==
-          createHash('sha256')
-            .update(canonical(asJson(profile)))
-            .digest('hex')
-      )
-        throw new CollectionError(
-          'AUTH_REAUTH_REQUIRED',
-          'OAuth profile changed; re-authorize',
+        if (!target) return undefined;
+        if (destination && !target.useAt.includes(new URL(destination).origin))
+          throw new CollectionError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
+        let entry = await options.store.getCredentialBundle(
+          connection.id,
+          name,
         );
-      const expires =
-        entry.expiresAt ??
-        (typeof bundle.expires_at === 'string'
-          ? new Date(bundle.expires_at).toISOString()
-          : undefined);
-      const expiring =
-        expires !== undefined &&
-        new Date(expires).valueOf() <= Date.now() + 60_000;
-      if (!expiring || typeof bundle.refresh_token !== 'string') {
-        return typeof bundle.access_token === 'string'
-          ? bundle.access_token
-          : entry.value;
-      }
-      const inFlight = refreshes.get(connection.id);
-      if (inFlight) {
-        await inFlight;
-        return service.resolveCredential(connectionId, name, destination);
-      }
-      const refreshing = (async () => {
-        const lock = options.locks.acquire(
-          `auth:${connection.id}`,
-          'oauth refresh',
-        );
-        try {
-          // Re-read after acquiring the connection lock. Another source may already
-          // have refreshed and rotated the refresh token.
-          const latest = await options.store.getCredentialBundle(
-            connection.id,
-            name,
-          );
-          if (!latest || latest.value !== entry.value) {
+        if (!entry) throw new CollectionError('SECRET_NOT_FOUND');
+        if (entry.kind !== 'oauth2') {
+          let recipe: { refresh?: AuthJson; notBefore?: string } = {};
+          if (entry.metadata) {
             try {
-              const current = JSON.parse(latest?.value ?? '{}') as Record<
-                string,
-                unknown
-              >;
-              if (typeof current.access_token === 'string')
-                return current.access_token;
+              const stored = JSON.parse(entry.metadata);
+              const parsed = authRefreshSchema.parse({ data: stored.refresh, notBefore: stored.notBefore });
+              recipe = { refresh: parsed.data, notBefore: parsed.notBefore };
             } catch {
-              return latest?.value;
+              throw new CollectionError('AUTH_REAUTH_REQUIRED', '保存的续期配置无效，请重新登录。');
             }
           }
-          const form = new URLSearchParams({
-            grant_type: 'refresh_token',
-            refresh_token: String(bundle.refresh_token),
-            client_id: profile.clientId,
-          });
-          const headers: Record<string, string> = {
-            'content-type': 'application/x-www-form-urlencoded',
-          };
-          if (profile.clientAuthentication !== 'none') {
-            const secret = profile.clientSecretName
-              ? await options.store.getApplicationSecret(
-                  driver.key,
-                  profile.clientSecretName,
-                )
-              : undefined;
-            if (!secret) throw new CollectionError('AUTH_OAUTH_SECRET_MISSING');
-            if (profile.clientAuthentication === 'client_secret_basic')
-              headers.authorization = `Basic ${Buffer.from(`${profile.clientId}:${secret}`).toString('base64')}`;
-            else form.set('client_secret', secret);
-          }
-          for (const [key, value] of Object.entries(
-            profile.tokenParameters ?? {},
-          ))
-            form.set(key, value);
-          const response = await fetch(profile.tokenEndpoint, {
-            method: 'POST',
-            headers,
-            body: form.toString(),
-          });
-          const data = (await response.json().catch(() => ({}))) as Record<
-            string,
-            unknown
-          >;
-          if (!response.ok || typeof data.access_token !== 'string')
-            throw new CollectionError(
-              'AUTH_REAUTH_REQUIRED',
-              String((data as { error?: unknown }).error ?? response.status),
-            );
-          const identity = await oidcIdentity(profile, data);
           if (
-            identity &&
-            connection.accountKey &&
-            identity.key !== connection.accountKey
-          )
-            throw new CollectionError('AUTH_ACCOUNT_MISMATCH');
-          const merged = {
-            ...bundle,
-            ...data,
-            profile_id: profile.id,
-            refresh_token:
-              typeof data.refresh_token === 'string'
-                ? data.refresh_token
-                : bundle.refresh_token,
-          };
-          const expiresAt =
-            typeof data.expires_in === 'number'
-              ? new Date(Date.now() + data.expires_in * 1000).toISOString()
-              : null;
-          await options.store.updateOAuthBundle({
-            connectionId: connection.id,
-            secretName: name,
-            bundle: merged,
-            profileId: profile.id,
-            expiresAt,
-            metadata: JSON.stringify({
-              profileId: profile.id,
-              refreshedAt: nowIso(),
-            }),
-            credentialSetId: randomUUID(),
-          });
-          return String((merged as Record<string, unknown>).access_token);
-        } catch (error) {
-          if (error instanceof CollectionError) {
-            const code = authFailureCode(error.code);
-            if (code) await options.store.markFailure(connection.id, code);
-            throw error;
+            recipe.refresh !== undefined &&
+            recipe.notBefore &&
+            Date.parse(recipe.notBefore) <= Date.now()
+          ) {
+            const credentialHash = createHash('sha256')
+              .update(entry.value)
+              .update(entry.metadata ?? '')
+              .digest('hex');
+            const failure = refreshFailures.get(connection.id);
+            if (
+              failure &&
+              failure.credentialHash === credentialHash &&
+              failure.until > Date.now()
+            )
+              throw failure.error;
+            const driver = await options.store.getDriver(connection.driverKey);
+            let refreshing = refreshes.get(connection.id);
+            if (!refreshing) {
+              if (!driver || entry.driverHash !== driver.codeHash)
+                throw new CollectionError(
+                  'AUTH_REAUTH_REQUIRED',
+                  '登录实现已更新，请重新验证或登录',
+                );
+              refreshing = (async () => {
+                let result = await background(
+                  connection.id,
+                  'refresh',
+                  connection.lastCompletedMethod ?? undefined,
+                  recipe.refresh!,
+                );
+                while (
+                  !['succeeded', 'failed', 'expired', 'cancelled'].includes(
+                    result.status,
+                  )
+                ) {
+                  await new Promise((resolve) => setTimeout(resolve, 50));
+                  const session = sessions.get(result.sessionId);
+                  if (!session)
+                    throw new CollectionError('AUTH_REFRESH_FAILED');
+                  result = view(session);
+                }
+                if (result.status !== 'succeeded')
+                  throw new CollectionError(
+                    'error' in result
+                      ? (result.error?.code ?? 'AUTH_REFRESH_FAILED')
+                      : 'AUTH_REFRESH_FAILED',
+                    '会话续期未完成',
+                  );
+                refreshFailures.delete(connection.id);
+                return '';
+              })();
+              refreshes.set(connection.id, refreshing);
+            }
+            try {
+              await refreshing;
+            } catch (error) {
+              const failure =
+                error instanceof CollectionError
+                  ? error
+                  : new CollectionError('AUTH_REFRESH_FAILED');
+              refreshFailures.set(connection.id, {
+                until: Date.now() + 60_000,
+                credentialHash,
+                error: failure,
+              });
+              throw failure;
+            } finally {
+              if (refreshes.get(connection.id) === refreshing)
+                refreshes.delete(connection.id);
+            }
+            entry = await options.store.getCredentialBundle(
+              connection.id,
+              name,
+            );
+            if (!entry) throw new CollectionError('SECRET_NOT_FOUND');
           }
-          throw new CollectionError(
-            'AUTH_REFRESH_FAILED',
-            error instanceof Error
-              ? error.message.slice(0, 200)
-              : 'refresh failed',
-          );
-        } finally {
-          lock.release();
+          if (
+            target.format === 'browser_cookies_json' &&
+            format === 'cookie_header'
+          ) {
+            if (!destination)
+              throw new CollectionError('CREDENTIAL_UNAUTHORIZED_ORIGIN');
+            let cookies: AuthJson;
+            try {
+              cookies = JSON.parse(entry.value) as AuthJson;
+            } catch {
+              throw new CollectionError('AUTH_CREDENTIAL_INVALID');
+            }
+            return requestCookieHeader(cookies, new URL(destination));
+          }
+          return entry.value;
         }
-      })();
-      refreshes.set(connection.id, refreshing);
-      try {
-        return await refreshing;
+        let bundle: Record<string, unknown>;
+        try {
+          bundle = JSON.parse(entry.value) as Record<string, unknown>;
+        } catch {
+          return entry.value;
+        }
+        const driver = await options.store.getDriver(connection.driverKey);
+        if (
+          !driver ||
+          (entry.driverHash && entry.driverHash !== driver.codeHash)
+        )
+          throw new CollectionError(
+            'AUTH_REAUTH_REQUIRED',
+            'login driver changed; re-authorize',
+          );
+        const profile =
+          connection.oauthProfiles.find(
+            (item) => item.id === String(bundle.profile_id ?? ''),
+          ) ?? connection.oauthProfiles[0];
+        if (!profile) throw new CollectionError('AUTH_OAUTH_PROFILE_INVALID');
+        if (
+          typeof bundle.profile_hash === 'string' &&
+          bundle.profile_hash !==
+            createHash('sha256')
+              .update(canonical(asJson(profile)))
+              .digest('hex')
+        )
+          throw new CollectionError(
+            'AUTH_REAUTH_REQUIRED',
+            'OAuth profile changed; re-authorize',
+          );
+        const expires =
+          entry.expiresAt ??
+          (typeof bundle.expires_at === 'string'
+            ? new Date(bundle.expires_at).toISOString()
+            : undefined);
+        if (typeof bundle.access_token !== 'string' || !bundle.access_token)
+          throw new CollectionError('AUTH_REAUTH_REQUIRED');
+        const currentToken = bundle.access_token;
+        if (expires === undefined) return currentToken;
+        const deadline = Date.parse(expires);
+        if (!Number.isFinite(deadline)) throw new CollectionError('AUTH_REAUTH_REQUIRED');
+        // Cap how early a release can consume a rotating credential.
+        if (deadline - Date.now() > 900_000) return currentToken;
+        const credentialHash = createHash('sha256')
+          .update(
+            JSON.stringify([entry.value, entry.expiresAt, entry.metadata]),
+          )
+          .digest('hex');
+        const failedCommit = refreshFailures.get(connection.id);
+        if (
+          failedCommit?.until === Number.POSITIVE_INFINITY &&
+          failedCommit.credentialHash === credentialHash
+        )
+          throw failedCommit.error;
+        const inFlight = refreshes.get(connection.id);
+        if (inFlight) {
+          await inFlight;
+          return service.resolveCredential(connectionId, name, destination);
+        }
+        const refreshing = (async () => {
+          const lock = options.locks.acquire(
+            `auth:${connection.id}`,
+            'oauth refresh',
+          );
+          try {
+            // Re-read after acquiring the connection lock. Another source may already
+            // have refreshed and rotated the refresh token.
+            const latest = await options.store.getCredentialBundle(
+              connection.id,
+              name,
+            );
+            if (!latest || latest.value !== entry.value) {
+              try {
+                const current = JSON.parse(latest?.value ?? '{}') as Record<
+                  string,
+                  unknown
+                >;
+                if (typeof current.access_token === 'string')
+                  return current.access_token;
+              } catch {
+                return latest?.value;
+              }
+            }
+            if (!options.renewal) throw new CollectionError('POLICY_UNAVAILABLE');
+            const decision = await options.renewal({
+              tokenHost: new URL(profile.tokenEndpoint).hostname,
+              profileId: profile.id,
+              remainingSeconds: Math.max(0, Math.ceil((deadline-Date.now()) / 1000)),
+              hasRefreshToken: typeof bundle.refresh_token === 'string' && !!bundle.refresh_token,
+            }, stopping.signal);
+            assertAvailable();
+            if (decision.action === 'reuse' && deadline > Date.now()) return currentToken;
+            if (decision.action !== 'refresh' || typeof bundle.refresh_token !== 'string' || !bundle.refresh_token)
+              throw new CollectionError('AUTH_REAUTH_REQUIRED');
+            if (Object.keys(profile.tokenParameters ?? {}).some(key =>
+              key.toLowerCase() === decision.refreshField.toLowerCase()))
+              throw new CollectionError('AUTH_OAUTH_PROFILE_INVALID');
+            const response = await requestToken(connection,profile,{
+              grant_type:'refresh_token',
+              [decision.refreshField]:bundle.refresh_token,
+            },decision.encoding ?? 'form');
+            const data = (await response.json().catch(() => ({}))) as Record<
+              string,
+              unknown
+            >;
+            if (!response.ok) {
+              if (data.error === 'invalid_grant')
+                throw new CollectionError('AUTH_REAUTH_REQUIRED');
+              throw new CollectionError(`HTTP_STATUS_${response.status}`);
+            }
+            if (typeof data.access_token !== 'string')
+              throw new CollectionError('AUTH_OAUTH_RESPONSE_INVALID');
+            const identity = await oidcIdentity(connection, profile, data);
+            if (
+              identity &&
+              connection.accountKey &&
+              identity.key !== connection.accountKey
+            )
+              throw new CollectionError('AUTH_ACCOUNT_MISMATCH');
+            const merged = {
+              ...bundle,
+              ...data,
+              profile_id: profile.id,
+              refresh_token:
+                typeof data.refresh_token === 'string'
+                  ? data.refresh_token
+                  : bundle.refresh_token,
+            };
+            const expiresAt =
+              typeof data.expires_in === 'number'
+                ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+                : null;
+            // The provider may already have rotated its token. Hold this
+            // connection lock and reuse the exact commit candidate; never
+            // request another refresh merely because local persistence failed.
+            const candidate = {
+              connectionId: connection.id,
+              secretName: name,
+              bundle: merged,
+              profileId: profile.id,
+              expiresAt,
+              metadata: JSON.stringify({
+                profileId: profile.id,
+                refreshedAt: nowIso(),
+              }),
+              credentialSetId: randomUUID(),
+            };
+            try {
+              await options.store.updateOAuthBundle(candidate);
+            } catch (error) {
+              if (error instanceof CollectionError) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              try {
+                await options.store.updateOAuthBundle(candidate);
+              } catch {
+                const failure = new CollectionError(
+                  'AUTH_REAUTH_REQUIRED',
+                  '刷新结果未能保存，请重新授权。',
+                );
+                refreshFailures.set(connection.id, {
+                  credentialHash,
+                  until: Number.POSITIVE_INFINITY,
+                  error: failure,
+                });
+                throw failure;
+              }
+            }
+            refreshFailures.delete(connection.id);
+            return String((merged as Record<string, unknown>).access_token);
+          } catch (error) {
+            if (error instanceof CollectionError) {
+              const code = authFailureCode(error.code);
+              if (code)
+                await options.store
+                  .markFailure(connection.id, code)
+                  .catch(() => {});
+              throw error;
+            }
+            throw new CollectionError(
+              'AUTH_REFRESH_FAILED',
+              '凭据刷新未完成，请稍后重试。',
+            );
+          } finally {
+            lock.release();
+          }
+        })();
+        refreshes.set(connection.id, refreshing);
+        try {
+          return await refreshing;
+        } finally {
+          if (refreshes.get(connection.id) === refreshing)
+            refreshes.delete(connection.id);
+        }
       } finally {
-        if (refreshes.get(connection.id) === refreshing)
-          refreshes.delete(connection.id);
+        release();
       }
     },
     async cancelClient(clientId) {
-      for (const session of sessions.values())
-        if (
-          session.clientId === clientId &&
-          ['waiting_user', 'validating'].includes(session.status)
-        )
-          cancelSession(session, 'cancelled');
+      const previous = cancellingClients.get(clientId);
+      if (previous) return previous;
+      const pending = [...pendingLoginRequests].filter(
+        (receipt) => receipt.clientId === clientId,
+      );
+      for (const receipt of pending) receipt.cancelled = true;
+      const owned = [...sessions.values()].filter(
+        (session) => (session.clientId ?? 'owner') === clientId,
+      );
+      for (const session of owned) cancelSession(session, 'cancelled');
+      const cancelling = Promise.allSettled([
+        ...pending.map((receipt) => receipt.promise),
+        ...owned.map(async (session) => {
+          await session.dispatch;
+          await cleanup(session, true);
+        }),
+      ])
+        .then(() => undefined)
+        .finally(() => {
+          cancellingClients.delete(clientId);
+        });
+      cancellingClients.set(clientId, cancelling);
+      return cancelling;
     },
-    async close() {
-      for (const session of sessions.values()) {
-        cancelSession(session, 'cancelled');
-        await session.dispatch;
-        await cleanup(session, true);
+    async suspend() {
+      if (closed) return draining;
+      await (draining ??= drain());
+      if (!closed) {
+        stopping = new AbortController();
+        startDigestKey = randomBytes(32);
+        draining = undefined;
       }
-      sessions.clear();
-      byConnection.clear();
-      drafts.clear();
-      oauthStates.clear();
-      customStates.clear();
+    },
+    close() {
+      closed = true;
+      return draining ??= drain();
     },
   };
   return service;

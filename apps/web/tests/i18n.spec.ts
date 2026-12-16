@@ -50,8 +50,14 @@ async function mock(
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     let result: unknown;
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       result = { sources: withArticle ? [source] : [], serverTime: now };
+    else if (url.pathname === '/api/applications' && withArticle)
+      result = {revision:1,items:[
+        {id:'collection',title:'采集',state:'enabled',views:['source.list'],requires:[]},
+        {id:'topics',title:'专题',state:'enabled',views:['topic.directory'],requires:[]},
+        {id:'translation',title:'内容翻译',englishTitle:'Content translation',state:'enabled',views:['settings.translation'],requires:['collection']},
+      ]};
     else if (url.pathname === '/api/settings')
       result = {
         language,
@@ -65,7 +71,7 @@ async function mock(
       };
     else if (url.pathname === '/api/settings/language') {
       language = route.request().postDataJSON().language as 'zh' | 'en';
-      result = { language };
+      result = { language, languageExplicit: true };
     } else if (url.pathname === '/api/tasks') {
       result = {
         items: [
@@ -124,7 +130,7 @@ test('language settings persist and translated articles offer the collected orig
 }) => {
   await mock(page, 'zh', true);
   await page.goto('/#settings/language');
-  await expect(page.getByRole('tab', { name: '语言与翻译' })).toHaveAttribute(
+  await expect(page.getByRole('tab', { name: '平台语言' })).toHaveAttribute(
     'aria-selected',
     'true',
   );
@@ -133,7 +139,10 @@ test('language settings persist and translated articles offer the collected orig
   await expect(
     page.getByLabel('Default language', { exact: true }),
   ).toHaveValue('en');
-  const toggle = page.getByLabel('Automatically translate articles');
+  await expect(page.locator('#settings-language #translation-form')).toHaveCount(0);
+  await page.goto('/#applications');
+  await expect(page.locator('[data-native-application="translation"] #translation-form')).toBeVisible();
+  const toggle = page.getByLabel('Automatically translate collected documents');
   await expect(toggle).not.toBeChecked();
   await page
     .getByLabel('Translation task', { exact: true })

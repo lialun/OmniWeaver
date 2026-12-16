@@ -68,11 +68,16 @@ const items = [
     lastSeenAt: now,
   },
 ];
-async function mock(page: Page, kind = 'message', rows: unknown[] = items) {
-  await page.addInitScript(() => {
+async function mock(
+  page: Page,
+  kind = 'message',
+  rows: unknown[] = items,
+  language = 'zh',
+) {
+  await page.addInitScript((lang) => {
     localStorage.setItem('api_token', 'fixture-token');
-    localStorage.setItem('ui_language', 'zh');
-  });
+    localStorage.setItem('ui_language', lang);
+  }, language);
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
@@ -85,7 +90,14 @@ async function mock(page: Page, kind = 'message', rows: unknown[] = items) {
         ),
       });
     const json =
-      path === '/api/overview'
+      path === '/api/sources/' + id
+        ? {
+            ...source,
+            contentKind: kind,
+            code: 'export default async function () { return { items: [] }; }',
+            dependencies: {},
+          }
+        : (path === '/api/overview' || path === '/api/sources/catalog')
         ? {
             sources: [{ ...source, contentKind: kind, itemCount: rows.length }],
             serverTime: now,
@@ -284,6 +296,7 @@ test('chat opens at the latest message and loading earlier preserves the reading
 for (const width of [390, 1440]) {
   test(`document cards keep short descriptions, identifying names and complete reading at ${width}px`, async ({
     page,
+    browserName,
   }, info) => {
     const summary =
       '摘要开头。' + '可核对的摘要材料。'.repeat(80) + '摘要末尾标记';
@@ -320,7 +333,7 @@ for (const width of [390, 1440]) {
     ]);
     const row = page.locator('.article-open[data-item="translated"]');
     const excerpt = row.locator('..').locator('.article-preview');
-    await expect(row).toHaveAccessibleName(/^译文标题.*小林.*AI 译文.*采集于/);
+    await expect(row).toHaveAccessibleName(/^译文标题.*小林.*AI 译文.*发布于/);
     await expect(row).not.toHaveAccessibleName(/译文开头|译文末尾标记/);
     await expect(row).toHaveAccessibleDescription(/^译文开头。.*…$/);
     await expect(excerpt).not.toContainText('译文末尾标记');
@@ -351,7 +364,7 @@ for (const width of [390, 1440]) {
     );
     await page.locator('#article-dialog').press('Escape');
     await expect(row).toBeFocused();
-    await row.press('Tab');
+    await row.press(browserName === 'webkit' ? 'Alt+Tab' : 'Tab');
     const actions = page.locator('[data-item-actions="translated"]');
     await expect(actions).toBeFocused();
     await page.evaluate(() =>
@@ -366,9 +379,13 @@ for (const width of [390, 1440]) {
     await actions.press('Escape');
     await expect(page.locator('#item-actions-popover')).not.toBeVisible();
     await summaryRow.click();
-    await expect(
-      page.locator('#article-content .article-summary p'),
-    ).toHaveText(summary);
+    await expect(page.locator('#article-content .content-plain')).toHaveText(
+      summary,
+    );
+    await expect(page.locator('#article-content .article-summary')).toHaveCount(
+      0,
+    );
+    await expect(page.locator('#article-content .summary-label')).toBeVisible();
     await page.locator('#article-dialog').press('Escape');
     await page.getByPlaceholder('筛选已加载的内容').fill('译文末尾标记');
     await expect(page.locator('.article-row')).toHaveCount(1);
@@ -473,3 +490,351 @@ test('mixed-feed document previews are bounded while messages and records retain
     long,
   );
 });
+
+const fullSummary =
+  '独立核对的完整摘要。' +
+  '保留这些文字与组成字符👩🏽‍💻，不因去重截断内容。'.repeat(20);
+const summaryCases = [
+  {
+    id: 'summary-only',
+    title: '仅保存摘要的记录',
+    summary: fullSummary,
+    content: undefined,
+    contentHtml: undefined,
+    showLead: false,
+    summaryOnly: true,
+    attachment: true,
+  },
+  {
+    id: 'same-plain-body',
+    title: '原文与摘要相同',
+    summary: fullSummary,
+    content: fullSummary,
+    contentHtml: undefined,
+    showLead: false,
+    summaryOnly: false,
+    attachment: true,
+  },
+  {
+    id: 'same-rich-body',
+    title: '保留格式与图片',
+    summary: fullSummary,
+    content: undefined,
+    contentHtml:
+      '<p>' +
+      fullSummary +
+      '</p><img data-asset-id="' +
+      asset +
+      '" alt="完整证据图">',
+    showLead: false,
+    summaryOnly: false,
+    attachment: false,
+  },
+  {
+    id: 'independent-summary',
+    title: '短摘要与完整原文',
+    summary: '这是一段独立的短摘要。',
+    content: fullSummary,
+    contentHtml: undefined,
+    showLead: true,
+    summaryOnly: false,
+    attachment: false,
+  },
+  {
+    id: 'title-only-summary',
+    title: '标题已经表达的唯一摘要',
+    summary: '标题已经表达的唯一摘要',
+    content: undefined,
+    contentHtml: undefined,
+    showLead: false,
+    summaryOnly: true,
+    attachment: false,
+  },
+  {
+    id: 'meaningful-symbols',
+    title: 'C++',
+    summary: 'C#',
+    content: fullSummary,
+    contentHtml: undefined,
+    showLead: true,
+    summaryOnly: false,
+    attachment: false,
+  },
+];
+for (const width of [390, 1440])
+  for (const scenario of summaryCases) {
+    test(`source detail ${scenario.id} retains one complete reading copy at${width}`, async ({
+      page,
+    }, info) => {
+      await page.setViewportSize({ width, height: 900 });
+      await mock(page, 'document', [
+        {
+          ...items[0],
+          id: 'summary-case',
+          message: undefined,
+          title: scenario.title,
+          summary: scenario.summary,
+          content: scenario.content,
+          contentHtml: scenario.contentHtml,
+          attachments: scenario.attachment
+            ? [{ assetId: asset, name: '证据.png', contentType: 'image/png' }]
+            : undefined,
+        },
+      ]);
+      await page.locator('.article-open').click();
+      const dialog = page.locator('#article-dialog');
+      await expect(dialog.locator('.article-summary')).toHaveCount(
+        scenario.showLead ? 1 : 0,
+      );
+      await expect(dialog.locator('.summary-label')).toHaveCount(
+        scenario.summaryOnly ? 1 : 0,
+      );
+      await expect(dialog.locator('#article-title')).toHaveText(scenario.title);
+      const titleOnly = scenario.id === 'title-only-summary';
+      await expect(dialog.locator('.article-html')).toHaveCount(
+        titleOnly ? 0 : 1,
+      );
+      if (!titleOnly)
+        await expect(dialog.locator('.article-html')).toContainText(
+          scenario.content ?? fullSummary,
+        );
+      await expect(dialog.locator('.content-attachments a')).toHaveCount(
+        scenario.attachment ? 1 : 0,
+      );
+      await expect(dialog.locator('.article-html img')).toHaveCount(
+        scenario.id === 'same-rich-body' ? 1 : 0,
+      );
+      if (width === 390)
+        await auditAcrossThemes(page, info, 'source-summary-' + scenario.id);
+      await page.screenshot({
+        path: info.outputPath(`source-summary-${scenario.id}-${width}.png`),
+      });
+    });
+  }
+
+for (const language of ['zh', 'en'])
+  for (const theme of ['light', 'dark'] as const)
+    for (const width of [320, 1440])
+      test(`${language} ${theme} source provenance stays on demand with complete long IDs at${width}`, async ({
+        page,
+      }, info) => {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.setViewportSize({ width, height: 640 });
+        const externalId = 'entry-' + 'complete_unbroken_identity_'.repeat(24);
+        await mock(
+          page,
+          'document',
+          [
+            {
+              ...items[0],
+              title: 'A complete saved article',
+              content: 'Complete saved reading body.',
+              externalId,
+              message: undefined,
+              attachments: undefined,
+              url: 'https://example.com/article',
+            },
+          ],
+          language,
+        );
+        const reading = page.locator('.article-open');
+        await reading.click();
+        const dialog = page.locator('#article-dialog');
+        await expect(dialog.locator('.article-html')).toContainText(
+          'Complete saved reading body.',
+        );
+        const record = dialog.locator('.record-info');
+        expect(await record.evaluate((el) => el.tagName)).toBe('DETAILS');
+        await expect(record).not.toHaveAttribute('open');
+        await expect(record.locator('dd').last()).toBeHidden();
+        await expect(dialog.locator('.original-link')).toHaveAttribute(
+          'href',
+          'https://example.com/article',
+        );
+        const summary = record.locator('summary');
+        await expect(summary).toHaveText(
+          language === 'zh'
+            ? '采集信息与完整记录'
+            : 'Collection info & full record',
+        );
+        await summary.focus();
+        await summary.press('Enter');
+        await expect(record).toHaveAttribute('open');
+        await expect(record.locator('dd').last()).toHaveText(externalId);
+        const raw = JSON.parse(await record.locator('pre').innerText());
+        expect(raw.externalId).toBe(externalId);
+        expect(raw.content).toBe('Complete saved reading body.');
+        const layout = await record.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            width: el.clientWidth,
+            scroll: el.scrollWidth,
+            left: r.left,
+            right: r.right,
+            viewport: innerWidth,
+          };
+        });
+        expect(layout.scroll).toBeLessThanOrEqual(layout.width + 1);
+        expect(layout.left).toBeGreaterThanOrEqual(0);
+        expect(layout.right).toBeLessThanOrEqual(layout.viewport);
+        if (width === 320) {
+          const valueWidth = await record
+            .locator('dd')
+            .last()
+            .evaluate((el) => el.getBoundingClientRect().width);
+          expect(valueWidth).toBeGreaterThanOrEqual(layout.width * 0.9);
+        }
+        await page.screenshot({
+          path: info.outputPath('source-provenance-expanded.png'),
+        });
+        if (language === 'zh' && theme === 'light')
+          await auditAcrossThemes(page, info, 'source-provenance-expanded');
+        await summary.focus();
+        await summary.press('Enter');
+        await expect(record.locator('dd').last()).toBeHidden();
+        await dialog.press('Escape');
+        await expect(reading).toBeFocused();
+      });
+
+for (const language of ['zh', 'en'])
+  for (const width of [320, 390, 900, 901, 960, 961, 1440, 3840])
+    test(`${language} source reading shows one meaningful date and keeps collection provenance in detail at${width}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await mock(
+        page,
+        'document',
+        [
+          {
+            ...items[0],
+            id: 'published',
+            title: '有发布时间的资讯',
+            content: '正文材料',
+            author: undefined,
+            attachments: undefined,
+            message: undefined,
+            firstSeenAt: '2026-11-09T09:00:00Z',
+          },
+          {
+            ...items[1],
+            id: 'unpublished',
+            title: '未标注发布时间的资讯',
+            author: undefined,
+            publishedAt: null,
+            contentHtml: undefined,
+          },
+          {
+            ...items[2],
+            id: 'day',
+            title: '只有日期的资料',
+            author: undefined,
+            publishedAt: '2026-10-04T00:00:00Z',
+            extra: { datePrecision: 'day', publisher: source.name },
+          },
+        ],
+        language,
+      );
+      const published = page
+        .locator('.article-entry')
+        .filter({ has: page.locator('[data-item="published"]') });
+      const unpublished = page
+        .locator('.article-entry')
+        .filter({ has: page.locator('[data-item="unpublished"]') });
+      const day = page
+        .locator('.article-entry')
+        .filter({ has: page.locator('[data-item="day"]') });
+      const collected = language === 'zh' ? '采集于' : 'Collected';
+      await expect(published.locator('.article-time')).toBeVisible();
+      await expect(published.locator('.article-time')).not.toContainText(
+        collected,
+      );
+      await expect(published.locator('.article-meta')).toHaveCount(0);
+      await expect(published.locator('.article-open')).toHaveAccessibleName(
+        language === 'zh'
+          ? /^有发布时间的资讯.*发布于/
+          : /^有发布时间的资讯.*Published/,
+      );
+      await expect(published.locator('time')).toHaveAttribute('datetime', now);
+      await expect(unpublished.locator('.article-time')).toContainText(
+        collected,
+      );
+      await expect(unpublished.locator('time')).toHaveAttribute(
+        'datetime',
+        now,
+      );
+      await expect(unpublished.locator('.article-time')).not.toContainText('—');
+      await expect(day.locator('.article-time')).toHaveText(
+        /^\s*(发布于|Published)\s*2026-10-04\s*$/,
+      );
+      await expect(day.locator('time')).toHaveAttribute(
+        'datetime',
+        '2026-10-04',
+      );
+      await expect(day.locator('.article-meta')).toHaveText(source.name);
+      await published.locator('.article-open').click();
+      const record = page.locator('#article-dialog .record-info');
+      await expect(record).toBeVisible();
+      await expect(record).not.toHaveAttribute('open');
+      await record.locator('summary').click();
+      await expect(record.locator('dt').first()).toHaveText(
+        language === 'zh' ? '首次采集' : 'First collected',
+      );
+      await expect(record.locator('dd').first()).not.toHaveText('—');
+    });
+
+for (const width of [390, 1440])
+  test(`article actions follow a visible trigger through delayed scroll events and reflow at${width}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 650 });
+    await mock(
+      page,
+      'document',
+      items.map((item, index) => ({
+        ...item,
+        title: `阅读材料 ${index}`,
+        content: '完整材料。'.repeat(80),
+        contentHtml: undefined,
+        message: undefined,
+        attachments: undefined,
+      })),
+    );
+    const trigger = page.locator('[data-item-actions="middle"]');
+    await trigger.scrollIntoViewIfNeeded();
+    await trigger.focus();
+    await trigger.press('Enter');
+    const menu = page.locator('#item-actions-popover');
+    await expect(menu).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('scroll')));
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('#item-action-delete')).toBeFocused();
+    await page.evaluate(() =>
+      window.scrollBy({ top: 32, behavior: 'instant' }),
+    );
+    await expect(menu).toBeVisible();
+    await expect
+      .poll(async () => {
+        const anchor = await trigger.boundingBox(),
+          box = await menu.boundingBox();
+        return Boolean(
+          anchor &&
+          box &&
+          box.x >= 0 &&
+          box.x + box.width <= width &&
+          box.y >= 0 &&
+          box.y + box.height <= 650 &&
+          (Math.abs(box.y - anchor.y - anchor.height - 4) < 2 ||
+            Math.abs(box.y + box.height + 4 - anchor.y) < 2),
+        );
+      })
+      .toBe(true);
+    await page.setViewportSize({
+      width: width === 390 ? 650 : 1280,
+      height: 650,
+    });
+    await expect(menu).toBeVisible();
+    await menu.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(trigger).toBeFocused();
+  });

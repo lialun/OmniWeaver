@@ -2,6 +2,7 @@
   "name": "omniweaver",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT",
   "type": "module",
   "workspaces": [
     "apps/*",
@@ -18,18 +19,50 @@
     "start": "npm run start --workspace @omniweaver/server",
     "db:auth-connections": "node --env-file-if-exists=.env scripts/migrate-auth-connections.ts",
     "db:schema": "node --env-file-if-exists=.env scripts/db-schema.ts",
-    "check": "tsc --noEmit && tsc --noEmit -p apps/web/tsconfig.json && node scripts/check-boundaries.mjs && node scripts/check-skills.mjs",
+    "check": "tsc --noEmit && tsc --noEmit -p apps/web/tsconfig.json && node scripts/check-boundaries.mjs && node scripts/check-skills.mjs && node scripts/check-applications.ts",
+    "release:check": "node scripts/release-source.ts --check",
+    "release:pack": "node scripts/release-source.ts --pack",
+    "marketplace:check": "node scripts/marketplace.ts check",
+    "marketplace:sync": "node scripts/marketplace.ts sync",
+    "marketplace:submit": "node scripts/marketplace.ts submit",
+    "applications:check": "node scripts/check-applications.ts",
+    "applications:publish-dynamic": "node scripts/publish-dynamic.ts",
+    "applications:publish": "node scripts/check-applications.ts --publish",
     "skills:sync": "node scripts/skills-sync.mjs",
     "prepare": "node scripts/skills-sync.mjs",
-    "test:ai": "node --test apps/server/tests/ai-*.test.ts apps/server/tests/skill-check.test.ts apps/server/tests/mcp.test.ts apps/server/tests/repair.test.ts apps/server/tests/research*.test.ts apps/server/tests/tasks.test.ts apps/server/tests/task-mcp.test.ts",
+    "test:ai": "node --test --test-concurrency=2 apps/server/tests/ai-*.test.ts apps/server/tests/llm*.test.ts apps/server/tests/skill-check.test.ts apps/server/tests/mcp*.test.ts apps/server/tests/task-direct-model.test.ts apps/server/tests/repair.test.ts apps/server/tests/research*.test.ts apps/server/tests/tasks.test.ts apps/server/tests/task-mcp.test.ts",
     "ai:contract:update": "node scripts/ai-contract.ts --write",
+    "test:application-storage": "node scripts/test-postgres-lifecycle.ts --test-concurrency=1 apps/server/tests/application-operation-edits.test.ts apps/server/tests/collection-catalog.test.ts apps/server/tests/collection-retry.test.ts apps/server/tests/report-retry-stop.test.ts apps/server/tests/application-chat-upgrade.test.ts apps/server/tests/service-page-actions.test.ts apps/server/tests/application-dependencies-releases.test.ts apps/server/tests/bundle-reinstall.test.ts apps/server/tests/workflow-reinstall.test.ts apps/server/tests/publication-resume.test.ts apps/server/tests/service-page.test.ts apps/server/tests/table-aggregate.test.ts apps/server/tests/table-recreation.test.ts",
+    "test:application-page": "npm run build --workspace @omniweaver/web && node scripts/test-application-page.ts",
     "test:web": "playwright test --config apps/web/playwright.config.ts",
     "sources:import": "node --env-file-if-exists=.env scripts/import-source-pack.ts",
     "test": "node --test --test-concurrency=1 packages/*/tests/*.test.ts apps/server/tests/*.test.ts",
+    "test:web-proxy": "node scripts/test-web-proxy.ts",
+    "test:build-context": "node scripts/test-build-context.ts",
+    "test:media-lifecycle": "node scripts/test-postgres-lifecycle.ts apps/server/tests/media-publication.test.ts apps/server/tests/report-asset-lifecycle.test.ts",
+    "test:adapter-lifecycle": "node scripts/test-postgres-lifecycle.ts apps/server/tests/adapters-service.test.ts",
+    "test:auth-lifecycle": "node scripts/test-postgres-lifecycle.ts apps/server/tests/auth-connections.test.ts apps/server/tests/auth-resource-lifecycle.test.ts",
     "build": "npm run check && npm run build --workspace @omniweaver/web",
     "demo": "node scripts/demo.ts",
+    "test:deployment:standard": "node scripts/test-standard-stack.ts",
+    "test:runtime:standard": "node scripts/test-runtime-standard.ts",
     "test:runtime:gvisor": "node scripts/test-runtime-gvisor.ts",
-    "test:local-server": "node scripts/test-local-server.ts"
+    "test:bootstrap": "node scripts/test-bootstrap-lifecycle.ts",
+    "test:oidc-provider": "node scripts/test-oidc-provider.ts",
+    "test:live-interfaces": "node scripts/test-live-interfaces.ts",
+    "test:local-server": "node scripts/test-local-server.ts",
+    "bench:platform": "node scripts/bench-platform.ts",
+    "test:deployment": "node scripts/test-deployment.ts",
+    "test:deployment:live": "node scripts/test-deployment-live.ts"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "11.1.1",
+      "unzipper": "0.12.5",
+      "archiver-utils": {
+        "glob": "14.0.6"
+      }
+    }
   },
   "devDependencies": {
     "@types/node": "24.19.2",

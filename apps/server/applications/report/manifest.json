@@ -1,0 +1,109 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "report",
+  "version": "1.4.2",
+  "title": "数据上报",
+  "englishTitle": "Data ingestion",
+  "description": "接收外部系统推送的事件，解析后投递给采集源。",
+  "requires": [
+    "collection"
+  ],
+  "views": [
+    "settings.report"
+  ],
+  "policies": [
+    "report-retry"
+  ],
+  "prompts": [
+    "chat-report"
+  ],
+  "methods": [
+    "method-report-ingestion"
+  ],
+  "automation": {
+    "operation": "deliverReports",
+    "intervalSeconds": 1
+  },
+  "operations": [
+    {
+      "name": "report_endpoints_list",
+      "title": "List report endpoints",
+      "description": "List report endpoints and modes at /report/{id}. Dynamic HTTP handlers can accept different HTTP methods and return custom responses. Async endpoints accept POST. Endpoint credentials are managed in the workbench.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_endpoints_list"
+      }
+    },
+    {
+      "name": "report_endpoints_get",
+      "title": "Get report endpoint",
+      "description": "Read a parser and its descriptive fields.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_endpoints_get"
+      }
+    },
+    {
+      "name": "report_endpoints_save",
+      "title": "Save report endpoint",
+      "description": "Create an endpoint with name and code, or patch by id. Choose mode=dynamic for custom HTTP handling or async for POST and 202. The API defaults to async. Set expectedRevision on every patch. parserHeaders lists non-credential request headers. Protected credentials are managed in the workbench.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_endpoints_save"
+      }
+    },
+    {
+      "name": "report_endpoints_delete",
+      "title": "Delete report endpoint",
+      "description": "Delete the reviewed endpoint revision only after removing source bindings and pending receipts.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_endpoints_delete"
+      }
+    },
+    {
+      "name": "report_endpoints_sample",
+      "title": "Preview report parser",
+      "description": "Run a sample without saving items or deliveries. Pass a decoded body or a request with method, queryString, headers and rawText or bodyBase64. Dynamic samples return both items and any response.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_endpoints_sample"
+      }
+    },
+    {
+      "name": "report_receipts_list",
+      "title": "List report receipts",
+      "description": "Read recent processing states, parsed item counts and per-source write counts without raw message bodies or credentials. A completed delivery may have zero matching items; historical unknown counts are null.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_receipts_list"
+      }
+    },
+    {
+      "name": "report_receipts_retry",
+      "title": "Retry failed receipt",
+      "description": "Retry failed work using the saved parser/filter snapshots. Skip completed deliveries and sources now bound to a different endpoint. Use reprocess only when applying current rules to retained input.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_receipts_retry"
+      }
+    },
+    {
+      "name": "report_receipts_reprocess",
+      "title": "Reprocess report receipt",
+      "description": "Only on a user-requested historical repair: create a new receipt from retained input using the current endpoint parser and all currently enabled bound source filters. Preserve the original receipt; existing source/externalId items are updated without duplicates. Can download media again. Inspect resulting receipt and persisted items.",
+      "group": "reports",
+      "handler": {
+        "kind": "binding",
+        "key": "report_receipts_reprocess"
+      }
+    }
+  ]
+}

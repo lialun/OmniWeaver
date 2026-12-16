@@ -42,7 +42,7 @@ async function fixture(
     const req = route.request();
     const path = new URL(req.url()).pathname;
     const reply = (json: unknown) => route.fulfill({ json });
-    if (path === '/api/overview') return reply({ sources: [], serverTime: at });
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) return reply({ sources: [], serverTime: at });
     if (path === '/api/settings') return reply({ language: 'zh' });
     if (path === '/api/research/tasks' && req.method() === 'POST') {
       if ((await hooks.create?.()) === 'fail')
@@ -259,7 +259,9 @@ for (const theme of ['light', 'dark'] as const) {
         name: '查看任务',
         exact: true,
       });
-      expect((await open.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      // Firefox can report a 44px box as 43.999984px.
+      const targetHeight = (await open.boundingBox())!.height;
+      expect(Math.round(targetHeight * 1000) / 1000).toBeGreaterThanOrEqual(44);
       if (width === 320 || width === 1440)
         await page.screenshot({
           path: info.outputPath(`discovery-${theme}-${width}.png`),

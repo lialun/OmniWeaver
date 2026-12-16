@@ -1,4 +1,11 @@
 import { CollectionError } from './contracts.ts';
+import {
+  CapabilityError,
+  CompilationError,
+  ExecutionError,
+  textPrefix,
+} from '@omniweaver/runtime';
+import { SdkError } from '@omniweaver/collector-sdk/host';
 
 /** Credential failures that mean "the saved login is no longer usable". */
 const EXPIRED = new Set([
@@ -23,11 +30,11 @@ const COLLECTOR = /^COLLECTOR_ERROR:([A-Z][A-Z0-9_]{2,}):([\s\S]*)$/;
 
 /** A user-visible failure message is one short line; stacks never survive. */
 function line(value: string): string {
-  return (value.split(/\r?\n/)[0] ?? '').trim().slice(0, 160);
+  return textPrefix((value.split(/\r?\n/)[0] ?? '').trim(), 160);
 }
 
 /**
- * Read the stable `code` (and optional user message) out of a failure text.
+ * Read already-public diagnostics or a stored failure, never a host exception.
  * Guest code can only carry strings across the sandbox boundary, so the shapes
  * are: `COLLECTOR_ERROR:CODE: message`, `CODE` and `CODE: message`. Anything
  * else becomes `COLLECTION_FAILED` with one line of context.
@@ -55,16 +62,29 @@ export function failureOf(
   );
 }
 
-/** Turn any thrown value into the one failure contract used everywhere. */
-export function toCollectionError(error: unknown): CollectionError {
-  if (error instanceof CollectionError) return error;
-  const raw =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'string'
-        ? error
-        : 'COLLECTION_FAILED';
-  return failureOf(raw) ?? new CollectionError('COLLECTION_FAILED');
+/** Only explicitly public failures may carry diagnostics out of the host.
+ * Host-only phases can supply a fixed category for otherwise private errors.
+ */
+export function toCollectionError(
+  error: unknown,
+  unknownCode = 'COLLECTION_FAILED',
+  sanitize?: (message: string) => string,
+): CollectionError {
+  if (error instanceof CollectionError) {
+    if (!sanitize) return error;
+    return new CollectionError(
+      sanitize(error.code) === error.code ? error.code : unknownCode,
+      sanitize(error.message),
+    );
+  }
+  if (
+    error instanceof ExecutionError ||
+    error instanceof CompilationError ||
+    error instanceof SdkError ||
+    error instanceof CapabilityError
+  )
+    return failureOf(sanitize ? sanitize(error.message) : error.message) ?? new CollectionError('COLLECTION_FAILED');
+  return new CollectionError(unknownCode);
 }
 
 /** `CODE` alone when the message adds nothing, otherwise `CODE: message`. */

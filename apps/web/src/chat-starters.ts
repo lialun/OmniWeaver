@@ -75,6 +75,14 @@ export const chatStarters: readonly Starter[] = [
     readOnly: true,
   },
   {
+    id:'create-app', category:'workflows',icon:'layers',
+    title:['创建业务应用','Build an application'],
+    description:['把一件常做的事变成可重复使用的工具、表单或助手。','Turn a recurring job into a reusable tool, form or assistant.'],
+    guide:['举一个实际例子，说明你会填什么、希望看到什么，以及哪些事情不能自动做。我会先检查可复用的功能，用样例测试后再发布。','Describe what you enter, what you expect and what must stay manual. I will check existing tools and test an example before publishing.'],
+    prompt:['请帮我创建一个业务应用，先用样例验证。\n我想完成的事\n通常会提供的信息\n期望的结果和一个例子\n需要人工确认的操作\n希望从哪里使用它','Build an application and test it with an example first.\nWhat I need\nWhat I can provide\nExpected result and an example\nActions that need my confirmation\nWhere I want to use it'],
+    placeholder:['例如，输入件数就能计算总价，只报价不下单…','For example, calculate a quote from the quantity without placing an order…'],
+  },
+  {
     id: 'create-workflow', category: 'workflows', icon: 'flow',
     title: ['设计工作流', 'Design a workflow'],
     description: ['把采集结果变成整理、分析或发布步骤。', 'Turn collected information into processing, analysis or publishing steps.'],
@@ -97,6 +105,22 @@ export const chatStarters: readonly Starter[] = [
     guide: ['说明想查的数据、来源或任务、时间范围和输出形式。我会注明结果的出处和时间范围。', 'Tell me what data to find, where to look, the time range and the format you need. I will identify the origin and time range of the results.'],
     prompt: ['请查询并汇总以下内容，注明数据出处和时间范围。\n来源、任务或数据表：\n想了解：\n时间范围：', 'Find and summarize the following, with the data origin and time range.\nSource, task or table: \nQuestion: \nTime range: '],
     placeholder: ['描述要查的数据、时间范围和问题…', 'Describe the data, time range and question…'],
+  },
+  {
+    id: 'connect-model', category: 'platform', icon: 'chat',
+    title: ['接入或修复模型', 'Connect or repair a model'],
+    description: ['提供接口文档和用途，让 AI 检查连接并适配协议。', 'Use API documentation to check a connection and adapt its format.'],
+    guide: ['告诉我服务名称、接口文档和要完成的工作。我会检查已有连接，先用样本验证转换，再测试你需要的能力。密钥只在系统设置里填写。', 'Share the service name, API documentation and the task. I will check existing connections, test transformations with samples and verify the capabilities you need. Enter keys only in Settings.'],
+    prompt: ['请帮我接入或修复模型，保留现在可用的连接。\n服务名称或接口文档链接\n想让它完成的工作\n目前遇到的问题（可选）', 'Connect or repair this model and keep my working connection available.\nService name or API documentation link\nWhat I want it to do\nCurrent problem (optional)'],
+    placeholder: ['贴入接口文档链接，说明想做什么。请勿粘贴密钥。', 'Share a documentation link and what you need. Keep credentials out of chat.'],
+  },
+  {
+    id: 'remember-method', category: 'platform', icon: 'file',
+    title: ['保存常用做法', 'Save a reusable method'],
+    description: ['把反复使用的工作步骤保存成技能，需要时调用。', 'Keep recurring instructions as a skill you can use on demand.'],
+    guide: ['描述什么时候使用、怎么做和满意的结果。可以给一份去除隐私的样例。我会先核对已有技能，说明哪些任务会受影响。', 'Explain when to use it, the steps and a good result. You may include a sanitized example. I will check existing skills and explain where the change applies.'],
+    prompt: ['请把这个做法保存为按需使用的技能。\n什么时候用\n需要做什么\n如何检查结果', 'Save this method as an on-demand skill.\nWhen to use it\nWhat to do\nHow to check the result'],
+    placeholder: ['例如，每周整理一次客户反馈，按问题分组并附原文链接…', 'For example, group weekly customer feedback by issue with links to original comments…'],
   },
   {
     id: 'login', category: 'platform', icon: 'key',
@@ -132,8 +156,16 @@ export function renderChatStart(
   category: StarterCategory,
   icon: (name: string) => string,
   escape: (value: unknown) => string,
+  enabled: (id:string) => boolean = () => true,
 ) {
-  const starter = chatStarters.find(({ id }) => id === starterId);
+  const available = chatStarters.filter(item => {
+    if (item.id === 'discover') return enabled('research');
+    if (item.id === 'diagnose') return enabled('repair');
+    if (item.category === 'topics') return enabled('topics');
+    if (item.category === 'sources') return enabled('collection');
+    return true;
+  });
+  const starter = available.find(({ id }) => id === starterId);
   if (starter) {
     const startingTopic = starter.id === 'create-topic';
     const topicGuides = [
@@ -154,18 +186,66 @@ export function renderChatStart(
       </div>
     </section>`;
   }
+  const groups = categories.filter(([id]) => id === 'featured' || available.some(item => item.category === id));
+  if (!groups.some(([id]) => id === category)) category = 'featured';
   const starters = category === 'featured'
-    ? featured.map(id => chatStarters.find(starter => starter.id === id)!)
-    : chatStarters.filter(starter => starter.category === category);
+    ? [...featured,'query-data','connect-model','remember-method','capabilities'].flatMap(id => available.filter(item => item.id === id)).slice(0,featured.length)
+    : available.filter(item => item.category === category);
   return `<section class="chat-start">
     <span class="chat-start-mark">${icon('sparkles')}</span>
     <h2>${chatCopy(['今天想完成什么？', 'What would you like to do?'])}</h2>
     <p>${chatCopy(['直接提问，或从一个任务开始。', 'Ask a question or choose a task to get started.'])}</p>
     <div class="chat-start-filter" role="group" aria-label="${chatCopy(['任务分类', 'Task categories'])}">
-      ${categories.map(([id, label]) => `<button type="button" data-chat-category="${id}" aria-pressed="${id === category}">${chatCopy(label)}</button>`).join('')}
+      ${groups.map(([id, label]) => `<button type="button" data-chat-category="${id}" aria-pressed="${id === category}">${chatCopy(label)}</button>`).join('')}
     </div>
     <div class="chat-start-grid">${starters.map(starter => `<button class="chat-starter" type="button" ${starter.readOnly ? `data-chat-suggestion="${escape(chatCopy(starter.prompt))}"` : `data-chat-starter="${starter.id}"`} aria-label="${chatCopy(starter.title)}">
       <span class="chat-starter-icon" data-category="${starter.category}">${icon(starter.icon)}</span><span><strong>${chatCopy(starter.title)}</strong><small>${chatCopy(starter.description)}</small></span>${icon(starter.readOnly ? 'arrow' : 'chevron')}
     </button>`).join('')}</div>
   </section>`;
+}
+
+
+// Load only the summaries explicitly published as starters. The catalog
+// may supply labels and descriptions, never markup or auto-send controls.
+export async function loadServiceStarters(
+ grid:HTMLElement,
+ api:<T>(path:string)=>Promise<T>,
+ icon:(name:string)=>string,
+ offset=0,
+) {
+ const more=document.createElement('button');
+ more.type='button';
+ more.className='text-button';
+ more.addEventListener('click',()=>{
+   more.remove();
+   void loadServiceStarters(grid,api,icon,offset);
+ });
+ try {
+   const result=await api<{items:{name:string;title:string;starter:string}[];nextOffset?:number|null}>('/services?starters=1&limit=12&offset='+offset);
+   if(!grid.isConnected)return;
+   for(const item of result.items){
+     if(!/^biz_[a-z][a-z0-9_]{0,58}$/.test(item.name)||!item.starter)continue;
+     const card=document.createElement('button');
+     card.type='button';
+     card.className='chat-starter';
+     card.dataset.chatExample=chatCopy([
+       '请核对 '+item.name+' 的当前用途和输入，再用它完成下面的工作。\n我的需求',
+       'Check the current purpose and inputs of '+item.name+' before using it.\nMy request',
+     ]);
+     card.innerHTML='<span class="chat-starter-icon" data-category="workflows">'+icon('chat')+'</span><span><strong></strong><small></small></span>'+icon('chevron');
+     card.querySelector('strong')!.textContent=item.title;
+     card.querySelector('small')!.textContent=item.starter;
+     card.setAttribute('aria-label',item.title);
+     grid.append(card);
+   }
+   if(typeof result.nextOffset==='number' && result.nextOffset>offset){
+     offset=result.nextOffset;
+     more.textContent=chatCopy(['更多业务应用','More applications']);
+     grid.append(more);
+   }
+ } catch {
+   if(!grid.isConnected)return;
+   more.textContent=chatCopy(['重新加载业务应用','Reload applications']);
+   grid.append(more);
+ }
 }

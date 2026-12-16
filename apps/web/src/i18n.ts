@@ -30,22 +30,11 @@ const dict: Record<string, Entry> = {
   },
   'theme.switchLight': { zh: '切换浅色主题', en: 'Switch to light theme' },
   'theme.switchDark': { zh: '切换深色主题', en: 'Switch to dark theme' },
-  'tool.action.topics_list': {
-    zh: '检查已有专题',
-    en: 'Check existing topics',
-  },
-  'tool.action.topics_get': { zh: '读取专题', en: 'Read topic' },
-  'tool.action.topics_save': { zh: '保存专题', en: 'Save topic' },
   'tool.action.tasks_list': {
     zh: '检查已有工作流',
     en: 'Check existing workflows',
   },
   'tool.action.tasks_get': { zh: '读取工作流', en: 'Read workflow' },
-  'tool.action.tasks_validate': {
-    zh: '验证工作流定义',
-    en: 'Validate workflow',
-  },
-  'tool.action.tasks_save': { zh: '保存工作流', en: 'Save workflow' },
   'tool.action.tasks_run': {
     zh: '启动工作流验证',
     en: 'Start workflow verification',
@@ -55,10 +44,6 @@ const dict: Record<string, Entry> = {
     en: 'Check existing tables',
   },
   'tool.action.tables_save': { zh: '保存输出数据表', en: 'Save output table' },
-  'tool.action.research_tasks_list': {
-    zh: '检查已有发现任务',
-    en: 'Check discovery tasks',
-  },
   'tool.action.task_runs_get': {
     zh: '检查工作流运行结果',
     en: 'Check workflow run results',
@@ -66,44 +51,6 @@ const dict: Record<string, Entry> = {
   'tool.action.tasks_contract': {
     zh: '查看工作流能力',
     en: 'Inspect workflow capabilities',
-  },
-  'tool.action.research_topic_plan': {
-    zh: '研究专题任务组织',
-    en: 'Research topic organization',
-  },
-  'tool.action.research_tasks_get': {
-    zh: '读取发现任务',
-    en: 'Read discovery task',
-  },
-  'tool.action.research_tasks_save': {
-    zh: '保存发现任务',
-    en: 'Save discovery task',
-  },
-  'tool.action.research_tasks_run': {
-    zh: '启动来源研究',
-    en: 'Start source research',
-  },
-  'tool.action.research_runs_get': {
-    zh: '检查研究结果',
-    en: 'Check research results',
-  },
-  'tool.action.sources_get': { zh: '读取来源配置', en: 'Read source settings' },
-  'tool.action.sources_create': { zh: '创建来源', en: 'Create source' },
-  'tool.action.sources_update': { zh: '更新来源', en: 'Update source' },
-  'tool.action.sources_run': { zh: '执行采集', en: 'Collect data' },
-  'tool.action.sources_preview': {
-    zh: '预览采集结果',
-    en: 'Preview collection',
-  },
-  'tool.action.sources_list': {
-    zh: '查看已有来源',
-    en: 'Check existing sources',
-  },
-  'tool.action.items_list': { zh: '检查已入库内容', en: 'Check saved content' },
-  'tool.action.items_get': { zh: '读取已采集内容', en: 'Read saved content' },
-  'tool.action.runs_list': {
-    zh: '检查采集记录',
-    en: 'Check collection history',
   },
   'tool.action.skills_read': {
     zh: '读取操作指导',
@@ -149,6 +96,10 @@ const dict: Record<string, Entry> = {
   'repair.modelInterrupted': {
     zh: '诊断未完成 · AI 执行中断',
     en: 'Diagnosis interrupted · AI execution failed',
+  },
+  'repair.modelUnavailable': {
+    zh: 'AI 诊断未执行 · 模型配置缺失',
+    en: 'AI diagnosis skipped · Model configuration missing',
   },
   'repair.restartInterrupted': {
     zh: '诊断未完成 · 服务重启',
@@ -275,8 +226,8 @@ const dict: Record<string, Entry> = {
     en: 'Enter up to eight comma-separated, non-sensitive header names used by the parser, such as ce-type.',
   },
   'reports.revisionConflict': {
-    zh: '入口配置已被更新。请保留你的草稿，刷新后再合并修改。',
-    en: 'The endpoint changed. Keep a copy of your draft, then refresh before merging your changes.',
+    zh: '配置已被更新。请保留你的草稿，刷新后再合并修改。',
+    en: 'These settings changed. Keep a copy of your draft, then refresh before merging your changes.',
   },
   'reports.parserHint': {
     zh: 'ctx.body 提供解码后的数据，ctx.request 提供原始文本和已配置的请求头。',
@@ -296,13 +247,24 @@ const dict: Record<string, Entry> = {
   },
   'reports.discard': { zh: '放弃修改', en: 'Discard changes' },
   'reports.saveFailed': {
-    zh: '保存失败，请重试',
-    en: 'Could not save. Try again.',
+    zh: '暂时无法确认保存结果。草稿已保留，请先核对已保存的配置，再决定是否重试。',
+    en: 'The save result could not be confirmed. Your draft is retained. Check the saved settings before retrying.',
   },
+  'reports.reviewSaved': {
+    zh: '核对已保存的配置（新标签页）',
+    en: 'Review saved settings (new tab)',
+  },
+  'reports.unavailableTitle': { zh: '此上报入口不可用', en: 'This endpoint is unavailable' },
+  'reports.unavailableHint': { zh: '该入口可能已删除，或暂时无法在当前列表中找到。请刷新重试，或返回全部上报入口。', en: 'This endpoint may have been deleted or is missing from the current list. Refresh to retry, or return to all endpoints.' },
   'reports.loadFailed': {
     zh: '暂时无法加载上报入口',
     en: 'Could not load report endpoints',
   },
+  'reports.loadRecovery': {
+    zh: '检查网络连接后重试。已保存的入口不会更改。',
+    en: 'Check your connection and retry. Saved endpoints are retained.',
+  },
+  'reports.errorDetails': { zh: '错误详情', en: 'Error details' },
   'reports.loadingEndpoints': {
     zh: '正在读取上报入口…',
     en: 'Loading report endpoints…',
@@ -338,7 +300,6 @@ const dict: Record<string, Entry> = {
     zh: '{count} 个关联数据源',
     en: '{count} linked sources',
   },
-  'reports.openNamed': { zh: '查看入口：{name}', en: 'View endpoint: {name}' },
   'reports.noToken': { zh: '无需 token', en: 'No token required' },
   'reports.emptyTitle': {
     zh: '连接你的第一个消息入口',
@@ -349,6 +310,7 @@ const dict: Record<string, Entry> = {
     en: 'Create a URL for an external sender. Multiple sources can share an endpoint.',
   },
   'reports.flowCreate': { zh: '创建接收入口', en: 'Create an endpoint' },
+  'reports.setupGuide': { zh: '如何接入消息', en: 'How to connect a sender' },
   'reports.flowConnect': { zh: '将地址填入发送方', en: 'Connect your sender' },
   'reports.flowSource': {
     zh: '添加关联数据源',
@@ -390,6 +352,8 @@ const dict: Record<string, Entry> = {
     en: 'Multiple sources can share this URL and use their own filters.',
   },
   'reports.addSource': { zh: '添加数据源', en: 'Add source' },
+  'reports.sourceSaved': { zh: '数据源「{name}」已保存。', en: 'Source “{name}” is saved.' },
+  'reports.sourceSavedRefreshFailed': { zh: '数据源「{name}」已保存，但列表暂时无法刷新。无需再次创建，可从关联列表打开已保存的来源。', en: 'Source “{name}” is saved, but the list could not refresh. No need to create it again; open it from the linked sources list.' },
   'reports.deliveryOn': { zh: '接收已启用', en: 'Delivery enabled' },
   'reports.deliveryOff': { zh: '接收已暂停', en: 'Delivery paused' },
   'reports.noSources': { zh: '还没有关联数据源', en: 'No linked sources yet' },
@@ -457,6 +421,7 @@ const dict: Record<string, Entry> = {
   },
   'reports.runTest': { zh: '测试解析', en: 'Test parser' },
   'reports.testing': { zh: '正在测试…', en: 'Testing…' },
+  'reports.parserChanged': { zh: '解析配置已更新，样例已保留。请重新测试；旧结果已清除。', en: 'Parsing settings changed; your sample is retained. Test again; previous results are cleared.' },
   'reports.invalidJson': {
     zh: 'JSON 格式有误，请检查后重试。',
     en: 'Invalid JSON. Check the sample and try again.',
@@ -552,13 +517,13 @@ const dict: Record<string, Entry> = {
   'service.offline': { zh: '服务未连接', en: 'Service not connected' },
 
   'home.refresh': { zh: '刷新数据', en: 'Refresh' },
-  'home.sub': {
-    zh: '搜索、筛选数据源，查看采集状态与内容。',
-    en: 'Search and filter sources, then review status and content.',
-  },
   'error.connectionTitle': {
-    zh: '暂时无法连接采集服务',
-    en: 'Cannot reach the collection service',
+    zh: '采集概览暂时不可用',
+    en: 'Collection overview unavailable',
+  },
+  'error.connectionInitialText': {
+    zh: '尚未读取到概览数据，请重新连接。',
+    en: 'Overview data has not loaded yet. Try reconnecting.',
   },
   'error.connectionText': {
     zh: '已保留上次的数据，请稍后重试。',
@@ -566,6 +531,7 @@ const dict: Record<string, Entry> = {
   },
   'error.reconnect': { zh: '重新连接', en: 'Reconnect' },
   'stats.aria': { zh: '采集概览', en: 'Collection overview' },
+  'stats.attentionCount': { zh: '{count} 个采集异常', en: '{count} need attention' },
   'stats.sources': { zh: '全部数据源', en: 'All sources' },
   'stats.sourcesNote': {
     zh: '{count} 个自动采集中',
@@ -598,6 +564,8 @@ const dict: Record<string, Entry> = {
     en: 'Records from all sources',
   },
   'stats.recent': { zh: '近 24 小时新增', en: 'Added in 24 hours' },
+  'stats.countsLoading': { zh: '正在更新统计，可继续阅读', en: 'Updating counts; reading is available' },
+  'stats.countsUnavailable': { zh: '统计暂不可用，可刷新重试', en: 'Counts unavailable; refresh to retry' },
   'stats.recentNote': {
     zh: '按首次采集时间统计',
     en: 'Counted by first-seen time',
@@ -608,10 +576,7 @@ const dict: Record<string, Entry> = {
 
   'source.heading': { zh: '数据源', en: 'Sources' },
   'source.listAria': { zh: '数据源列表', en: 'Source list' },
-  'source.note': {
-    zh: '每 15 秒更新运行状态',
-    en: 'Run status updates every 15 s',
-  },
+  'source.keyboardHelp': { zh: '↑↓ / Home / End 浏览，键入名称开头定位；Enter / 空格选择，Tab 查看内容。', en: '↑/↓, Home/End or type a name prefix to browse. Enter/Space selects; Tab enters selected content.' },
   'source.filteredCount': {
     zh: '{shown} / {total} 个来源',
     en: '{shown} / {total} sources',
@@ -651,8 +616,6 @@ const dict: Record<string, Entry> = {
   'time.minutesAgo': { zh: '{count} 分钟前', en: '{count} min ago' },
   'time.hoursAgo': { zh: '{count} 小时前', en: '{count} h ago' },
 
-  'card.everyMinutes': { zh: '每 {minutes} 分钟', en: 'every {minutes} min' },
-  'card.everyHours': { zh: '每 {hours} 小时', en: 'every {hours} h' },
   'card.itemCount': { zh: '{count} 条内容', en: '{count} items' },
 
   'nextRun.paused': { zh: '自动采集已暂停', en: 'Auto collection paused' },
@@ -760,6 +723,10 @@ const dict: Record<string, Entry> = {
     zh: '浏览器操作超时，请稍后重试；持续出现可改用 HTTP 采集',
     en: 'The browser call timed out; retry later, or switch to HTTP collection if it persists',
   },
+  'runError.browserSessionLost': {
+    zh: '采集时浏览器会话中断。下次运行会打开新会话。',
+    en: 'The browser session disconnected during collection. The next run opens a new session.',
+  },
   'runError.domain': {
     zh: '目标地址被安全策略拒绝（内网/保留地址或 DNS 异常），可检查 DNS 或在系统设置配置代理后重试',
     en: 'The target address was blocked by the security policy (private/reserved address or DNS problem); check DNS or configure a proxy in settings',
@@ -825,7 +792,7 @@ const dict: Record<string, Entry> = {
     en: 'Content appears here automatically once sources are ready.',
   },
   'list.contentCaption': { zh: '内容 / 摘要', en: 'Content / Summary' },
-  'list.publishedCaption': { zh: '发布时间', en: 'Published' },
+  'list.timeCaption': { zh: '时间', en: 'Date' },
   'item.untitled': { zh: '无标题内容', en: 'Untitled content' },
   'item.summaryTag': { zh: '文章摘要', en: 'Summary' },
   'item.localVideo': { zh: '已归档视频', en: 'Archived video' },
@@ -848,6 +815,7 @@ const dict: Record<string, Entry> = {
     en: 'Loaded {loaded} / {total}',
   },
   'data.matched': { zh: '，匹配 {count} 条', en: ', {count} matched' },
+  'data.loadedCount': { zh: '已加载 {loaded} 条', en: 'Loaded {loaded} items' },
   'data.loadMore': { zh: '加载更多', en: 'Load more' },
   'data.loading': { zh: '加载中…', en: 'Loading…' },
   'data.itemsUnavailable': { zh: '内容加载失败', en: 'Could not load content' },
@@ -860,6 +828,9 @@ const dict: Record<string, Entry> = {
   'runs.duration': { zh: '耗时', en: 'Duration' },
   'runs.fetched': { zh: '{count} 条', en: '{count} items' },
   'runs.seconds': { zh: '{seconds} 秒', en: '{seconds} s' },
+  'runs.minutes': { zh: '{minutes} 分钟', en: '{minutes} min' },
+  'runs.hoursMinutes': { zh: '{hours} 小时 {minutes} 分钟', en: '{hours} h {minutes} min' },
+  'runs.elapsed': { zh: '已持续 {duration}', en: 'Elapsed {duration}' },
   'runs.inProgress': { zh: '进行中', en: 'In progress' },
   'runs.emptyTitle': { zh: '暂无运行记录', en: 'No runs yet' },
   'runs.emptyHint': {
@@ -1124,10 +1095,6 @@ const dict: Record<string, Entry> = {
   },
   'retention.default': { zh: '默认保留期限', en: 'Default data retention' },
   'retention.period': { zh: '数据保留期限', en: 'Data retention period' },
-  'retention.edit': {
-    zh: '调整「{name}」的保留期限',
-    en: 'Adjust retention for “{name}”',
-  },
   'retention.forever': { zh: '保留全部', en: 'Keep all data' },
   'retention.days': { zh: '保留 {days} 天', en: 'Keep for {days} days' },
   'retention.inherit': {
@@ -1141,13 +1108,27 @@ const dict: Record<string, Entry> = {
   'retention.custom': { zh: '按天数保留', en: 'Keep for a number of days' },
   'retention.dayCount': { zh: '保留天数', en: 'Days to keep' },
   'retention.preview': { zh: '预览变更', en: 'Preview change' },
+  'retention.previewing': { zh: '正在计算变更影响…', en: 'Calculating the impact…' },
+  'retention.previewIncomplete': { zh: '未能确认本次变更的实际期限，请刷新后重新预览。', en: 'The effective period could not be confirmed. Refresh and preview the change again.' },
+  'retention.previewChanged': { zh: '预览已过期，或数据、期限已变化。请重新预览后确认。', en: 'The preview expired, or the data or policy changed. Preview again before saving.' },
+  'retention.sourceMissing': { zh: '该来源已不可用，请返回列表刷新。', en: 'This source is no longer available. Return to the list and refresh.' },
+  'retention.saving': { zh: '正在保存保留期限…', en: 'Saving retention settings…' },
+  'retention.saved': { zh: '保留期限已保存。', en: 'Retention settings saved.' },
+  'retention.saveUnconfirmed': { zh: '暂时无法确认保存结果。输入已保留，请先核对当前设置。', en: 'The save result is unconfirmed. Your input is retained; check the current settings first.' },
+  'retention.check': { zh: '检查保存结果', en: 'Check save result' },
+  'retention.checking': { zh: '正在核对当前设置…', en: 'Checking current settings…' },
+  'retention.checkFailed': { zh: '暂时无法读取当前设置，保存结果仍未确认。请重试检查。', en: 'Current settings could not be read. The save result remains unconfirmed; check again.' },
+  'retention.currentMatches': { zh: '已确认当前设置与本次提交一致。', en: 'Current settings match what you submitted.' },
+  'retention.pendingSubmission': { zh: '此前提交结果仍未确认。取消后续预览不会撤销已提交的请求。', en: 'The earlier submission is still unconfirmed. Cancelling a later preview does not undo a submitted request.' },
+  'retention.currentWithDraft': { zh: '已确认当前设置为「{period}」。新的输入尚未保存。', en: 'Current settings are {period}. Your newer input has not been saved.' },
+  'retention.currentDifferent': { zh: '当前读取的设置为「{period}」。输入已保留，可重新预览后再确认。', en: 'Current settings: {period}. Your input is retained; preview again before saving.' },
   'retention.impact': {
     zh: '影响 {sources} 个来源，当前可清理 {count} 条，已保护 {protected} 条。',
     en: 'Affects {sources} sources. {count} items are currently eligible and {protected} are protected.',
   },
   'retention.irreversible': {
-    zh: '启用后将定期永久删除到期条目，以及无人引用的本地附件。',
-    en: 'Expired items and unreferenced local attachments will be permanently deleted in background batches.',
+    zh: '期限从首次采集时间起算。启用后将定期永久删除到期条目，以及无人引用的本地附件。',
+    en: 'The period starts at first collection. Expired items and unreferenced local attachments will be permanently deleted in background batches.',
   },
   'retention.keep': {
     zh: '保存后将保留全部内容。',
@@ -1197,6 +1178,8 @@ const dict: Record<string, Entry> = {
     en: 'Insufficient media disk space. Free some space and retry.',
   },
   'storage.name': { zh: '名称', en: 'Name' },
+  'storage.search': { zh: '搜索数据源名称', en: 'Search source names' },
+  'storage.sourceHint': { zh: '选择来源，查看占用明细或调整保留期限。', en: 'Open a source to inspect its storage or change its retention.' },
   'storage.count': { zh: '条数', en: 'Items' },
   'storage.size': { zh: '数据大小（估算）', en: 'Estimated data size' },
   'storage.data': { zh: '条目数据（估算）', en: 'Estimated item data' },
@@ -1378,10 +1361,6 @@ const dict: Record<string, Entry> = {
   'llm.removeRule': { zh: '恢复自动分配', en: 'Restore automatic' },
   'llm.saveRouting': { zh: '保存模型分配', en: 'Save model routing' },
   'llm.routingSaved': { zh: '模型分配已保存', en: 'Model routing saved' },
-  'llm.switchScope': {
-    zh: '管理模型来源，为日常处理、复杂分析与可选的轻量决策分配模型。',
-    en: 'Manage providers and assign models for everyday work, complex analysis and optional lightweight decisions.',
-  },
   'llm.emptyHint': {
     zh: '先添加来源并配置服务地址和凭据，再在上方选择日常与高能力模型。',
     en: 'Add a model with an endpoint and model ID to start chatting.',
@@ -1431,6 +1410,11 @@ const dict: Record<string, Entry> = {
   'llm.connectionTitle': { zh: '连接配置', en: 'Connection' },
   'llm.configureConnection': { zh: '填写服务地址', en: 'Enter an endpoint' },
   'llm.proxyOn': { zh: '代理', en: 'Proxy' },
+  'llm.adapter': { zh: '模型适配器', en: 'Model adapter' },
+  'llm.adapterHint': { zh: '适配器会转换此连接的请求和回复。可让 AI 按接口文档创建或修复。连接异常时可在此取消绑定。', en: 'Adapters transform requests and replies. Ask AI to create or repair one from API documentation. Detach it here to recover a connection.' },
+  'llm.followAdapter': {zh:'跟随协议默认设置',en:'Follow protocol default'},
+  'llm.noAdapter': { zh: '直接使用所选协议', en: 'Use the selected protocol directly' },
+  'llm.adapterMissing': { zh: '已不可用，请重新选择', en: 'Unavailable, choose again' },
   'llm.protocolLabel': { zh: '调用协议', en: 'API protocol' },
   'llm.endpointLabel': {
     zh: '服务地址（Endpoint）',
@@ -1585,10 +1569,6 @@ const dict: Record<string, Entry> = {
     zh: '先添加一个模型来源',
     en: 'Add a provider to get started',
   },
-  'llm.enableNote': {
-    zh: '启用后才会在连续失败时自动修复。',
-    en: 'Enable it to auto-repair after recurring failures.',
-  },
 
   'repair.cardTitle': {
     zh: '数据源 AI 修复',
@@ -1613,6 +1593,11 @@ const dict: Record<string, Entry> = {
     en: 'Search sites, accounts, remarks or sources',
   },
   'auth.filterLabel': { zh: '筛选账号状态', en: 'Filter account status' },
+  'auth.columnSite': { zh: '网站', en: 'Website' },
+  'auth.columnAccount': { zh: '账号与状态', en: 'Account & status' },
+  'auth.columnCredentials': { zh: '登录凭据', en: 'Credentials' },
+  'auth.columnSources': { zh: '关联数据源', en: 'Linked sources' },
+  'auth.columnActions': { zh: '操作', en: 'Actions' },
   'auth.filterAll': { zh: '全部状态', en: 'All statuses' },
   'auth.filterAttention': { zh: '需要登录', en: 'Needs sign-in' },
   'auth.noResults': { zh: '没有找到匹配的账号', en: 'No matching accounts' },
@@ -1652,6 +1637,14 @@ const dict: Record<string, Entry> = {
   'auth.verifiedUsername': { zh: '网站用户名：', en: 'Site username: ' },
   'auth.saveRemark': { zh: '保存备注', en: 'Save remark' },
   'auth.remarkSaved': { zh: '备注已保存', en: 'Remark saved' },
+  'auth.discardRemark': { zh: '关闭或离开会清除未保存的备注，是否继续？', en: 'Leaving will discard the unsaved remark. Continue?' },
+  'auth.pendingRemarkClose': { zh: '备注保存请求仍在处理。关闭不会撤销请求，请稍后核对结果。是否继续？', en: 'The remark save is still being processed. Closing does not undo it; check the result later. Continue?' },
+  'auth.unconfirmedRemarkClose': { zh: '备注保存结果尚未确认。关闭会清除当前草稿，请稍后核对已保存的备注。是否继续？', en: 'The remark save result is unconfirmed. Closing clears this draft; check the saved remark later. Continue?' },
+  'auth.remarkUnconfirmed': { zh: '保存结果尚未确认，输入已保留。请先核对已保存备注，再决定是否重试。', en: 'The save result is unconfirmed. Your input is retained. Check the saved remark before deciding whether to retry.' },
+  'auth.checkRemark': { zh: '核对已保存备注', en: 'Check saved remark' },
+  'auth.checkingRemark': { zh: '正在核对已保存备注…', en: 'Checking the saved remark…' },
+  'auth.checkedRemark': { zh: '当前已保存的备注：{label}', en: 'Currently saved remark: {label}' },
+  'auth.remarkReadFailed': { zh: '暂时无法读取已保存备注，输入已保留，请稍后重新核对。', en: 'The saved remark could not be read. Your input is retained; check again shortly.' },
   'auth.linkedSources': {
     zh: '关联的数据源（{count}）',
     en: 'Linked sources ({count})',
@@ -1665,6 +1658,20 @@ const dict: Record<string, Entry> = {
     en: 'Remove this saved account and its credentials.',
   },
   'login.retry': { zh: '重试登录', en: 'Try again' },
+  'login.recoverStart': { zh: '读取登录状态', en: 'Check login status' },
+  'login.startUnconfirmedTitle': {
+    zh: '登录创建结果待确认',
+    en: 'Sign-in creation unconfirmed',
+  },
+  'login.startFresh': { zh: '重新发起登录', en: 'Start a new sign-in' },
+  'login.startUnconfirmed': {
+    zh: '暂时无法确认登录是否已创建。读取本次登录状态后可继续。',
+    en: 'The sign-in creation is unconfirmed. Check this request to continue.',
+  },
+  'login.startUnavailable': {
+    zh: '原登录请求已不可用。请先检查账号列表，确认已保存的授权，再重新开始。',
+    en: 'The original sign-in request is unavailable. Check saved accounts and authorizations before starting again.',
+  },
   'login.startFailed': {
     zh: '暂时无法开始登录',
     en: 'Could not start sign-in',
@@ -1673,8 +1680,8 @@ const dict: Record<string, Entry> = {
   'login.hideCredential': { zh: '隐藏内容', en: 'Hide value' },
   'login.return': { zh: '返回账号列表', en: 'Back to accounts' },
   'login.securityNote': {
-    zh: '凭据会加密保存，账号列表仅显示遮盖后的预览。',
-    en: 'Credentials are stored encrypted. Only masked previews appear in the account list.',
+    zh: '凭据会加密保存，可在账号详情中查看遮盖后的预览。',
+    en: 'Credentials are stored encrypted. Masked previews are available in account details.',
   },
   'auth.saving': { zh: '保存中…', en: 'Saving…' },
   'auth.deleting': { zh: '删除中…', en: 'Deleting…' },
@@ -1698,10 +1705,6 @@ const dict: Record<string, Entry> = {
   'auth.siteSummary': {
     zh: '{sites} 个网站 · {accounts} 条登录记录 · {verified} 个已登录',
     en: '{sites} sites · {accounts} sign-in records · {verified} signed in',
-  },
-  'auth.accountCount': {
-    zh: '{count} 条登录记录',
-    en: '{count} sign-in records',
   },
   'auth.pendingAccount': { zh: '待登录账号', en: 'Account awaiting sign-in' },
   'auth.unnamedAccount': { zh: '登录账号', en: 'Saved account' },
@@ -1763,9 +1766,15 @@ const dict: Record<string, Entry> = {
   'content.reply': { zh: '引用消息', en: 'Quoted message' },
   'content.loadEarlier': { zh: '加载更早的消息', en: 'Load earlier messages' },
   'content.messages': { zh: '群消息', en: 'Messages' },
-  'auth.applicationSetup': {
-    zh: '选择授权应用',
-    en: 'Choose authorization app',
+  'content.readingTable': { zh: '正文表格', en: 'Content table' },
+  'content.preformatted': { zh: '预格式化文本', en: 'Preformatted text' },
+  'auth.configureApplication': {
+    zh: '配置应用',
+    en: 'Configure app',
+  },
+  'auth.configureApplicationHint': {
+    zh: '填写本次登录使用的应用凭证，保存后继续授权账号。',
+    en: 'Enter the app credentials for this sign-in, then save to authorize your account.',
   },
   'auth.applicationSetupHint': {
     zh: '先选择本次登录使用的应用，再授权用户账号。可以复用已有应用，也可以添加自己的应用。',
@@ -1801,9 +1810,20 @@ const dict: Record<string, Entry> = {
     en: 'Loading application settings…',
   },
   'auth.setupSavedRefreshFailed': {
-    zh: '应用配置已保存，账号列表暂时无法刷新。请继续重试，无需重新填写密钥。',
-    en: 'Application settings are saved, but the account list could not refresh. Continue to retry; no need to enter the secret again.',
+    zh: '应用配置已保存，但账号列表暂时无法刷新。重试只会重新读取列表，无需再次保存或填写密钥。',
+    en: 'App settings are saved, but the account list could not refresh. Retry reloads the list; no need to save or enter the secret again.',
   },
+  'auth.viewErrorCode': { zh: '查看错误代码', en: 'View error code' },
+  'auth.setupReadFailed': { zh: '暂时无法读取应用配置，请重新加载后再继续。', en: 'Could not load app settings. Reload to continue.' },
+  'auth.setupInvalid': { zh: '应用配置未通过校验。请检查填写内容后重试，当前输入已保留。', en: 'App settings did not pass validation. Check the fields and retry; your input is retained.' },
+  'auth.setupChanged': { zh: '登录配置已更新。当前输入已保留，请返回账号设置，重新打开并核对后再保存。', en: 'Sign-in settings changed. Your input is retained. Return to account settings and reopen the form before saving.' },
+  'auth.setupSecretRequired': { zh: '应用配置需要 App Secret。请核对应用密钥后重试，当前输入已保留。', en: 'An App Secret is required. Check the app secret and retry; your input is retained.' },
+  'auth.setupMaskedSecret': { zh: '不能使用掩码或占位文字作为密钥。请填写真实的 App Secret 后重试。', en: 'A masked value or placeholder cannot be used as a secret. Enter the actual App Secret and retry.' },
+  'auth.setupSaveUnconfirmed': { zh: '应用配置的保存结果暂时无法确认。当前输入已保留，请核对配置后再决定是否重试。', en: 'The app save result could not be confirmed. Your input is retained; check the settings before retrying.' },
+  'auth.setupSavedRefreshing': { zh: '应用配置已保存，正在刷新账号列表…', en: 'App settings are saved. Refreshing the account list…' },
+  'auth.refreshingAccounts': { zh: '刷新账号列表中…', en: 'Refreshing accounts…' },
+  'auth.retryAndContinue': { zh: '重试并继续', en: 'Retry and continue' },
+  'auth.closeSetup': { zh: '关闭', en: 'Close' },
   'auth.setupFailed': {
     zh: '接入配置未完成，请重试',
     en: 'Integration setup failed; please retry',
@@ -1872,22 +1892,42 @@ const dict: Record<string, Entry> = {
     en: 'The credential check failed; sign in again',
   },
 
+  'nav.applications': { zh: '应用', en: 'Apps' },
+  'nav.installed': { zh: '已安装', en: 'Installed' },
+  'nav.marketplace': { zh: '应用商店', en: 'Marketplace' },
   'settings.title': { zh: '系统设置', en: 'Settings' },
   'settings.sections': { zh: '设置分类', en: 'Settings sections' },
-  'language.settings': { zh: '语言与翻译', en: 'Language & translation' },
+  'language.settings': { zh: '平台语言', en: 'Platform language' },
   'language.default': { zh: '默认语言', en: 'Default language' },
   'language.defaultHint': {
-    zh: '用于工作台、AI 对话和新闻译文。',
-    en: 'Used for the workbench, AI chat, and article translations.',
+    zh: '用于工作台和 AI 对话，也是内容翻译的默认目标语言。',
+    en: 'Used for the workbench and AI chat, and as the default translation target.',
   },
   'language.save': { zh: '保存语言', en: 'Save language' },
-  'language.saveFailed': {
-    zh: '语言保存失败',
-    en: 'Failed to save the language',
+  'language.saving': { zh: '正在保存语言…', en: 'Saving language…' },
+  'language.apply': { zh: '应用到当前页面', en: 'Apply to this page' },
+  'language.check': { zh: '核对语言设置', en: 'Check language setting' },
+  'language.checking': { zh: '正在核对…', en: 'Checking…' },
+  'language.applied': { zh: '当前语言设置已生效', en: 'The language setting is up to date' },
+  'language.discardChanges': {
+    zh: '切换语言会刷新页面。未保存的输入将丢失，已提交的操作不会被撤销。是否继续？',
+    en: 'Changing language reloads the page. Unsaved input will be lost; submitted operations are not undone. Continue?',
+  },
+  'language.reloadDeferred': {
+    zh: '默认语言已更新，当前操作仍保留。可在“平台语言”中刷新后应用新语言。',
+    en: 'The default language has changed. Your work is retained; apply it from Platform language when ready.',
+  },
+  'language.saveUnconfirmed': {
+    zh: '未能确认语言更新。当前输入仍保留，请稍后重试。',
+    en: 'The language update could not be confirmed. Your input is retained; try again later.',
+  },
+  'language.checkUnconfirmed': {
+    zh: '本次核对仍未能确认语言更新。输入仍保留，可稍后核对或重新保存。',
+    en: 'This check could not confirm the update. Your input is retained; check again or save explicitly.',
   },
   'translation.enable': {
-    zh: '自动翻译新闻',
-    en: 'Automatically translate articles',
+    zh: '自动翻译采集到的文档',
+    en: 'Automatically translate collected documents',
   },
   'translation.task': { zh: '翻译任务', en: 'Translation task' },
   'translation.chooseTask': {
@@ -1903,8 +1943,8 @@ const dict: Record<string, Entry> = {
     en: 'Bound task unavailable',
   },
   'translation.hint': {
-    zh: '绑定已启用的文章处理任务。按任务配置，在首次入库时处理，或在文章更新后重新处理对应版本。',
-    en: 'Bind an enabled article workflow. Its collection trigger determines whether it handles only first arrivals or also processes updated versions.',
+    zh: '仅处理文档类内容，译文使用平台语言。选择已启用的工作流，触发范围由工作流决定。原文会保留。',
+    en: 'Only documents are translated into the platform language. Choose an enabled workflow to control when it runs. Originals are retained.',
   },
   'translation.save': { zh: '保存翻译设置', en: 'Save translation setting' },
   'translation.saved': {
@@ -1988,6 +2028,7 @@ const dict: Record<string, Entry> = {
     en: 'This sign-in started at {time}. Continue it or stop it and start again.',
   },
   'login.restartSession': { zh: '停止并重新登录', en: 'Stop and start again' },
+  'login.recovery': { zh: '登录遇到问题？', en: 'Trouble signing in?' },
   'login.stopSession': { zh: '停止此会话', en: 'Stop this session' },
   'login.done': { zh: '完成', en: 'Done' },
   'login.qrAlt': { zh: '登录二维码', en: 'Login QR code' },
@@ -1995,12 +2036,29 @@ const dict: Record<string, Entry> = {
   'config.closeAria': { zh: '关闭', en: 'Close' },
   'config.browser': { zh: '采集浏览器', en: 'Collection browser' },
   'config.browserUnselected': { zh: '未指定', en: 'Unspecified' },
+  'config.scheduleGroup': { zh: '采集错峰组', en: 'Collection schedule group' },
+  'config.scheduleGroupHint': { zh: '轮询来源默认按站点错峰。共享请求额度的来源可填写同一个组名。清空后恢复自动分组。', en: 'Polling sources are staggered by site. Use the same group name for sources sharing an upstream request limit. Clear this field to restore automatic assignment.' },
+  'detail.scheduleGroup': { zh: '错峰组', en: 'Schedule group' },
   'config.hint': {
     zh: '配置保存在来源 config 中；SDK 采集器会读取这些选项。',
     en: 'Config stored on the source; SDK collectors read these options.',
   },
   'config.jsonLabel': { zh: 'config JSON', en: 'config JSON' },
   'config.save': { zh: '保存配置', en: 'Save config' },
+  'config.saving': { zh: '正在保存配置…', en: 'Saving config…' },
+  'config.readFailed': { zh: '暂时无法读取配置。请重试，也可以关闭后稍后再打开。', en: 'Config could not be loaded. Retry here, or close and reopen later.' },
+  'config.objectRequired': { zh: 'config JSON 必须是 JSON 对象。输入已保留，请检查后再保存。', en: 'config JSON must be a JSON object. Your input is retained; check it before saving.' },
+  'config.dependenciesInvalid': { zh: '依赖配置必须是“包名 → 版本字符串”的 JSON 对象，版本请使用引号。输入已保留。', en: 'Dependencies must map package names to quoted version strings. Your input is retained.' },
+  'config.invalid': { zh: '配置未通过校验，输入已保留。请核对字段内容后再保存。', en: 'Config validation did not pass. Your input is retained; check the fields before saving again.' },
+  'config.tooLarge': { zh: '配置内容超出请求限制，输入已保留。请缩小内容后再保存。', en: 'The config exceeds the request limit. Your input is retained; reduce its size before saving again.' },
+  'config.discard': { zh: '关闭会清除未保存的配置，是否继续？', en: 'Closing discards the unsaved configuration. Continue?' },
+  'config.pendingClose': { zh: '配置保存请求仍在处理。关闭不会撤销请求，请稍后重新打开核对结果。是否关闭？', en: 'The config save is still being processed. Closing does not undo it; reopen later to check the result. Close now?' },
+  'config.unconfirmedClose': { zh: '配置保存结果尚未确认。关闭会清除当前草稿，请先核对或稍后重新打开检查。是否关闭？', en: 'The config save result is unconfirmed. Closing clears this draft; check the saved config now or reopen later. Close now?' },
+  'config.unconfirmed': { zh: '保存结果尚未确认，输入已保留。请先核对已保存配置，再决定是否重试。', en: 'The save result is unconfirmed. Your input is retained. Check the saved config before deciding whether to retry.' },
+  'config.reviewSaved': { zh: '在新标签页打开来源，核对已保存配置', en: 'Open the source in a new tab to check saved config' },
+  'config.busy': { zh: '来源正在处理其他操作，请稍后再保存。输入已保留。', en: 'Another operation is using this source. Your input is retained; try saving again shortly.' },
+  'config.notFound': { zh: '此来源已不可用，输入已保留。请核对来源后再继续。', en: 'This source is unavailable. Your input is retained; review the source before continuing.' },
+  'config.savedRefreshFailed': { zh: '「{name}」的配置已保存，但列表暂时无法刷新。可重试读取，无需再次保存。', en: 'Config for “{name}” is saved, but the list could not refresh. Retry loading; no need to save again.' },
   cancel: { zh: '取消', en: 'Cancel' },
 
   'conv.deleteAction': { zh: '删除', en: 'Delete' },
@@ -2028,6 +2086,7 @@ const dict: Record<string, Entry> = {
   },
   'conv.groupRepair': { zh: '自动修复', en: 'Automatic repairs' },
   'conv.untitled': { zh: '未命名对话', en: 'Untitled conversation' },
+  'conv.recordCount': { zh: '{count} 条记录', en: '{count} records' },
   'conv.listAria': { zh: '对话列表', en: 'Conversation list' },
   'conv.repairFailure': { zh: '来源失败', en: 'Source failure' },
   'conv.repairOutcome': { zh: '结论', en: 'Outcome' },
@@ -2054,12 +2113,30 @@ const dict: Record<string, Entry> = {
     en: 'Cannot be fixed automatically',
   },
 
+  'chat.loadEarlier': { zh: '加载更早消息', en: 'Load earlier messages' },
+  'chat.loadingEarlier': { zh: '正在加载更早消息…', en: 'Loading earlier messages…' },
+  'chat.earlierLoaded': { zh: '更早消息已加载', en: 'Earlier messages loaded' },
+  'chat.earlierFailed': { zh: '暂时无法读取更早消息，请重试。当前内容和草稿已保留。', en: 'Earlier messages could not be loaded. Try again; current content and drafts are retained.' },
+  'chat.historyStart': { zh: '已到达会话开头', en: 'Start of conversation' },
+  'chat.loadedCost': { zh: '已加载消息 ↑{input} ↓{output}', en: 'Loaded messages ↑{input} ↓{output}' },
   'chat.newChat': { zh: '新对话', en: 'New chat' },
   'chat.inputAria': { zh: '给 AI 发消息', en: 'Message the AI' },
   'chat.send': { zh: '发送', en: 'Send' },
   'chat.stop': { zh: '停止', en: 'Stop' },
   'chat.pending': { zh: '正在连接模型…', en: 'Connecting to the model…' },
+  'chat.transcript': { zh: '对话内容', en: 'Conversation content' },
+  'chat.checkingSaved': { zh: '正在核对已保存的请求记录…', en: 'Checking the saved request…' },
+  'chat.cancelCheck': { zh: '取消核对', en: 'Cancel check' },
+  'chat.checkAgain': { zh: '重新核对', en: 'Check again' },
+  'chat.savedCheckFailed': { zh: '暂时无法核对请求记录。本次没有重新提交，原内容与草稿已保留，请重新核对。', en: 'The saved request could not be checked. Nothing was resubmitted; your content and draft are retained. Check again.' },
+  'chat.checkCancelled': { zh: '已取消核对，原请求和草稿已保留；需要时可重新核对。', en: 'Check cancelled. Your request and draft are retained; check again when ready.' },
+  'chat.checkScopeChanged': { zh: '已离开本次请求的上下文，没有继续执行。返回后可重新核对。', en: 'The request context changed, so execution did not continue. Return to check again.' },
+  'chat.otherRequestRunning': { zh: '此会话仍在处理另一条请求，当前请求尚未重新提交。请稍后重新核对。', en: 'Another request is still running in this conversation. This request was not resubmitted; check again shortly.' },
+  'chat.followingSaved': { zh: '这条请求仍在服务端处理，已保存的记录会自动更新。', en: 'This request is still running on the server. Saved progress will update automatically.' },
   'chat.retry': { zh: '重试', en: 'Retry' },
+  'chat.connectionInterrupted': { zh: '连接中断，尚未确认本次请求的结果。重试会核对同一条请求；已完成的结果不会重新执行。', en: 'Connection interrupted. The result is unconfirmed. Retry checks this request; a completed result will be shown without running it again.' },
+  'chat.savedReadFailed': { zh: '本次请求已有保存记录，但暂时无法读取结果。请重新读取，无需再次发送。', en: 'This request has a saved record, but its result could not be loaded. Read it again without resending.' },
+  'chat.readSavedAgain': { zh: '重新读取已保存结果', en: 'Read saved result again' },
   'chat.configureModel': { zh: '配置 AI 模型', en: 'Configure AI model' },
   'chat.jumpBottom': { zh: '回到底部', en: 'Back to bottom' },
   'chat.cost': {
@@ -2098,6 +2175,10 @@ const dict: Record<string, Entry> = {
   'chat.copy': { zh: '复制', en: 'Copy' },
   'chat.copyAria': { zh: '复制代码', en: 'Copy code' },
   'chat.copied': { zh: '已复制', en: 'Copied' },
+  'login.changeMethod': { zh: '更换登录方式', en: 'Change sign-in method' },
+  'login.copyCode': { zh: '复制代码', en: 'Copy code' },
+  'login.codeCopied': { zh: '已复制', en: 'Copied' },
+  'login.copyCodeManual': { zh: '已选中，请手动复制', en: 'Selected; copy manually' },
 
   'tool.running': { zh: '运行中', en: 'Running' },
   'tool.input': { zh: '参数', en: 'Input' },
@@ -2144,11 +2225,10 @@ const dict: Record<string, Entry> = {
     en: 'Body not collected yet',
   },
   'article.noText': { zh: '暂无文字内容', en: 'No text content' },
-  'article.recordHeading': { zh: '采集信息', en: 'Collection info' },
   'article.firstSeen': { zh: '首次采集', en: 'First collected' },
   'article.lastSeen': { zh: '最近采集', en: 'Last collected' },
   'article.externalId': { zh: '来源条目标识', en: 'Source item ID' },
-  'article.structured': { zh: '查看结构化数据', en: 'View structured data' },
+  'article.structured': { zh: '采集信息与完整记录', en: 'Collection info & full record' },
   'itemDelete.action': { zh: '删除', en: 'Delete' },
   'itemActions.label': { zh: '更多操作', en: 'More actions' },
   'itemActions.forItem': {
@@ -2207,7 +2287,7 @@ const dict: Record<string, Entry> = {
 
   'reason.viewLog': { zh: '请查看运行记录', en: 'see the run log' },
 
-  'toast.configSaved': { zh: '采集配置已保存', en: 'Collection config saved' },
+  'toast.configSaved': { zh: '采集配置已保存 · {name}', en: 'Collection config saved · {name}' },
   'toast.configFailed': {
     zh: '配置保存失败',
     en: 'Failed to save the config',
@@ -2298,6 +2378,16 @@ const dict: Record<string, Entry> = {
   'chat.stoppedGenerating': { zh: '已停止生成。', en: 'Generation stopped.' },
 };
 
+type ToolLabel={title:string;progress?:Entry;discoveryStep?:Entry};
+let toolLabels:Record<string,ToolLabel>={};
+export function setToolLabels(labels:Record<string,ToolLabel>={}){
+  toolLabels=labels;
+}
+export function toolLabel(name:string,step=false){
+  if(!Object.hasOwn(toolLabels,name))return undefined;
+  const entry=toolLabels[name];
+  return (step ? entry.discoveryStep?.[current] : undefined) ?? entry.progress?.[current] ?? entry.title;
+}
 let current: Lang = 'zh';
 
 export function activeLanguage(): Lang {
@@ -2313,6 +2403,10 @@ export function t(
   key: string,
   params?: Record<string, string | number>,
 ): string {
+  if(key.startsWith('tool.action.')){
+    const label=toolLabel(key.slice('tool.action.'.length));
+    if(label)return label;
+  }
   const entry = dict[key];
   const zh = entry?.zh ?? key;
   const text = current === 'zh' ? zh : (entry?.en ?? zh);

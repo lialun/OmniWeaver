@@ -40,7 +40,7 @@ async function fixture(
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview') return json({ sources: [] });
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog')) return json({ sources: [] });
     if (url.pathname === '/api/settings') return json({ language: 'zh' });
     if (url.pathname === '/api/tasks') return json({ items: [] });
     if (url.pathname === '/api/storage/status') return json({ volume: null });
@@ -506,13 +506,33 @@ test('confirmed empty media does not lose a paragraph already being read', async
   const paragraph = record
     .locator('.tc-section:not([hidden]) .tc-prose p')
     .nth(30);
-  await paragraph.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await paragraph.evaluate((el) => {
+    const heading = el.closest('.tc-record-page')!.querySelector<HTMLElement>('h1')!;
+    heading.blur();
+    heading.scrollIntoView({ block: 'start' });
+    heading.focus({ preventScroll: true });
+    // Read another block before the queued focus correction gets its next frame.
+    el.scrollIntoView({ block: 'start' });
+  });
   await page.evaluate(
     () =>
       new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       ),
   );
+  for (const width of [390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 640 });
+    await expect
+      .poll(async () => (await paragraph.boundingBox())!.y)
+      .toBeLessThan(150);
+    await expect
+      .poll(
+        async () =>
+          (await paragraph.boundingBox())!.y +
+          (await paragraph.boundingBox())!.height,
+      )
+      .toBeGreaterThan(0);
+  }
   const before = (await paragraph.boundingBox())!;
   state.mediaGate.release();
   await expect(media).toHaveClass('is-empty');

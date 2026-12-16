@@ -192,17 +192,22 @@ test('memory, output and capability-call limits fail safely', async () => {
 });
 
 test('guest failures keep their code and never carry a dumped JSON object', async () => {
-  await assert.rejects(
-    execute(
-      raw(
-        `export default async function() { throw new Error('BROWSER_TIMEOUT'); }`,
+  for (const message of [
+    'BROWSER_TIMEOUT',
+    'FIXTURE_PUBLIC_FAILURE: Safe user sentence',
+  ]) {
+    await assert.rejects(
+      execute(
+        raw(
+          `export default async function() { throw new Error(${JSON.stringify(message)}); }`,
+        ),
       ),
-    ),
-    (error: Error) =>
-      error.message === 'BROWSER_TIMEOUT' &&
-      !error.message.includes('{') &&
-      !error.message.includes('stack'),
-  );
+      (error: Error) =>
+        error.message === message &&
+        !error.message.includes('{') &&
+        !error.message.includes('stack'),
+    );
+  }
   await assert.rejects(
     execute(
       raw(

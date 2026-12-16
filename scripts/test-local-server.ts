@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { randomUUID, createHmac } from 'node:crypto';
+import { randomUUID, createHmac, createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 const root = resolve(import.meta.dirname, '..');
 const temporary = await mkdtemp(join(tmpdir(), 'ow-local-server-'));
@@ -34,6 +34,9 @@ const args = [
 const env = {
   ...process.env,
   API_TOKEN: token,
+  POSTGRES_PASSWORD: 'fixture-only-compose-password',
+  COMPOSE_PROFILES: '',
+  LOCAL_EMBEDDING: 'false',
   SECRETS_KEY: '',
   PROXY_URL: '',
   // Explicit fixture resolver, also reproducible on Fake-IP development networks.
@@ -41,7 +44,7 @@ const env = {
   NETWORK_DNS: 'doh',
   NETWORK_DOH_URL: 'https://dns.alidns.com/resolve',
   NETWORK_DOH_BOOTSTRAP: '223.5.5.5',
-  DEV_DATABASE_URL: 'postgresql://omniweaver:omniweaver@db:5432/omniweaver',
+  DEV_DATABASE_URL: 'postgresql://omniweaver:fixture-only-compose-password@db:5432/omniweaver',
   PORT: '3000',
 };
 const exec = promisify(execFile);
@@ -246,14 +249,46 @@ try {
   }
   const taskCode = (body: string) =>
     `import type {TaskContext, Json} from '@omniweaver/task'; export default async function(ctx:TaskContext):Promise<Json>{${body}}`;
-  async function startTask(taskId: string, revision: number, input?: unknown) {
+  async function startTask(taskId: string, revision: number, options: { input?: unknown; retryRunId?: string } = {}) {
     const requestId = randomUUID();
-    const value = { revision, requestId, ...(input === undefined ? {} : { input }) };
+    const value = { revision, requestId, ...options };
     const first = await api('/tasks/' + taskId + '/run', 'POST', value);
     const second = await api('/tasks/' + taskId + '/run', 'POST', value);
     assert.equal(first.runId, second.runId, 'duplicate submission started another run');
     return first;
   }
+  const managedBytes = 'native managed media fixture';
+  const unusedBytes = 'native unused media fixture';
+  const mediaSource = await api('/sources', 'POST', {
+    name: 'Native managed media owner', type: 'custom', url: 'https://fixture.example/media', enabled: false,
+    code: `import type{CollectorContext}from '@omniweaver/collector-sdk';export default async(ctx:CollectorContext)=>{
+      const asset=await ctx.assets.put({base64:'${Buffer.from(managedBytes).toString('base64')}',contentType:'text/plain'});
+      await ctx.assets.put({base64:'${Buffer.from(unusedBytes).toString('base64')}',contentType:'text/plain'});
+      return [{externalId:'native-media',attachments:[{assetId:asset.assetId}]}];};`,
+  });
+  assert.equal((await api('/sources/' + mediaSource.id + '/run', 'POST')).status, 'succeeded');
+  const managedId = createHash('sha256').update(managedBytes).digest('hex');
+  const unusedId = createHash('sha256').update(unusedBytes).digest('hex');
+  async function readManagedMedia(assetId: string) {
+    return fetch(origin + '/api/assets/' + assetId, { headers: { authorization: 'Bearer ' + token } });
+  }
+  const managedResponse = await readManagedMedia(managedId);
+  assert.equal(managedResponse.status, 200);
+  assert.equal(await managedResponse.text(), managedBytes);
+  assert.match(mediaSource.id, /^[0-9a-f-]{36}$/);
+  const journal = (await exec('docker', [...args, 'exec', '-T', 'db', 'psql', '-U', 'omniweaver', '-d', 'omniweaver', '-Atc',
+    `SELECT asset_id FROM media_cleanup WHERE source_id='${mediaSource.id}' ORDER BY asset_id`], { cwd: root, env })).stdout.trim().split('\n').filter(Boolean);
+  assert.ok(!journal.includes(managedId), 'The committed item must retire its write journal.');
+  if (!journal.includes(unusedId)) {
+    const released = await readManagedMedia(unusedId);
+    assert.equal(released.status, 404, 'Unused bytes need either a pending owner or completed reclamation.');
+    await released.arrayBuffer();
+  }
+  console.log('Managed media smoke: current-source Node/gVisor writes, binary reads and durable journal handoff passed.');
+  const stagingName = '.incoming-' + randomUUID();
+  await exec('docker', [...args, 'exec', '-T', 'server', 'node', '-e',
+    `require('node:fs').writeFileSync('/app/data/assets/${stagingName}', 'startup staging fixture')`], { cwd: root, env });
+
   const longContent = 'Original 😀 paragraph.\n'.repeat(10_000) + 'COMPLETE_TAIL';
   const largeSource = await api('/sources', 'POST', {
     name: 'Large original-text fixture', type: 'custom', url: 'https://fixture.example/large', enabled: false,
@@ -301,20 +336,22 @@ try {
     nodes: [{ id: 'consume', name: 'Write and wait', tools: ['table_rows_put'], tables: [{ id: 'smoke_outputs', access: 'write' }],
       code: taskCode(writeBody + `await ctx.fail('TASK_FIXTURE_REPAIR','修复后重试此批次。');return null;`) }],
   } });
+  const initialCursor = (await api('/tasks/' + consumer.taskId)).task.tableCursor;
   await api('/tables/smoke_inputs/rows', 'PUT', { key: 'first', value: { amount: 3 } });
   const failed = await settleTask((await startTask(consumer.taskId, 1)).runId);
   assert.equal(failed.run.status, 'failed');
   assert.equal(failed.run.steps[0].errorMessage, '修复后重试此批次。');
-  const blocked = await api('/tasks/' + consumer.taskId);
-  assert.equal(blocked.task.tableBlocked, true);
-  const slowDefinition = structuredClone(blocked.task.definition);
+  const afterFailed = await api('/tasks/' + consumer.taskId);
+  assert.notEqual(afterFailed.task.tableCursor, initialCursor, 'Durable admission must acknowledge the claimed input even if execution fails.');
+  assert.equal(afterFailed.tableBacklog.count, 0);
+  const slowDefinition = structuredClone(afterFailed.task.definition);
   slowDefinition.nodes[0].code = taskCode(writeBody + 'await new Promise(r=>setTimeout(r,60000));return ctx.tableEvent;');
   const updated = await api('/tasks/' + consumer.taskId, 'PUT', { revision: 1, definition: slowDefinition });
-  const cancelled = await startTask(consumer.taskId, updated.revision);
+  const cancelled = await startTask(consumer.taskId, updated.revision, { retryRunId: failed.run.id });
   await api('/task-runs/' + cancelled.runId + '/cancel', 'POST');
   assert.equal((await settleTask(cancelled.runId)).run.status, 'cancelled');
-  assert.equal((await api('/tasks/' + consumer.taskId)).task.tableCursor, blocked.task.tableCursor);
-  const restarting = await startTask(consumer.taskId, updated.revision);
+  assert.equal((await api('/tasks/' + consumer.taskId)).task.tableCursor, afterFailed.task.tableCursor);
+  const restarting = await startTask(consumer.taskId, updated.revision, { retryRunId: cancelled.runId });
   let effectCommitted = false;
   for (let n = 0; n < 100; n++) {
     const running = await api('/task-runs/' + restarting.runId);
@@ -365,25 +402,39 @@ chmod +x /usr/local/bin/docker`,
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   assert.ok(ready, 'backend did not restart');
+  await exec('docker', [...args, 'exec', '-T', 'server', 'node', '-e',
+    `if(require('node:fs').existsSync('/app/data/assets/${stagingName}'))process.exit(1)`], { cwd: root, env });
+  const retainedMedia = await readManagedMedia(managedId);
+  assert.equal(retainedMedia.status, 200);
+  assert.equal(await retainedMedia.text(), managedBytes);
+  console.log('Managed media smoke: real Node/gVisor asset writes handed off atomically; restart recovered staging and preserved the committed file.');
+
   const stopped = await api('/task-runs/' + restarting.runId);
   assert.ok(['cancelled', 'interrupted'].includes(stopped.run.status));
   const afterRestart = await api('/tasks/' + consumer.taskId);
-  assert.equal(afterRestart.task.tableBlocked, true);
-  assert.equal(afterRestart.task.tableCursor, blocked.task.tableCursor);
+  assert.equal(afterRestart.task.tableCursor, afterFailed.task.tableCursor);
+  assert.deepEqual(stopped.run.tableEvent.changes, failed.run.tableEvent.changes);
   afterRestart.task.definition.nodes[0].code = taskCode(writeBody + 'return ctx.tableEvent;');
-  afterRestart.task.definition.enabled = true;
+  afterRestart.task.definition.enabled = false;
   const repaired = await api('/tasks/' + consumer.taskId, 'PUT', { revision: updated.revision, definition: afterRestart.task.definition });
-  const retried = await settleTask((await startTask(consumer.taskId, repaired.revision)).runId);
+  const retried = await settleTask((await startTask(consumer.taskId, repaired.revision, { retryRunId: stopped.run.id })).runId);
   assert.equal(retried.run.status, 'succeeded');
+  assert.equal(retried.run.retryOfRunId, stopped.run.id);
   assert.deepEqual(retried.run.tableEvent.changes, failed.run.tableEvent.changes);
-  assert.equal((await api('/tasks/' + consumer.taskId)).task.tableBlocked, false);
+  assert.equal((await api('/tasks/' + consumer.taskId)).task.tableCursor, afterFailed.task.tableCursor);
+  afterRestart.task.definition.enabled = true;
+  const resumedConsumer = await api('/tasks/' + consumer.taskId, 'PUT', { revision: repaired.revision, definition: afterRestart.task.definition });
   await api('/tables/smoke_inputs/rows', 'PUT', { key: 'second', value: { amount: 5 } });
   let automatic = false;
   for (let n = 0; n < 120; n++) {
     const current = await api('/tasks/' + consumer.taskId);
-    if (current.runs.some((run: { trigger: string; status: string }) => run.trigger === 'table' && run.status === 'succeeded')) {
-      automatic = true; break;
+    for (const run of current.runs) {
+      if (run.trigger === 'table' && run.status === 'succeeded') {
+        const detail = await api('/task-runs/' + run.id);
+        if (detail.run.tableEvent.changes.some((change: { key: string }) => change.key === 'second')) automatic = true;
+      }
     }
+    if (automatic) break;
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   assert.ok(automatic, 'successful retry did not resume automatic consumption');
@@ -392,9 +443,9 @@ chmod +x /usr/local/bin/docker`,
   const stale = await fetch(origin + '/api/tasks/' + consumer.taskId, { method: 'PUT', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ revision: 1, definition: afterRestart.task.definition }) });
   assert.equal(stale.status, 409);
   assert.equal((await stale.json()).error, 'TASK_REVISION_CONFLICT');
-  await api('/tasks/' + consumer.taskId, 'DELETE');
+  await api('/tasks/' + consumer.taskId, 'DELETE', {revision:resumedConsumer.revision});
   assert.equal((await api('/tables/smoke_outputs/rows')).items.length, 2);
-  console.log('Task smoke: failed/cancelled/restarted batches retained their cursor; repair/retry resumed automatic table consumption with stable writes and independent table lifetime.');
+  console.log('Task smoke: admitted input retained its durable snapshot; cancelled/interrupted explicit retries preserved the cursor; later automatic input and independent table lifetime remained correct.');
   assert.equal(
     (await api('/sources/' + source.id + '/run', 'POST')).status,
     'succeeded',

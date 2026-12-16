@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CollectionError } from '@omniweaver/collector-engine';
 import type { Database, SqlSession } from './database.ts';
+import { lockWorkflowBindings } from '../tables/publications.ts';
 import type {
   CandidateInput,
   ResearchCandidate,
@@ -34,6 +35,7 @@ const task = (r: Row): ResearchTask => ({
     (r.definition as ResearchTaskInput).contextTables,
   ),
   id: String(r.id),
+  revision:Number(r.revision),
   summary: String(r.summary),
   nextActions: r.next_actions as string[],
   nextRunAt: iso(r.next_run_at),
@@ -50,7 +52,7 @@ const candidate = (r: Row): ResearchCandidate => ({
   errorCode: r.error_code as string | null,
   updatedAt: iso(r.updated_at),
 });
-const run = (r: Row): ResearchRun => ({
+const runSummary = (r: Row): Omit<ResearchRun, 'details'> => ({
   id: String(r.id),
   taskId: String(r.task_id),
   trigger: r.trigger as ResearchRun['trigger'],
@@ -63,35 +65,74 @@ const run = (r: Row): ResearchRun => ({
   sourceIds: r.source_ids as string[],
   startedAt: iso(r.started_at),
   finishedAt: r.finished_at ? iso(r.finished_at) : null,
+});
+const run = (r: Row): ResearchRun => ({
+  ...runSummary(r),
   details: (r.details as ResearchRun['details']) ?? { steps: [] },
 });
 
+async function validateContextTables(tx: SqlSession, ids: string[]) {
+  const unique = [...new Set(ids)];
+  if (
+    unique.length &&
+    (
+      await tx.query('SELECT id FROM data_tables WHERE id=ANY($1::text[])', [
+        unique,
+      ])
+    ).rows.length !== unique.length
+  )
+    throw new CollectionError(
+      'TABLE_NOT_FOUND',
+      '来源发现引用的数据表不存在。',
+    );
+}
+
+function conflict():never{
+  throw new CollectionError('RESEARCH_REVISION_CONFLICT','调研任务已在其他地方修改或删除，请重新读取任务，核对改动后再保存。');
+}
 export async function saveResearchTask(
   db: SqlSession,
   definition: ResearchTaskInput,
   id?: string,
+  revision?:number,
 ) {
-  const result = await db.query(
-    `INSERT INTO research_tasks(id,definition) VALUES($1,$2::jsonb)
-    ON CONFLICT(id) DO UPDATE SET definition=EXCLUDED.definition,updated_at=clock_timestamp()
-    RETURNING *`,
-    [id ?? randomUUID(), JSON.stringify(definition)],
+  await lockWorkflowBindings(db);
+  await validateContextTables(db, definition.contextTables);
+  const result = id ? await db.query(
+    `UPDATE research_tasks SET definition=$2::jsonb,revision=revision+1,updated_at=clock_timestamp()
+      WHERE id=$1 AND revision=$3 RETURNING *`,
+    [id,JSON.stringify(definition),revision],
+  ) : await db.query(
+    'INSERT INTO research_tasks(id,definition) VALUES($1,$2::jsonb) RETURNING *',
+    [randomUUID(),JSON.stringify(definition)],
   );
+  if(!result.rows.length)conflict();
   return task(result.rows[0]!);
 }
 
 export function createResearchStore(db: Database) {
   return {
-    async delete(id: string) {
+    async modelProfileInUse(id: string) {
+      return (
+        (
+          await db.query(
+            "SELECT 1 FROM research_tasks WHERE lower(definition->>'modelProfileId')=$1 LIMIT 1",
+            [id.toLowerCase()],
+          )
+        ).rows.length > 0
+      );
+    },
+    async delete(id: string,revision:number) {
       try {
         return await db.transaction(async (tx) => {
           const row = (
             await tx.query(
-              'SELECT id FROM research_tasks WHERE id=$1 FOR UPDATE',
+              'SELECT id,revision FROM research_tasks WHERE id=$1 FOR UPDATE',
               [id],
             )
           ).rows[0];
           if (!row) throw new CollectionError('RESEARCH_TASK_NOT_FOUND');
+          if(Number(row.revision)!==revision)conflict();
           if (
             (
               await tx.query(
@@ -158,18 +199,24 @@ export function createResearchStore(db: Database) {
       ).rows[0];
       return r ? task(r) : undefined;
     },
-    save(id: string | undefined, definition: ResearchTaskInput) {
-      return saveResearchTask(db, definition, id);
+    save(id: string | undefined, definition: ResearchTaskInput,revision?:number) {
+      return db.transaction((tx) => saveResearchTask(tx, definition, id,revision));
     },
-    async update(id: string, patch: ResearchTaskPatch) {
-      const row = (
-        await db.query(
-          `UPDATE research_tasks SET definition=definition || $2::jsonb,
-           updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
-          [id, JSON.stringify(patch)],
-        )
-      ).rows[0];
-      return row ? task(row) : undefined;
+    async update(id: string, patch: ResearchTaskPatch,revision:number) {
+      return db.transaction(async (tx) => {
+        await lockWorkflowBindings(tx);
+        if (patch.contextTables)
+          await validateContextTables(tx, patch.contextTables);
+        const row = (
+          await tx.query(
+            `UPDATE research_tasks SET definition=definition || $2::jsonb,
+           revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 AND revision=$3 RETURNING *`,
+            [id, JSON.stringify(patch),revision],
+          )
+        ).rows[0];
+        if(!row)conflict();
+        return task(row);
+      });
     },
     async memory(id: string, summary: string, nextActions: string[]) {
       await db.query(
@@ -267,11 +314,15 @@ export function createResearchStore(db: Database) {
         errorCode: String(row.error_code ?? 'RESEARCH_FAILED'),
       }));
     },
-    async ready(taskId: string) {
+    async ready(taskId: string, afterId?: string) {
       return (
         await db.query(
-          "SELECT * FROM research_candidates WHERE task_id=$1 AND status='ready' ORDER BY updated_at,id LIMIT 5",
-          [taskId],
+          `SELECT * FROM research_candidates WHERE task_id=$1 AND status='ready'
+             AND ($2::uuid IS NULL OR (updated_at,id) > (
+               SELECT updated_at,id FROM research_candidates WHERE task_id=$1 AND id=$2
+             ))
+             ORDER BY updated_at,id LIMIT 5`,
+          [taskId,afterId??null],
         )
       ).rows.map(candidate);
     },
@@ -348,18 +399,21 @@ export function createResearchStore(db: Database) {
         status: ResearchCandidate['status'];
         sourceId?: string;
         sourceRunId?: string;
+        sourceRevision?: string;
         errorCode?: string;
       },
     ) {
       await db.query(
         `UPDATE research_candidates SET status=$2,source_id=COALESCE($3,source_id),
-        source_run_id=COALESCE($4,source_run_id),error_code=$5,updated_at=clock_timestamp() WHERE id=$1`,
+        source_run_id=COALESCE($4,source_run_id),error_code=$5,
+        details=details || $6::jsonb,updated_at=clock_timestamp() WHERE id=$1`,
         [
           id,
           patch.status,
           patch.sourceId ?? null,
           patch.sourceRunId ?? null,
           patch.errorCode ?? null,
+          JSON.stringify({sourceRevision:patch.sourceRevision}),
         ],
       );
     },
@@ -394,6 +448,17 @@ export function createResearchStore(db: Database) {
         await db.query('SELECT * FROM research_runs WHERE id=$1', [id])
       ).rows[0];
       return r ? run(r) : undefined;
+    },
+    async runSummaries(taskId: string, limit = 10, offset = 0) {
+      return (
+        await db.query(
+          `SELECT id, task_id, trigger, status, summary, error_code,
+            tool_calls, tokens, usage_estimated, source_ids, started_at, finished_at
+           FROM research_runs WHERE task_id=$1
+           ORDER BY started_at DESC,id DESC LIMIT $2 OFFSET $3`,
+          [taskId, limit, offset],
+        )
+      ).rows.map(runSummary);
     },
     async runs(taskId: string, limit = 10, offset = 0) {
       return (

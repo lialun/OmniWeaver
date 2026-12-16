@@ -13,7 +13,7 @@ const result = await ctx.sdk.compute({
 
 Literal npm imports are resolved inside the isolated executor. The current auth-driver save schema has no separate dependency-version map; do not invent a `dependencies` field or claim explicit version pinning was saved. Inspect the live contract if reproducible version selection is required.
 
-Input is resolved recursively from AuthRefs. The computation receives the approved input, `now` and the registered `randomBytes` capability. Guest Node/npm and disposable memory-backed files remain inside gVisor. It has no network connector, persistent workspace, host HTTP/browser/DB/file/log capability or host environment. Do not mistake guest Node availability for host access.
+Input is resolved recursively from AuthRefs. The computation receives the approved input, `now` and the registered `randomBytes` capability. Guest Node/npm and disposable memory-backed files remain inside the configured isolated executor. It has no network connector, persistent workspace, host HTTP/browser/DB/file/log capability or host environment. Do not mistake guest Node availability for host access.
 
 Output is re-sealed. Its useAt is the intersection of all secret inputs. It cannot be displayed or put into state/params.
 

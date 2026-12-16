@@ -1,4 +1,5 @@
-import { activeLanguage, t } from './i18n';
+import {recordSections} from './record-layout';
+import { activeLanguage, t, toolLabel } from './i18n';
 import { ResearchConversation, type GuidanceDraft } from './research-guidance';
 
 type RunStatus = 'running' | 'succeeded' | 'partial' | 'failed' | 'interrupted';
@@ -8,6 +9,7 @@ interface RunSummary {
   errorCode: string | null;
 }
 interface TopicSummary {
+  revision:number;
   id: string;
   name: string;
   enabled: boolean;
@@ -59,7 +61,7 @@ interface Finding extends Candidate {
     reason: string;
     sampleUrl: string;
   };
-  verification?: { persistedCoverage?: ContentCoverage };
+  verification?: { persistedCoverage?: ContentCoverage; schedule?: 'enabled'|'held'|'paused' };
   itemsOrigin?: 'collected' | 'existing';
   itemCount?: number;
   items?: Array<{
@@ -139,14 +141,17 @@ interface Run extends RunSummary {
     }>;
   };
 }
+type RunEntry = Omit<Run, 'details'> & { details?: Run['details'] };
+const completeRun = (run: RunEntry): run is Run => Boolean(run.details);
 interface TopicDetail {
   task: Topic;
   candidates: Candidate[];
-  runs: Run[];
+  runs: RunEntry[];
   moreCandidates: boolean;
   moreRuns: boolean;
 }
 interface Options {
+  sections?:()=>string[]|undefined;
   api<T>(path: string, method?: string, body?: unknown): Promise<T>;
   openSource(id: string, runId?: string): void;
   openItem(id: string, trigger: HTMLElement): void;
@@ -225,8 +230,8 @@ export function researchErrorMessage(code: string) {
       'A discovery run is active. Wait for it to finish.',
     ),
     RESEARCH_LLM_DISABLED: tr(
-      '请在设置中配置并启用 AI 模型。',
-      'Configure and enable an AI model in Settings.',
+      '请在系统设置 → AI 模型中选择模型，并允许应用调用模型。',
+      'Select a model and allow apps to use it in Settings → AI models.',
     ),
     RESEARCH_TOKEN_LIMIT: tr(
       '旧版因模型用量上限停止',
@@ -268,8 +273,8 @@ export function researchErrorMessage(code: string) {
       'The discovery objective remains incomplete. Evidence and next routes are retained.',
     ),
     LLM_HTTP_429: tr(
-      '模型服务限流或额度不足，请稍后重试，或在 AI 模型设置中检查服务额度。',
-      'The model service is rate limited or out of quota. Retry later or check the provider quota in AI model settings.',
+      '模型服务限流或额度不足，请稍后重试，或到模型服务商处检查额度。',
+      'The model service is rate limited or out of quota. Retry later or check your quota with the model provider.',
     ),
     LLM_HTTP_401: tr(
       '模型服务拒绝了登录凭据，请在 AI 模型设置中检查密钥。',
@@ -353,10 +358,16 @@ export function researchErrorMessage(code: string) {
       'Page reading timed out. Try another entry or retry later.',
     ),
     BROWSER_CANCELLED: tr('网页读取已停止。', 'Page reading stopped.'),
+    SANDBOX_TIMEOUT: tr(
+      '执行超时，尚未完成验证。可查看已有依据，稍后继续核对。',
+      'Execution timed out before verification finished. Review the available evidence and check again later.',
+    ),
     EXECUTION_LIMIT: tr(
       '执行资源繁忙，保留候选等待验证。',
       'Execution capacity is busy. Candidate retained for verification.',
     ),
+    SOURCE_REVISION_CONFLICT: tr('来源已更改。请核对当前版本，重新验证后再启用。','The source changed. Check and verify the current version before enabling it.'),
+    RESEARCH_REVISION_CONFLICT:tr('调研任务已在其他地方修改或删除。请核对最新内容后再保存。','This discovery task changed or was removed. Review the latest version before saving.'),
     SOURCE_BUSY: tr(
       '该来源仍在运行，等待空闲后继续验证。',
       'This source is running. Continue verification when it is idle.',
@@ -392,24 +403,16 @@ function stepTarget(tool: string, target?: string) {
 }
 function stepName(tool: string) {
   const labels: Record<string, string> = {
-    research_open_page: tr('搜索与阅读原始页面', 'Search and read a page'),
     browser_session_open: tr('打开网页', 'Opened a page'),
     browser_navigate: tr('访问网页', 'Visited a page'),
     browser_snapshot: tr('读取页面结构', 'Read page structure'),
     browser_find: tr('在页面中查找', 'Searched within a page'),
     browser_evaluate: tr('检查页面内容', 'Inspected page content'),
     browser_network_requests: tr('检查页面请求', 'Inspected page requests'),
-    research_candidates_save: tr('记录候选来源', 'Saved a candidate'),
-    sources_preview: tr('预览候选采集', 'Previewed collection'),
-    sources_list: tr('查看已有来源', 'Listed existing sources'),
-    sources_get: tr('查看来源信息', 'Read source information'),
-    items_list: tr('查看已采集条目', 'Reviewed collected items'),
-    items_get: tr('查看已采集条目', 'Read a collected item'),
     table_rows_list: tr(
       '读取加工结果与反馈',
       'Read workflow outputs and feedback',
     ),
-    research_tasks_get: tr('翻阅候选账本', 'Read candidate ledger'),
     continuation_review: tr('检查剩余线索并继续', 'Review remaining leads'),
     conclusion_format_correction: tr('修正总结格式', 'Correct summary format'),
     model_retry: tr('重试当前模型请求', 'Retry current model request'),
@@ -435,7 +438,6 @@ function stepName(tool: string) {
       '继续校验通过的调查路线',
       'Continue with validated investigation routes',
     ),
-    research_search: tr('结构化搜索', 'Structured search'),
     research_search_unavailable: tr(
       '搜索服务暂不可用',
       'Search provider unavailable',
@@ -478,7 +480,7 @@ function stepName(tool: string) {
       'Collection verification failed',
     ),
   };
-  return labels[tool] ?? tool;
+  return toolLabel(tool,true) ?? labels[tool] ?? tool;
 }
 
 export class ResearchWorkspace {
@@ -496,6 +498,7 @@ export class ResearchWorkspace {
   private list: TopicSummary[] = [];
   private listState: 'loading' | 'ready' | 'error' = 'loading';
   private listQuery = '';
+  private compactBrowserOpen = false;
   private detail?: TopicDetail;
   private modelProfiles: Array<{ id: string; name: string; model: string }> =
     [];
@@ -509,6 +512,8 @@ export class ResearchWorkspace {
   private searchLoading = false;
   private searchToolsLoading = false;
   private searchSaving = false;
+  private searchBaseline?: string;
+  private searchEdited = false;
   private candidateOffset = 0;
   private markup = new WeakMap<HTMLElement, string>();
   private conversation: ResearchConversation;
@@ -546,20 +551,24 @@ export class ResearchWorkspace {
         <p>${tr('还没有发现任务。新建后先和 AI 确认第一轮要找什么。', 'Create a discovery task and agree with AI on what to find in the first pass.')}</p>
       </div>
       <div class="task-workbench research-layout" data-research-workbench hidden>
-        <aside class="task-browser panel" aria-label="${tr('发现任务列表', 'Discovery tasks')}">
-          <div class="task-browser-tools"><h2>${tr('发现任务', 'Discovery tasks')}</h2><label class="search"><input type="search" data-research-filter aria-label="${tr('搜索发现任务', 'Search discovery tasks')}" placeholder="${tr('搜索发现任务…', 'Search discovery tasks…')}" /></label></div>
+        <details class="task-browser panel" data-research-browser open aria-label="${tr('发现任务列表', 'Discovery tasks')}">
+          <summary>${tr('切换发现任务', 'Switch discovery task')}</summary>
+          <div class="research-browser-content"><div class="task-browser-tools"><label class="search"><input type="search" data-research-filter aria-label="${tr('搜索发现任务', 'Search discovery tasks')}" placeholder="${tr('搜索发现任务…', 'Search discovery tasks…')}" /></label></div>
           <div class="task-browser-list" data-research-list></div>
-        </aside>
+          </div>
+        </details>
         <div class="research-desk"><section class="panel research-detail" data-research-detail hidden>
           <header class="research-head">
-            <div><h2 data-research-name tabindex="-1"></h2><details class="research-brief"><summary>${tr('研究目标与指导', 'Research brief')}</summary><p data-research-objective class="subtle research-prose"></p>
-<p data-research-guidance class="research-prose"></p><div data-research-next></div></details><label class="research-schedule"><input type="checkbox" data-research-schedule> ${tr('定时挖掘', 'Scheduled discovery')}</label></div>
-            <div class="research-actions">
+            <div><h2 data-research-name tabindex="-1"></h2><details class="research-brief" data-research-settings><summary>${tr('任务说明与设置', 'Task brief and settings')}</summary><p data-research-objective class="subtle research-prose"></p>
+<p data-research-guidance class="research-prose"></p><div data-research-next></div><div class="research-task-settings">
               <label>${tr('处理方式', 'Discovery mode')} <select data-research-mode>
                 <option value="find">${tr('仅调查来源', 'Find sources only')}</option>
                 <option value="collect">${tr('发现并验证接入', 'Discover and verify collection')}</option>
               </select></label>
               <label>${tr('发现模型', 'Discovery model')} <select data-research-model><option value="">${tr('跟随默认模型', 'Use default model')}</option></select></label>
+              <label class="research-schedule"><input type="checkbox" data-research-schedule> ${tr('定时挖掘', 'Scheduled discovery')}</label>
+            </div></details></div>
+            <div class="research-actions">
               <button type="button" class="button secondary" data-research-action="guide">${tr('指导下轮', 'Guide next run')}</button>
               <button type="button" class="button secondary" data-research-action="context">${tr('发现依据', 'Discovery inputs')}</button>
               <button type="button" class="button primary" data-research-action="run"></button>
@@ -589,10 +598,28 @@ export class ResearchWorkspace {
         </section></div>
         <p data-research-loading class="subtle" role="status" hidden>${tr('正在读取发现任务…', 'Loading discovery task…')}</p>
       </div>`;
+    const browser = this.q<HTMLDetailsElement>('[data-research-browser]');
+    const compactBrowser = matchMedia('(max-width: 1050px)');
+    const syncBrowser = () => {
+      // A desktop default is not a compact expansion request. Keep a focused
+      // browser usable, and otherwise retain the user's compact disclosure choice.
+      if (
+        compactBrowser.matches &&
+        browser.querySelector('.research-browser-content')!
+          .contains(document.activeElement)
+      )
+        this.compactBrowserOpen = true;
+      browser.open = !compactBrowser.matches || this.compactBrowserOpen;
+    };
+    browser.querySelector('summary')!.addEventListener('click', () => {
+      if (compactBrowser.matches) this.compactBrowserOpen = !browser.open;
+    });
+    compactBrowser.addEventListener('change', syncBrowser);
+    syncBrowser();
     this.conversation = new ResearchConversation(
       root,
       options.api,
-      (scope, draft, run) => this.acceptGuidance(scope.taskId, draft, run),
+      (scope, draft, run) => this.acceptGuidance(scope.taskId, draft, run,scope.revision),
       (error) =>
         researchErrorMessage(
           error instanceof Error ? error.message : String(error),
@@ -619,9 +646,11 @@ export class ResearchWorkspace {
       },
     );
     this.q('[data-search-connection]').addEventListener('change', () => {
+      this.searchEdited = true;
       void this.loadSearchTools();
     });
     this.q('[data-search-tool]').addEventListener('change', () => {
+      this.searchEdited = true;
       this.searchFeedback('');
       this.syncSearchControls();
     });
@@ -659,7 +688,7 @@ export class ResearchWorkspace {
       (event) => {
         const mode = (event.currentTarget as HTMLSelectElement).value;
         void this.action(async (id) => {
-          await options.api(`/research/tasks/${id}`, 'PATCH', { mode });
+          await options.api(`/research/tasks/${id}`, 'PATCH', { revision:this.detail?.task.revision,mode });
         });
       },
     );
@@ -670,7 +699,7 @@ export class ResearchWorkspace {
           (event.currentTarget as HTMLSelectElement).value || null;
         void this.action(async (id) => {
           await options.api(`/research/tasks/${id}`, 'PATCH', {
-            modelProfileId,
+            revision:this.detail?.task.revision,modelProfileId,
           });
         });
       },
@@ -685,7 +714,7 @@ export class ResearchWorkspace {
         task.enabled = enabled;
         void this.action(async (id) => {
           try {
-            await options.api(`/research/tasks/${id}`, 'PATCH', { enabled });
+            await options.api(`/research/tasks/${id}`, 'PATCH', { revision:task.revision,enabled });
           } catch (error) {
             task.enabled = previous;
             throw error;
@@ -695,6 +724,16 @@ export class ResearchWorkspace {
     );
   }
 
+  hasUnsavedChanges() {
+    const search = JSON.stringify([
+      this.q<HTMLSelectElement>('[data-search-connection]').value,
+      this.q<HTMLSelectElement>('[data-search-tool]').value,
+    ]);
+    return this.conversation.hasUnsavedChanges() || this.searchSaving ||
+      Boolean(this.q<HTMLTextAreaElement>('[data-research-quick] textarea').value.trim()) ||
+      Boolean(this.searchEdited && this.searchBaseline && search !== this.searchBaseline) ||
+      [...this.root.querySelectorAll<HTMLInputElement>('[data-research-table]')].some(field => field.checked !== field.defaultChecked);
+  }
   private q<T extends HTMLElement = HTMLElement>(selector: string) {
     return this.root.querySelector<T>(selector)!;
   }
@@ -749,6 +788,8 @@ export class ResearchWorkspace {
       for (const connection of connections.items)
         select.add(new Option(connection.name, connection.id));
       const saved = configuration.provider;
+      this.searchBaseline = JSON.stringify([saved?.connectionId ?? '', saved?.toolName ?? '']);
+      this.searchEdited = false;
       if (
         saved &&
         !connections.items.some(
@@ -893,6 +934,8 @@ export class ResearchWorkspace {
       await this.options.api('/research/search-provider', 'PUT', {
         binding: connectionId ? { connectionId, toolName } : null,
       });
+      this.searchBaseline = JSON.stringify([connectionId, connectionId ? toolName : '']);
+      this.searchEdited = false;
       this.searchSettingsRequest++;
       this.q('[data-search-summary]').textContent = label;
       this.searchFeedback(tr('搜索服务已保存。', 'Search provider saved.'));
@@ -1123,10 +1166,11 @@ export class ResearchWorkspace {
     id: string | undefined,
     draft: GuidanceDraft,
     run: boolean,
+    revision?:number,
   ) {
     const task = id
       ? await this.options.api<Topic>(`/research/tasks/${id}`, 'PATCH', {
-          guidance: draft.guidance,
+          revision,guidance: draft.guidance,
         })
       : await this.options.api<Topic>('/research/tasks', 'POST', draft);
     if (task.id !== this.selected) this.select(task.id);
@@ -1170,6 +1214,7 @@ export class ResearchWorkspace {
     this.contextOptions = undefined;
     this.q('[data-research-context]').hidden = true;
     this.q('[data-research-notice]').textContent = '';
+    this.q<HTMLDetailsElement>('[data-research-settings]').open = false;
     this.syncLocation(push);
   }
   private syncLocation(push = false) {
@@ -1192,13 +1237,15 @@ export class ResearchWorkspace {
     this.syncLocation(push);
   }
   private currentRun() {
-    return (
-      this.detail?.runs.find((run) => run.id === this.runId) ??
-      (this.historicalRun?.id === this.runId ? this.historicalRun : undefined)
-    );
+    const entry = this.detail?.runs.find((run) => run.id === this.runId);
+    return entry && completeRun(entry)
+      ? entry
+      : this.historicalRun?.id === this.runId
+        ? this.historicalRun
+        : undefined;
   }
-  private async loadPinnedRun(trigger?: HTMLElement) {
-    const id = this.pinnedRun;
+  private async loadPinnedRun(trigger?: HTMLElement, force = false) {
+    const id = this.pinnedRun || this.runId;
     if (!id || !this.detail) return;
     const request = ++this.runRequest;
     const taskId = this.selected;
@@ -1210,11 +1257,28 @@ export class ResearchWorkspace {
       request === this.runRequest &&
       selection === this.selectionVersion &&
       taskId === this.selected &&
-      id === this.pinnedRun;
-    if (this.detail.runs.some((run) => run.id === id)) {
+      id === (this.pinnedRun || this.runId);
+    if (this.detail.runs.some((run) => run.id === id && completeRun(run))) {
       this.runLoading = false;
       this.runError = undefined;
       this.render();
+      return;
+    }
+    const cached = this.historicalRun;
+    const summary = this.detail.runs.find((run) => run.id === id);
+    if (
+      !force &&
+      !trigger &&
+      cached?.id === id &&
+      cached.status !== 'running' &&
+      (!summary ||
+        (['status', 'finishedAt', 'summary', 'toolCalls', 'tokens'].every(
+          (key) => cached[key as keyof Run] === summary[key as keyof RunEntry],
+        ) &&
+          JSON.stringify(cached.sourceIds) ===
+            JSON.stringify(summary.sourceIds)))
+    ) {
+      this.runLoading = false;
       return;
     }
     this.runLoading =
@@ -1263,7 +1327,7 @@ export class ResearchWorkspace {
     }
   }
   private detailPath(runOffset = 0) {
-    return `/research/tasks/${this.selected}?offset=${this.candidateOffset}&runOffset=${runOffset}`;
+    return `/research/tasks/${this.selected}?history=summary&offset=${this.candidateOffset}&runOffset=${runOffset}`;
   }
   private error(error?: unknown) {
     const element = this.q('.research-error');
@@ -1271,64 +1335,83 @@ export class ResearchWorkspace {
     element.textContent =
       error instanceof Error ? researchErrorMessage(error.message) : '';
   }
-  private async reload() {
+  private async reload(forceRun = false) {
     clearTimeout(this.timer);
     const request = ++this.requested;
-    let inventoryRead = false;
+    const current = () => this.visible && request === this.requested;
+    let inventoryError: unknown;
+    let detailError: unknown;
     if (this.listState !== 'ready') {
       this.listState = 'loading';
       this.render();
     }
-    try {
-      const { items } = await this.options.api<{ items: TopicSummary[] }>(
-        '/research/tasks',
-      );
-      if (!this.visible || request !== this.requested) return;
-      inventoryRead = true;
-      this.listState = 'ready';
-      if (!this.selected) this.select(items[0]?.id ?? '', false);
-      this.list = items;
-      this.render();
-      if (this.selected) {
-        const data = await this.options.api<TopicDetail>(this.detailPath());
-        if (!this.visible || request !== this.requested) return;
-        const current = this.detail?.runs ?? [];
-        const newest = data.runs[0];
-        this.runId = this.pinnedRun || newest?.id || '';
-        if (current.length > data.runs.length) {
-          const incoming = new Set(data.runs.map((run) => run.id));
-          data.runs.push(...current.filter((run) => !incoming.has(run.id)));
-          data.moreRuns = this.detail!.moreRuns;
-        }
-        this.detail = data;
-        if (!items.some((item) => item.id === data.task.id))
-          this.list = [
+    const retainSelected = (items: TopicSummary[]) => {
+      const data = this.detail;
+      const newest = data?.runs[0];
+      return data && !items.some((item) => item.id === data.task.id)
+        ? [
             ...items,
             {
               ...data.task,
               lastRun: newest
-                ? {
-                    ...newest,
-                    savedSources: newest.sourceIds.length,
-                  }
+                ? { ...newest, savedSources: newest.sourceIds.length }
                 : null,
             },
-          ];
+          ]
+        : items;
+    };
+    const inventory = this.options
+      .api<{ items: TopicSummary[] }>('/research/tasks')
+      .then(({ items }) => {
+        if (!current()) return;
+        if (!this.selected) this.select(items[0]?.id ?? '', false);
+        this.list = retainSelected(items);
+        this.listState = 'ready';
+        this.render();
+      })
+      .catch((error) => {
+        if (!current()) return;
+        inventoryError = error;
+        this.listState = 'error';
+        this.error(error);
+        this.render();
+      });
+    const loadDetail = async () => {
+      if (!current() || !this.selected) return;
+      const taskId = this.selected;
+      try {
+        const data = await this.options.api<TopicDetail>(this.detailPath());
+        if (!current() || taskId !== this.selected) return;
+        const previous = this.detail?.runs ?? [];
+        const newest = data.runs[0];
+        this.runId = this.pinnedRun || newest?.id || '';
+        if (previous.length > data.runs.length) {
+          const incoming = new Set(data.runs.map((run) => run.id));
+          data.runs.push(...previous.filter((run) => !incoming.has(run.id)));
+          data.moreRuns = this.detail!.moreRuns;
+        }
+        this.detail = data;
+        this.list = retainSelected(this.list);
         if (newest?.status !== 'running') this.stoppingRun = '';
-        if (this.pinnedRun) await this.loadPinnedRun();
-        if (!this.visible || request !== this.requested) return;
-      }
-      this.error();
-      this.render();
-    } catch (error) {
-      if (this.visible && request === this.requested) {
-        if (!inventoryRead) this.listState = 'error';
+        this.render();
+        if (this.runId) await this.loadPinnedRun(undefined, forceRun);
+      } catch (error) {
+        if (!current() || taskId !== this.selected) return;
+        detailError = error;
         this.error(error);
         this.render();
         this.q('[data-research-loading]').hidden = true;
       }
-    } finally {
-      if (this.visible && request === this.requested && !this.busy) {
+    };
+    // A direct task address can read its content immediately, independently of the inventory.
+    await Promise.allSettled([
+      inventory,
+      this.selected ? loadDetail() : inventory.then(loadDetail),
+    ]);
+    if (current()) {
+      this.error(detailError || inventoryError);
+      this.render();
+      if (!this.busy) {
         const polling = this.list.some(
           ({ lastRun }) => lastRun?.status === 'running',
         );
@@ -1416,7 +1499,7 @@ export class ResearchWorkspace {
         const task = this.detail.task;
         this.conversation.open(
           {
-            taskId: task.id,
+            taskId: task.id,revision:task.revision,
             runId: run?.id,
             approved: {
               name: task.name,
@@ -1436,13 +1519,26 @@ export class ResearchWorkspace {
       }
     }
     const fromQuick = Boolean(button.closest('[data-research-quick-status]'));
-    if (id && (id !== this.selected || fromQuick)) {
+    const compactChoice =
+      Boolean(button.closest('[data-research-browser]')) &&
+      matchMedia('(max-width: 1050px)').matches;
+    const browser = this.q<HTMLDetailsElement>('[data-research-browser]');
+    const browserSummary = browser.querySelector('summary')!;
+    if (id && compactChoice) {
+      this.compactBrowserOpen = false;
+      browser.open = false;
+      browserSummary.focus();
+    }
+    if (id && (id !== this.selected || fromQuick || compactChoice)) {
       if (id !== this.selected) this.select(id);
+      const selection = this.selectionVersion;
       this.render();
       void this.reload().then(() => {
         if (
-          fromQuick &&
+          (fromQuick ||
+            (compactChoice && document.activeElement === browserSummary)) &&
           this.visible &&
+          this.selectionVersion === selection &&
           this.selected === id &&
           this.detail?.task.id === id
         ) {
@@ -1456,13 +1552,16 @@ export class ResearchWorkspace {
       this.syncLocation(true);
       this.render();
     }
-    if (action === 'retry-run') void this.loadPinnedRun(button);
+    if (action === 'retry-run') {
+      button.focus({ preventScroll: true });
+      void this.loadPinnedRun(button);
+    }
     if (source)
       this.options.openSource(source, button.dataset.researchSourceRun);
     if (button.dataset.researchItem)
       this.options.openItem(button.dataset.researchItem, button);
     if (action === 'new') this.conversation.open({}, button);
-    if (action === 'refresh') void this.reload();
+    if (action === 'refresh') void this.reload(true);
     if (action === 'context') {
       if (this.contextOptions) {
         const panel = this.q('[data-research-context]');
@@ -1489,7 +1588,7 @@ export class ResearchWorkspace {
       );
       void this.action(async (id) => {
         await this.options.api(`/research/tasks/${id}`, 'PATCH', {
-          contextTables,
+          revision:this.detail?.task.revision,contextTables,
         });
       });
     }
@@ -1501,7 +1600,7 @@ export class ResearchWorkspace {
       if (action === 'review' && !reviewed) return;
       this.conversation.open(
         {
-          taskId: task.id,
+          taskId: task.id,revision:task.revision,
           runId: reviewed?.id,
           runTime: reviewed ? time(reviewed.startedAt) : undefined,
           approved: {
@@ -1557,6 +1656,7 @@ export class ResearchWorkspace {
       });
     }
   }
+  refreshLayout(){this.render();}
   private render() {
     const detail = this.detail;
     const editing = this.root.classList.contains('research-editing');
@@ -1723,8 +1823,7 @@ export class ResearchWorkspace {
   private renderRun() {
     const run = this.currentRun();
     const notice = this.q('[data-research-run-status]');
-    notice.hidden =
-      !this.pinnedRun || (!this.runError && (!this.runLoading || Boolean(run)));
+    notice.hidden = !this.runError && (!this.runLoading || Boolean(run));
     this.setMarkup(
       '[data-research-run-status]',
       this.runError
@@ -1750,7 +1849,7 @@ export class ResearchWorkspace {
     if (!run) {
       this.setMarkup(
         '[data-research-run]',
-        this.pinnedRun
+        this.pinnedRun || this.runId
           ? ''
           : `<div class="research-blank"><h3>${tr('从第一轮调查开始', 'Start the first investigation')}</h3><p>${tr('确认研究目标与指导后，开始搜索并验证真实来源。', 'Confirm the brief, then search and verify actual sources.')}</p><button class="button primary" data-research-action="guide">${tr('与 AI 制定计划', 'Plan with AI')}</button></div>`,
       );
@@ -1977,19 +2076,22 @@ export class ResearchWorkspace {
         ${associated ? `<p class="subtle">${tr('本轮后已确认与已有采集频道相同，现已关联复用。', 'This channel was subsequently matched to an existing collected source.')}</p>` : ''}
         ${item.assessment?.equivalentTo ? `<p class="subtle">${tr('同频道的另一语言入口', 'Another language entry for this channel')} · ${safeLink(item.assessment.equivalentTo)}</p>` : ''}
         ${item.assessment ? `<p class="subtle">${item.assessment.verdict === 'qualified' ? tr('已核对频道与发布样本', 'Channel and publication samples checked') : item.assessment.verdict === 'unsuitable' ? tr('本轮已排除，原因见下方', 'Excluded this pass for the reason below') : tr('频道证据待补充', 'More channel evidence needed')}</p>${item.assessment.samples.length ? `<ul>${item.assessment.samples.map((sample) => `<li>${safeLink(sample.url)}<span> · ${esc(sample.title)}</span></li>`).join('')}</ul>` : ''}` : ''}
-        <p class="research-prose">${esc(item.reason)}</p>
-        ${item.assessment?.review ? `<details data-key="quality-${esc(item.id)}"><summary>${tr('查看来源质量核验', 'View source quality checks')}</summary><p class="subtle">${esc(time(item.assessment.checkedAt))}</p><ul>${item.assessment.review.checks.map((check) => `<li><strong>${esc(criteria[check.criterion] ?? check.criterion)} · ${check.verdict === 'pass' ? tr('有证据支持', 'Supported') : check.verdict === 'fail' ? tr('不符合要求', 'Does not meet requirements') : tr('尚不确定', 'Uncertain')}</strong><p>${esc(check.reason)}</p>${check.evidence.map((e) => `<p>${safeLink(e.url)} · ${esc(e.quote)}</p>`).join('')}</li>`).join('')}</ul></details>` : ''}
-        ${'codeReview' in item && item.codeReview ? `<p class="research-prose"><strong>${tr('代码审查', 'Collector review')} · ${item.codeReview.verdict === 'pass' ? tr('通过', 'Passed') : item.codeReview.verdict === 'fail' ? tr('需修正', 'Needs correction') : tr('证据不足', 'Insufficient evidence')}</strong><br>${esc(item.codeReview.reason)}</p>` : ''}
-        ${item.errorCode ? `<p class="research-issue">${esc(researchErrorMessage(item.errorCode))}</p>` : ''}
-        <details data-key="${esc(item.id)}"><summary>${tr('查看依据', 'View evidence')}</summary>
+        ${item.errorCode ? `<div class="research-issue"><p>${esc(researchErrorMessage(item.errorCode))}</p>${researchErrorMessage(item.errorCode) !== item.errorCode ? `<details><summary>${tr('错误代码', 'Error code')}</summary><code>${esc(item.errorCode)}</code></details>` : ''}</div>` : ''}
+        ${item.verification?.schedule==='held'?`<p class="subtle">${tr('验证已通过，按调研规则保持暂停。确认后可在数据中心启用。','Verified and paused by discovery policy. Enable in the data center after review.')}</p>`:''}
+        ${recordSections(this.options.sections?.(),{
+          reason:()=>`<p class="research-prose">${esc(item.reason)}</p>`,
+          quality:()=>item.assessment?.review ? `<details data-key="quality-${esc(item.id)}"><summary>${tr('查看来源质量核验', 'View source quality checks')}</summary><p class="subtle">${esc(time(item.assessment.checkedAt))}</p><ul>${item.assessment.review.checks.map((check) => `<li><strong>${esc(criteria[check.criterion] ?? check.criterion)} · ${check.verdict === 'pass' ? tr('有证据支持', 'Supported') : check.verdict === 'fail' ? tr('不符合要求', 'Does not meet requirements') : tr('尚不确定', 'Uncertain')}</strong><p>${esc(check.reason)}</p>${check.evidence.map((e) => `<p>${safeLink(e.url)} · ${esc(e.quote)}</p>`).join('')}</li>`).join('')}</ul></details>` : '',
+          codeReview:()=>'codeReview' in item && item.codeReview ? `<p class="research-prose"><strong>${tr('代码审查', 'Collector review')} · ${item.codeReview.verdict === 'pass' ? tr('通过', 'Passed') : item.codeReview.verdict === 'fail' ? tr('需修正', 'Needs correction') : tr('证据不足', 'Insufficient evidence')}</strong><br>${esc(item.codeReview.reason)}</p>` : '',
+          evidence:()=>`<details data-key="${esc(item.id)}"><summary>${tr('查看依据', 'View evidence')}</summary>
           <p class="research-prose">${esc(item.discoveredFrom)}</p>
           <ul>${item.evidence.map((e) => `<li>${safeLink(e.url)}<p class="research-prose">${esc(e.observation)}</p></li>`).join('')}</ul>
-        </details>
-        <div class="research-actions">${safeLink(item.url)}${sourceId ? this.openSource(sourceId, associated ? undefined : (item.sourceRunId ?? undefined)) : ''}</div>
-        ${item.itemCount !== undefined ? `<p class="subtle">${item.itemsOrigin === 'existing' ? tr(`已有文章样本 ${item.itemCount} 篇`, `${item.itemCount} existing article samples`) : tr(`已入库 ${item.itemCount} 篇文章`, `${item.itemCount} articles collected`)}</p>` : ''}
-        ${coverage ? `<p class="subtle">${esc(item.verification?.persistedCoverage ? tr('入库内容', 'Stored content') : tr('预览内容', 'Preview content'))}：${esc(tr(`文字 ${coverage.textBodies}/${coverage.items} · 富文本 ${coverage.richBodies}/${coverage.items} · 本地资源引用 ${coverage.managedResourceRefs}`, `Text ${coverage.textBodies}/${coverage.items} · Rich content ${coverage.richBodies}/${coverage.items} · Local resource references ${coverage.managedResourceRefs}`))}</p>` : ''}
-        ${item.contentReview ? `<p class="research-prose"><strong>${tr('原文核对', 'Original-content check')} · ${item.contentReview.verdict === 'pass' ? tr('通过', 'Passed') : item.contentReview.verdict === 'fail' ? tr('需修正', 'Needs correction') : tr('证据不足', 'Insufficient evidence')}</strong><br>${esc(researchErrorMessage(item.contentReview.reason))}</p>` : ''}
-        ${this.feedback(item)}
+        </details>`,
+          links:()=>`<div class="research-actions">${safeLink(item.url)}${sourceId ? this.openSource(sourceId, associated ? undefined : (item.sourceRunId ?? undefined)) : ''}</div>`,
+          samples:()=>item.itemCount !== undefined ? `<p class="subtle">${item.itemsOrigin === 'existing' ? tr(`已有文章样本 ${item.itemCount} 篇`, `${item.itemCount} existing article samples`) : tr(`已入库 ${item.itemCount} 篇文章`, `${item.itemCount} articles collected`)}</p>` : '',
+          coverage:()=>coverage ? `<p class="subtle">${esc(item.verification?.persistedCoverage ? tr('入库内容', 'Stored content') : tr('预览内容', 'Preview content'))}：${esc(tr(`文字 ${coverage.textBodies}/${coverage.items} · 富文本 ${coverage.richBodies}/${coverage.items} · 本地资源引用 ${coverage.managedResourceRefs}`, `Text ${coverage.textBodies}/${coverage.items} · Rich content ${coverage.richBodies}/${coverage.items} · Local resource references ${coverage.managedResourceRefs}`))}</p>` : '',
+          contentReview:()=>item.contentReview ? `<p class="research-prose"><strong>${tr('原文核对', 'Original-content check')} · ${item.contentReview.verdict === 'pass' ? tr('通过', 'Passed') : item.contentReview.verdict === 'fail' ? tr('需修正', 'Needs correction') : tr('证据不足', 'Insufficient evidence')}</strong><br>${esc(researchErrorMessage(item.contentReview.reason))}</p>` : '',
+          feedback:()=>this.feedback(item),
+        })}
       </article>`;
   }
   private renderCandidates() {

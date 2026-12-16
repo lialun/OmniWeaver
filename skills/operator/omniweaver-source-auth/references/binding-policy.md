@@ -13,6 +13,8 @@ Binding is owner-controlled installation data, not code-declared permission.
 - `secretPageOrigins[]`: exact origins allowed to receive secrets in page execution.
 - `maxSessionSeconds`: 60..1800, default 600.
 
+Changing only `externalOrigins` preserves existing credentials and account identity: these are display links, not secret destinations. Other authorization changes retain the host's existing preservation/clearing rules; never widen browser, network or credential targets merely to display a help link. Inspect the running `auth_connections_save` contract before updating existing installations.
+
 ## Credential targets
 
 Every declared output used by the binding needs a target:

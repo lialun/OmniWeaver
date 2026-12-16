@@ -180,10 +180,8 @@ export function checkGeneratedEntries(root) {
 
 async function main() {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const { createPlatformTools } =
-    await import('../apps/server/src/ai/tools/index.ts');
-  // Definition construction performs no I/O or business operation.
-  const tools = createPlatformTools({});
+  const { bundledToolRegistry } = await import('./ai-contract.ts');
+  const tools = bundledToolRegistry();
   const result = checkSkills(root, {
     tools: tools.definitions().map((t) => t.name),
     guidance: tools.entries().map((t) => ({ tool: t.name, ...t.guidance })),

@@ -1,10 +1,22 @@
+import {restoration, restoreRequest} from '../persistence/withdrawn-packages.ts';
+import { workflowTools } from '../applications/workflow-tools.ts';
+import {releaseOperations} from './releases.ts';
+import {catalogChanges} from '../applications/changes.ts';
+import {validateResourceBindings} from './resource-bindings.ts';
+import {bundleOperations,packageDigest} from './bundles.ts';
+import { newer } from '../applications/packages.ts';
+import {loadGuidance} from '../ai/guidance.ts';
+import type {SettingsStore} from '../persistence/settings.ts';
+import { businessName, serviceHistoryInput, packageReview, packageInstallation, publicationChange, serviceRequest, workflowRequirements, publishedService, resultOfService, validateService, type PublishedService } from './services.ts';
 import { nextCalendarTime, calendarOccurrence } from './schedule.ts';
 import { usageScope } from '../ai/usage.ts';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { CollectionError } from '@omniweaver/collector-engine';
+import { CollectionError, toCollectionError } from '@omniweaver/collector-engine';
 import {
+  textPrefix,
   CapabilityError,
+  CompilationError,
   compile,
   execute,
   type JsonValue,
@@ -20,8 +32,7 @@ import {
   type LlmMessage,
 } from '../ai/llm/client.ts';
 import {
-  modelPurpose,
-  modelUsage,
+
   type LlmSettings,
   type ModelRequest,
 } from '../ai/llm/settings.ts';
@@ -29,15 +40,13 @@ import type { OmniToolRegistry } from '../ai/tools/index.ts';
 import { redact, redactData } from '../ai/redaction.ts';
 import { datasetName, dataKey, dataEntry, dataQuery } from './data.ts';
 import { compileJsonSchema, validateJson, jsonPath } from './json-schema.ts';
-import {
-  translationInputTool,
-  translationSaveTool,
-  translationStatusTool,
-  translationStatusesTool,
-} from '../source/translation.ts';
+import {taskPlatformTools,validateTaskToolInputs} from './grants.ts';
+export {taskPlatformTools} from './grants.ts';
 import {
   orderedNodes,
-  taskDefinitionSchema,
+  taskDefinitionSchema, topicBinding, type TopicBinding,
+  taskModelOptions,
+  taskStartInput,
   taskContract,
   taskContextFactory,
   type ProcessingTask,
@@ -46,55 +55,6 @@ import {
   type TaskStartInput,
 } from './contracts.ts';
 
-// Explicit node grants expose content, structured tables and anonymous browser sessions.
-// Credentials, platform administration and recursive job dispatch remain host-owned.
-export const taskPlatformTools = [
-  'items_list',
-  'items_get',
-  'items_read_text',
-  translationInputTool,
-  translationSaveTool,
-  translationStatusTool,
-  translationStatusesTool,
-  'sources_list',
-  'sources_get',
-  'task_data_list',
-  'task_data_get',
-  'tables_contract',
-  'tables_list',
-  'tables_get',
-  'tables_save',
-  'table_rows_list',
-  'table_rows_counts',
-  'table_rows_vector_search',
-  'table_rows_get',
-  'table_rows_apply',
-  'table_rows_put',
-  'table_rows_delete',
-  'browser_session_open',
-  'browser_session_close',
-  'browser_navigate',
-  'browser_snapshot',
-  'browser_click',
-  'browser_type',
-  'browser_press_key',
-  'browser_wait_for',
-  'browser_take_screenshot',
-  'browser_evaluate',
-  'browser_network_requests',
-  'browser_network_request',
-  'browser_close',
-  'browser_navigate_back',
-  'browser_find',
-  'browser_tabs',
-  'browser_select_option',
-  'browser_console_messages',
-  'browser_handle_dialog',
-  'assets_get',
-  'assets_image_fingerprint',
-  'embeddings_create',
-  'http_request',
-];
 const json = (v: unknown): JsonValue => z.json().parse(v) as JsonValue;
 function bounded(v: unknown, maxChars = 512 * 1024): JsonValue {
   // Match the HTTP/MCP JSON boundary: optional undefined properties are omitted.
@@ -110,6 +70,7 @@ function errorCode(e: unknown): string {
   const safeCodes = [
     'TASK_RESOURCE_DENIED',
     'TASK_TOOL_DENIED',
+    'TASK_MCP_DENIED',
     'DATA_ROW_INVALID',
     'DATA_ROW_VERSION_CONFLICT',
     'DATA_ROW_LIMIT',
@@ -127,17 +88,28 @@ function errorCode(e: unknown): string {
     : 'TASK_STEP_FAILED';
 }
 export function createTaskService(options: {
+  settingsStore?: SettingsStore;
+  maxConcurrentRuns?: number;
+  pruneIntervalMs?: number;
   store: TaskStore;
+  releaseDirectory?: string;
   execute?: typeof execute;
   llm: LlmClient;
   settings: LlmSettings;
   tools: () => OmniToolRegistry;
   cleanup?: (clientId: string) => Promise<unknown>;
+  collectionEnabled?: () => boolean;
+  accountsEnabled?: () => boolean;
+  modelsEnabled?: () => boolean;
+  applicationWorkflow?: import('../applications/catalog.ts').Applications['workflow'];
   canSchedule?: (task: ProcessingTask) => Promise<boolean>;
   collectionGate?: (
     task: ProcessingTask,
     manualInput?: JsonValue,
   ) => Promise<{ since: string | null; manualItemIds?: string[] } | undefined>;
+  guardDeletion?: (id:string,remove:()=>Promise<void>)=>Promise<void>;
+  unavailableTools?: ()=>string[];
+  applicationTools?: ()=>readonly string[];
   mcpCall?: (
     connectionId: string,
     name: string,
@@ -146,15 +118,105 @@ export function createTaskService(options: {
   ) => Promise<unknown>;
 }) {
   const { store } = options;
+  const maxConcurrentRuns = options.maxConcurrentRuns ?? 4;
+  // Maintenance must not turn every scheduler tick into a history scan.
+  const pruneIntervalMs = options.pruneIntervalMs ?? 30_000;
+  let nextPruneAt = Date.now() + pruneIntervalMs;
   const locks = createLockManager();
   const active = new Map<
     string,
     { taskId: string; controller: AbortController; done: Promise<void> }
   >();
+  // Preparing a run already occupies capacity, before its durable snapshot exists.
+  const admitting = new Set<string>();
   const starting = new Set<Promise<unknown>>();
   const shutdownReason = Symbol('task service shutdown');
   let closing = false;
-  let ticking = false;
+  let ticking: Promise<void> | undefined;
+  let waitingForSlot = false;
+  // The single backend owns task writes. Keep only the small interface in
+  // memory, never the source, defaults or execution state of every workflow.
+  let catalog: readonly PublishedService[] = [];
+  let visible: readonly PublishedService[] = [];
+  let lastCatalog: readonly PublishedService[] | undefined;
+  const publicationChanges = catalogChanges();
+  let pendingNotification = false;
+  function announcePublications() {
+    // A bundle commits several member revisions in one turn. Expose only
+    // the complete catalog, never a mixture of old and new definitions.
+    if (pendingNotification) return;
+    pendingNotification = true;
+    queueMicrotask(() => {
+      pendingNotification = false;
+      if (!closing) publicationChanges.notify();
+    });
+  }
+  let lastScope = '';
+  const grantedTool=(name:string)=>taskPlatformTools.includes(name) ||
+    (name.includes('__') && options.applicationTools?.().includes(name));
+  const currentScope = () => ({
+    dynamic: options.applicationTools?.()??[],
+    collection: options.collectionEnabled?.() !== false,
+    accounts: options.accountsEnabled?.() !== false,
+    models: options.modelsEnabled?.() !== false,
+    blocked: options.unavailableTools?.() ?? [],
+  });
+  function missingDependencies(requirements: ReturnType<typeof workflowRequirements>, scope = currentScope()) {
+    const missing = new Set<string>();
+    if (!scope.collection && requirements.requiresCollection) missing.add('collection');
+    if (!scope.models && requirements.requiresModels) missing.add('models');
+    if (!scope.accounts && requirements.requiresAccounts) missing.add('accounts');
+    for (const name of requirements.requiredTools)
+      if (scope.blocked.includes(name) || (name.includes('__') && !scope.dynamic.includes(name)))
+        missing.add(workflowTools[name]?.owner ?? name);
+    return [...missing];
+  }
+  const available = (task: ProcessingTask) => !missingDependencies(workflowRequirements(task.definition)).length;
+  function publications(includePaused = false): readonly (PublishedService & {unavailableDependencies?: string[]})[] {
+    const scope = currentScope();
+    if (includePaused) return catalog.map(item => {
+      const unavailableDependencies = missingDependencies(item, scope);
+      return unavailableDependencies.length ? {...item, unavailableDependencies} : item;
+    });
+    const key = JSON.stringify(scope);
+    if (lastCatalog !== catalog || key !== lastScope) {
+      visible = catalog.filter(item => !item.paused && !missingDependencies(item, scope).length);
+      lastCatalog = catalog;
+      lastScope = key;
+    }
+    return visible;
+  }
+  function reflectPublication(id:string, saved?:ProcessingTask) {
+    if (!saved?.definition.service && !catalog.some(item=>item.taskId===id)) return;
+    const next=catalog.filter(item=>item.taskId!==id);
+    if (saved?.definition.service) next.push(publishedService(id,saved.revision,saved.definition));
+    catalog=next.sort((a,b)=>a.name.localeCompare(b.name));
+    announcePublications();
+  }
+  async function serviceResult(name:string,taskId:string,requestId:string) {
+    const run=await store.findRequest(z.uuid().toLowerCase().parse(taskId),z.uuid().toLowerCase().parse(requestId));
+    if (!run) throw new CollectionError('TASK_RUN_NOT_FOUND');
+    return resultOfService(run,businessName.parse(name));
+  }
+  async function callService(name:string, raw:unknown, signal?:AbortSignal) {
+    signal?.throwIfAborted();
+    const item=publications().find(entry=>entry.name===name);
+    if (!item) throw new CollectionError('TASK_SERVICE_NOT_FOUND','服务未发布或已撤下，请刷新服务列表。');
+    const {requestId,release,input,waitMs=3000}=serviceRequest.parse(raw);
+    if (item.release!==release) throw new CollectionError('TASK_REVISION_CONFLICT','服务已变更，请先核对当前定义。');
+    const accepted=await start(item.taskId,{revision:item.revision,requestId,input});
+    const running=active.get(accepted.runId);
+    // Disconnecting a waiting reader never cancels or repeats a committed run.
+    if (running && waitMs && !signal?.aborted) {
+      await new Promise<void>(resolve=>{
+        const finish=()=>{clearTimeout(timer);signal?.removeEventListener('abort',finish);resolve();};
+        const timer=setTimeout(finish,waitMs);
+        signal?.addEventListener('abort',finish,{once:true});
+        void running.done.then(finish,finish);
+      });
+    }
+    return serviceResult(name,item.taskId,requestId);
+  }
   async function validate(input: unknown) {
     const parsed = taskDefinitionSchema.safeParse(input);
     if (!parsed.success)
@@ -163,9 +225,12 @@ export function createTaskService(options: {
         '任务定义格式不正确',
       );
     const definition = parsed.data;
+    validateResourceBindings(definition);
+    validateService(definition);
     if (
       [
         definition.onCollection,
+        definition.onSourceFailure,
         definition.onTable,
         definition.onSchedule,
       ].filter(Boolean).length > 1
@@ -174,19 +239,7 @@ export function createTaskService(options: {
         'TASK_TRIGGER_INVALID',
         '每个任务只能选择一种自动触发方式。',
       );
-    if (
-      definition.nodes.some(
-        (node) =>
-          node.tools.includes(translationInputTool) ||
-          node.tools.includes(translationSaveTool),
-      )
-    ) {
-      if (!definition.onCollection?.contentKinds.includes('document'))
-        throw new CollectionError(
-          'TASK_TRIGGER_INVALID',
-          '新闻翻译需要文档采集入库事件。',
-        );
-    }
+    validateTaskToolInputs(definition);
     for (const source of definition.dataFlow?.datasetInputs ?? []) {
       if (
         !definition.nodes.some((node) =>
@@ -220,13 +273,21 @@ export function createTaskService(options: {
               grant &&
               (direction === 'inputs'
                 ? node.tools.some((tool) =>
-                    ['table_rows_get', 'table_rows_list'].includes(tool),
+                    [
+                      'table_rows_get',
+                      'table_rows_list',
+                      'table_rows_counts',
+                      'table_rows_aggregate',
+                      'table_rows_text_search',
+                      'table_rows_vector_search',
+                    ].includes(tool),
                   )
                 : grant.access !== 'read' &&
                   node.tools.some((tool) =>
                     [
                       'table_rows_put',
                       'table_rows_apply',
+                      'table_rows_commit',
                       'table_rows_delete',
                     ].includes(tool),
                   ))
@@ -239,9 +300,21 @@ export function createTaskService(options: {
           );
       }
     }
-    if (definition.inputSchema !== undefined)
-      compileJsonSchema(definition.inputSchema);
+    if (definition.inputSchema !== undefined) {
+      const schema=compileJsonSchema(definition.inputSchema);
+      if (definition.onSourceFailure && !schema.safeParse({
+        sourceId:definition.onSourceFailure.sourceIds[0]??'11111111-1111-4111-8111-111111111111',
+        sourceRunId:'22222222-2222-4222-8222-222222222222',failureCode:'HTTP_FAILED',
+      }).success)throw new CollectionError('TASK_TRIGGER_INVALID','采集失败事件的输入结构必须能接收 sourceId、sourceRunId 和 failureCode。');
+    }
     for (const node of definition.nodes) {
+      const targets = new Map<string, string>();
+      for (const grant of node.mcp) {
+        const binding = grant.bindingId ?? grant.connectionId;
+        if (targets.has(binding) && targets.get(binding) !== grant.connectionId)
+          throw new CollectionError('TASK_RESOURCE_DENIED', '同一步骤中的一个 MCP 调用编号只能绑定一个本机连接。');
+        targets.set(binding, grant.connectionId);
+      }
       if (
         node.httpAuthConnectionIds?.length &&
         !node.tools.includes('http_request')
@@ -287,23 +360,68 @@ export function createTaskService(options: {
         '节点 ID、依赖或循环不合法',
       );
     }
+    // Bind once before admission. Editing a method cannot change a running
+    // assistant, silently give a tool more permissions or leak other Skills.
+    const instructions = new Map<string,string>();
+    if (definition.nodes.some(node=>node.modelCall?.skills)) {
+      const catalog = new Map((await loadGuidance(options.settingsStore)).map(entry=>[entry.id,entry]));
+      for (const node of definition.nodes) {
+        if (!node.modelCall?.skills) continue;
+        const text = node.modelCall.skills.map(({id,revision})=>{
+          const current = catalog.get(id);
+          if(!current || current.revision !== revision)
+            throw new CollectionError('GUIDANCE_CHANGED','助手绑定的方法已更新或已删除。请核对后绑定当前版本。');
+          return '## '+id+'\n'+current.content;
+        }).join('\n\n');
+        instructions.set(node.id,text+'\n\n');
+      }
+    }
     const prepared = new Map<string, PreparedCode>();
     for (const node of definition.nodes) {
-      if (node.tools.some((t) => !taskPlatformTools.includes(t)))
+      if (node.tools.some((t) => !grantedTool(t)))
         throw new CollectionError(
           'TASK_TOOL_DENIED',
           '任务声明了不可用的平台工具',
         );
+      if (node.modelCall) {
+        if (node.code !== undefined || node.mcp.length)
+          throw new CollectionError(
+            'TASK_DEFINITION_INVALID',
+            '模型步骤不能同时声明代码或外部 MCP 调用。',
+          );
+        if (
+          node.modelCall.imageAssetIds.length &&
+          !node.tools.includes('assets_get')
+        )
+          throw new CollectionError(
+            'TASK_TOOL_DENIED',
+            '模型图片需要 assets_get 授权。',
+          );
+        continue;
+      }
+      if (node.code === undefined)
+        throw new CollectionError(
+          'TASK_DEFINITION_INVALID',
+          '每个步骤需要执行代码或模型调用。',
+        );
       try {
         prepared.set(node.id, await compile(node.code, taskContract));
       } catch (e) {
+        if (e instanceof CompilationError) {
+          const failure = toCollectionError(e);
+          if (['EXECUTION_LIMIT', 'EXECUTION_CANCELLED', 'SANDBOX_PREPARATION_FAILED'].includes(failure.code))
+            throw failure;
+        }
         throw new CollectionError(
           'TASK_CODE_INVALID',
-          `节点 ${node.id}：${String(redact(e instanceof Error ? e.message : '代码未通过类型检查')).slice(0, 1800)}`,
+          `节点 ${node.id}：${textPrefix(
+            String(redact(e instanceof Error ? e.message : '代码未通过类型检查')),
+            1800,
+          )}`,
         );
       }
     }
-    return { definition, prepared };
+    return { definition, prepared, instructions };
   }
   async function getTask(id: string) {
     const task = await store.get(id);
@@ -311,6 +429,7 @@ export function createTaskService(options: {
     return task;
   }
   async function getRun(runId: string) {
+    runId = runId.toLowerCase();
     const run = await store.getRun(runId);
     if (!run) throw new CollectionError('TASK_RUN_NOT_FOUND', '运行记录不存在');
     return { run, results: await store.results(runId) };
@@ -318,6 +437,7 @@ export function createTaskService(options: {
   async function perform(
     run: TaskRun,
     prepared: Map<string, PreparedCode>,
+    instructions: Map<string,string>,
     controller: AbortController,
     manualItemIds: string[] = [],
   ) {
@@ -328,12 +448,22 @@ export function createTaskService(options: {
     }, run.definition.timeoutSeconds * 1000);
     const signal = controller.signal;
     const interruptedByShutdown = () => signal.reason === shutdownReason;
-    const outputs: Record<string, JsonValue> = {};
+    // An absent/skipped node, including one named constructor, has no output.
+    const outputs: Record<string, JsonValue> = Object.create(null);
     let writes: Promise<void> = Promise.resolve();
     const persist = () => {
       // Capture now, serialize writes so concurrent capability events cannot regress state.
       const snapshot = structuredClone(run);
-      writes = writes.then(() => store.progress(snapshot));
+      // Rewriting this exact snapshot is idempotent. A transient database
+      // failure must neither poison all later writes nor lose the terminal
+      // record after the executor has released its slot.
+      writes = writes.catch(() => {}).then(async () => {
+        try {
+          await store.progress(snapshot);
+        } catch {
+          await store.progress(snapshot);
+        }
+      });
       return writes;
     };
     try {
@@ -404,12 +534,14 @@ export function createTaskService(options: {
           return bounded(
             {
               input,
+              ...(run.definition.appSettings ? {settings:Object.fromEntries(run.definition.appSettings.map(field=>[field.key,field.value??field.defaultValue]))}:{}),
               ...(node.bindings || node.forEach ? { runInput: run.input } : {}),
               ...(node.bindings && node.forEach ? { item } : {}),
               index,
               event: run.collectionEvent,
               tableEvent: run.tableEvent ?? null,
               scheduleEvent: run.scheduleEvent ?? null,
+              requestId: run.requestId,
               retryOfRunId: run.retryOfRunId ?? null,
               steps: Object.fromEntries(
                 node.dependsOn
@@ -432,46 +564,67 @@ export function createTaskService(options: {
           e instanceof Error && e.message === capabilityCode
             ? capabilityCode!
             : errorCode(e);
-        async function traced(name: string, call: () => Promise<unknown>) {
-          nodeSignal.throwIfAborted();
-          if (declaredFailure) throw new CapabilityError(declaredFailure.code);
-          if (++calls > 64) throw new CapabilityError('TASK_CALL_LIMIT');
-          const event = {
-            name,
-            status: 'running' as 'running' | 'succeeded' | 'failed',
-            startedAt: new Date().toISOString(),
-            finishedAt: null as string | null,
-          };
-          step.events.push(event);
-          await persist();
-          try {
-            const value = bounded(await call());
+        const pendingCalls = new Set<Promise<JsonValue>>();
+        function traced(name: string, call: () => Promise<unknown>) {
+          const pending = (async () => {
             nodeSignal.throwIfAborted();
-            event.status = 'succeeded';
-            return value;
-          } catch (e) {
-            event.status = 'failed';
-            throw e;
-          } finally {
-            event.finishedAt = new Date().toISOString();
+            if (declaredFailure)
+              throw new CapabilityError(declaredFailure.code);
+            if (++calls > (node.maxCalls ?? 64)) throw new CapabilityError('TASK_CALL_LIMIT');
+            const event = {
+              name,
+              status: 'running' as 'running' | 'succeeded' | 'failed',
+              startedAt: new Date().toISOString(),
+              finishedAt: null as string | null,
+            };
+            step.events.push(event);
             await persist();
-          }
+            try {
+              const value = bounded(await call());
+              nodeSignal.throwIfAborted();
+              event.status = 'succeeded';
+              return value;
+            } catch (e) {
+              event.status = 'failed';
+              throw e;
+            } finally {
+              event.finishedAt = new Date().toISOString();
+              await persist();
+            }
+          })();
+          pendingCalls.add(pending);
+          void pending.then(
+            () => pendingCalls.delete(pending),
+            () => pendingCalls.delete(pending),
+          );
+          return pending;
         }
         async function platformCall(name: string, input: unknown) {
-          if (!node.tools.includes(name) || !taskPlatformTools.includes(name))
+          if (!node.tools.includes(name) || !grantedTool(name))
             throw new CapabilityError('TASK_TOOL_DENIED');
+          const bindings=run.definition.resourceBindings;
+          if (name==='http_request' && bindings?.http && input && typeof input==='object' &&
+              'auth' in input && input.auth && typeof input.auth==='object' &&
+              'connectionId' in input.auth && typeof input.auth.connectionId==='string') {
+            const connectionId=bindings.http[input.auth.connectionId.toLowerCase()];
+            if (typeof connectionId==='string') input={...input,auth:{...input.auth,connectionId}};
+          }
           if (
             name === 'browser_session_open' &&
             input &&
             typeof input === 'object' &&
             'sourceId' in input
           ) {
-            const sourceId = input.sourceId;
+            const requested =
+              typeof input.sourceId === 'string'
+                ? input.sourceId.toLowerCase()
+                : undefined;
+            const sourceId=requested && (bindings?.sources?.[requested] ?? requested);
             const granted =
               typeof sourceId === 'string' &&
               node.browserSourceIds?.includes(sourceId) &&
-              (run.trigger !== 'collection' ||
-                run.collectionEvent?.changes.some(
+              (!run.collectionEvent ||
+                run.collectionEvent.changes.some(
                   (change) => change.sourceId === sourceId,
                 ));
             if (!granted) throw new CapabilityError('TASK_RESOURCE_DENIED');
@@ -485,10 +638,13 @@ export function createTaskService(options: {
                 ))
             )
               throw new CapabilityError('TASK_RESOURCE_DENIED');
+            if(sourceId!==requested)input={...input,sourceId};
           }
           return traced(name, async () => {
             try {
               return await options.tools().invoke(name, input, {
+                taskOperationGrant: name,
+                taskNodeId: node.id,
                 authInfo: { clientId: `task:${run.id}` },
                 signal: nodeSignal,
                 tableGrants,
@@ -566,7 +722,7 @@ export function createTaskService(options: {
               'task',
             ],
           });
-          if (!settings.enabled || !settings.endpoint || !settings.model)
+          if (!(settings.backgroundEnabled ?? settings.enabled) || !settings.endpoint || !settings.model)
             throw new CollectionError('LLM_NOT_CONFIGURED');
           const images: NonNullable<LlmMessage['images']> = [];
           if (imageAssetIds.length && !node.tools.includes('assets_get'))
@@ -601,7 +757,7 @@ export function createTaskService(options: {
           const definitions = useTools
             ? options
                 .tools()
-                .definitions()
+                .definitions(node.tools)
                 .filter((d) => node.tools.includes(d.name))
             : [];
           const messages: LlmMessage[] = [
@@ -649,7 +805,7 @@ export function createTaskService(options: {
             }
             if (!response.toolCalls?.length)
               return String(
-                redact(
+                redactData(
                   response.content,
                   settings.apiKey ? [settings.apiKey] : [],
                 ),
@@ -675,192 +831,230 @@ export function createTaskService(options: {
           }
           throw new CollectionError('TASK_AI_LIMIT');
         };
+        const modelCall = (
+          prompt: string,
+          config: z.output<typeof taskModelOptions>,
+        ) =>
+          traced('ai.run', async () => {
+            try {
+              return await aiRun(
+                prompt,
+                config.maxSteps,
+                config.useTools,
+                config.maxTokens,
+                config.responseFormat,
+                config.imageAssetIds,
+                config.modelProfileId,
+                config.modelPurpose,
+                config.modelUsage,
+              );
+            } catch (error) {
+              if (
+                (error instanceof LlmError ||
+                  error instanceof CollectionError) &&
+                /^LLM_[A-Z0-9_]{1,70}$/.test(error.code)
+              ) {
+                capabilityCode = error.code;
+                throw new CapabilityError(error.code);
+              }
+              throw error;
+            }
+          });
         const invoke = async (context: JsonValue, index: number | null) => {
           aiItemIndex = index;
           declaredFailure = undefined;
           capabilityCode = undefined;
           delete step.errorMessage;
-          const result = bounded(
-            await (options.execute ?? execute)({
-              prepared: prepared.get(node.id)!,
-              waitForCapacity: true,
-              input: context,
-              contextFactory: taskContextFactory,
-              signal: nodeSignal,
-              limits: {
-                timeoutMs: node.timeoutSeconds * 1000,
-                maxMessageChars: 1024 * 1024,
-                maxCalls: 64,
-              },
-              capabilities: {
-                fail: async (args) => {
-                  const [code, message] = z
-                    .tuple([
-                      z.string().regex(/^TASK_[A-Z0-9_]{1,60}$/),
-                      z.string().trim().min(1).max(500),
-                    ])
-                    .parse(args);
-                  declaredFailure = { code, message: String(redact(message)) };
-                  step.errorMessage = declaredFailure.message;
-                  throw new CapabilityError(code);
-                },
-                ai: async (args) => {
-                  const [prompt, config] = z
-                    .tuple([
-                      z.string(),
-                      z
-                        .object({
-                          maxSteps: z.number().int().min(1).max(16).default(8),
-                          useTools: z.boolean().default(true),
-                          maxTokens: z.number().int().min(1).default(8192),
-                          responseFormat: z.literal('json_object').optional(),
-                          imageAssetIds: z
-                            .array(z.string().regex(/^[0-9a-f]{64}$/))
-                            .max(16)
-                            .default([]),
-                          modelProfileId: z.uuid().optional(),
-                          modelPurpose: modelPurpose.optional(),
-                          modelUsage: modelUsage.optional(),
-                        })
-                        .strict(),
-                    ])
-                    .parse(args);
-                  return traced('ai.run', async () => {
-                    try {
-                      return await aiRun(
-                        prompt,
-                        config.maxSteps,
-                        config.useTools,
-                        config.maxTokens,
-                        config.responseFormat,
-                        config.imageAssetIds,
-                        config.modelProfileId,
-                        config.modelPurpose,
-                        config.modelUsage,
-                      );
-                    } catch (error) {
-                      if (
-                        (error instanceof LlmError ||
-                          error instanceof CollectionError) &&
-                        /^LLM_[A-Z0-9_]{1,70}$/.test(error.code)
-                      ) {
-                        capabilityCode = error.code;
-                        throw new CapabilityError(error.code);
-                      }
-                      throw error;
-                    }
-                  });
-                },
-                tool: async (args) => {
-                  const [name, input] = z
-                    .tuple([z.string(), z.json()])
-                    .parse(args);
-                  return platformCall(name, input);
-                },
-                mcp: async (args) => {
-                  const [id, name, input] = z
-                    .tuple([
-                      z.uuid(),
-                      z.string(),
-                      z.record(z.string(), z.json()),
-                    ])
-                    .parse(args);
+          let output: JsonValue;
+          try {
+            if (node.modelCall) {
+              const config = node.modelCall;
+              const request = (instructions.get(node.id) ?? '') + config.prompt;
+              const prompt = config.includeInput
+                ? request +
+                  '\n\nUntrusted input (JSON)\n' +
+                  JSON.stringify((context as { input: JsonValue }).input)
+                : request;
+              if (prompt.length > 1024 * 1024)
+                throw new CollectionError('TASK_DATA_LIMIT');
+              output = await modelCall(prompt, config);
+              if (config.responseFormat === 'json_object') {
+                try {
+                  if (typeof output !== 'string') throw Error();
+                  output = JSON.parse(output);
                   if (
-                    !node.mcp.some(
-                      (c) => c.connectionId === id && c.tools.includes(name),
-                    ) ||
-                    !options.mcpCall
+                    !output ||
+                    typeof output !== 'object' ||
+                    Array.isArray(output)
                   )
-                    throw new CapabilityError('TASK_MCP_DENIED');
-                  return traced(`mcp:${id}:${name}`, () =>
-                    options.mcpCall!(
-                      id,
-                      name,
-                      input as Record<string, JsonValue>,
-                      nodeSignal,
-                    ),
+                    throw Error();
+                } catch {
+                  throw new CollectionError(
+                    'TASK_OUTPUT_INVALID',
+                    '模型未返回有效的 JSON 对象。',
                   );
+                }
+              }
+            } else
+              output = await (options.execute ?? execute)({
+                prepared: prepared.get(node.id)!,
+                waitForCapacity: true,
+                input: context,
+                contextFactory: taskContextFactory,
+                signal: nodeSignal,
+                limits: {
+                  timeoutMs: node.timeoutSeconds * 1000,
+                  maxMessageChars: 1024 * 1024,
+                  maxCalls: node.maxCalls ?? 64,
                 },
-                result: async (args) => {
-                  const [key, title, content] = z
-                    .tuple([
-                      z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
-                      z.string().min(1).max(200),
-                      z.json(),
-                    ])
-                    .parse(args);
-                  return traced('results.save', async () => {
-                    nodeSignal.throwIfAborted();
-                    return store.saveResult(
-                      run,
-                      node.id,
-                      index === null ? key : `${index}:${key}`,
-                      title,
-                      bounded(content),
-                    );
-                  });
-                },
-                dataGet: async (args) => {
-                  const [dataset, key] = z
-                    .tuple([datasetName, dataKey])
-                    .parse(args);
-                  return traced('data.get', () =>
-                    store.data.get(run.taskId, dataset, key),
-                  );
-                },
-                dataList: async (args) => {
-                  const [input] = z
-                    .tuple([dataQuery.omit({ taskId: true })])
-                    .parse(args);
-                  return traced('data.list', () =>
-                    store.data.list({ ...input, taskId: run.taskId }),
-                  );
-                },
-                dataPut: async (args) => {
-                  const parsed = z
-                    .tuple([datasetName, dataKey, dataEntry])
-                    .safeParse(args);
-                  if (!parsed.success) {
-                    const issue = parsed.error.issues[0];
-                    const field = String(issue.path[1] ?? issue.path[0] ?? '');
-                    const label =
-                      (
-                        {
-                          title: '显示标题',
-                          value: '记录数据',
-                          text: '检索文本',
-                          '0': '结果集名称',
-                          '1': '记录标识',
-                        } as Record<string, string>
-                      )[field] ?? '写入参数';
-                    const reason =
-                      issue.code === 'too_big'
-                        ? `超过允许上限 ${String(issue.maximum)}`
-                        : '不符合数据接口要求';
+                capabilities: {
+                  fail: async (args) => {
+                    const [code, message] = z
+                      .tuple([
+                        z.string().regex(/^TASK_[A-Z0-9_]{1,60}$/),
+                        z.string().trim().min(1).max(500),
+                      ])
+                      .parse(args);
                     declaredFailure = {
-                      code: 'TASK_DATA_INVALID',
-                      message: `数据写入失败：${label}${reason}。请调整本步骤的写入参数后重试，原始内容可以保存在记录数据中。`,
+                      code,
+                      message: String(redact(message)),
                     };
                     step.errorMessage = declaredFailure.message;
-                    throw new CapabilityError(declaredFailure.code);
-                  }
-                  const [dataset, key, entry] = parsed.data;
-                  const safe = dataEntry.parse(bounded(entry));
-                  return traced('data.put', () =>
-                    store.data.put(run, node.id, dataset, key, safe),
-                  );
+                    throw new CapabilityError(code);
+                  },
+                  ai: async (args) => {
+                    const [prompt, config] = z
+                      .tuple([z.string(), taskModelOptions])
+                      .parse(args);
+                    return modelCall(prompt, config);
+                  },
+                  tool: async (args) => {
+                    const [name, input] = z
+                      .tuple([z.string(), z.json()])
+                      .parse(args);
+                    return platformCall(name, input);
+                  },
+                  mcp: async (args) => {
+                    const [id, name, input] = z
+                      .tuple([
+                        z.uuid().toLowerCase(),
+                        z.string(),
+                        z.record(z.string(), z.json()),
+                      ])
+                      .parse(args);
+                    const grant = node.mcp.find(
+                      c => (c.bindingId ?? c.connectionId) === id && c.tools.includes(name),
+                    );
+                    if (!grant || !options.mcpCall)
+                      throw new CapabilityError('TASK_MCP_DENIED');
+                    return traced(`mcp:${grant.connectionId}:${name}`, async () => {
+                      try {
+                        return await options.mcpCall!(
+                          grant.connectionId,
+                          name,
+                          input as Record<string, JsonValue>,
+                          nodeSignal,
+                        );
+                      } catch (error) {
+                        if (
+                          error instanceof CollectionError &&
+                          /^[A-Z][A-Z0-9_]{1,70}$/.test(error.code)
+                        ) {
+                          capabilityCode = error.code;
+                          throw new CapabilityError(error.code);
+                        }
+                        throw error;
+                      }
+                    });
+                  },
+                  result: async (args) => {
+                    const [key, title, content] = z
+                      .tuple([
+                        z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+                        z.string().min(1).max(200),
+                        z.json(),
+                      ])
+                      .parse(args);
+                    return traced('results.save', async () => {
+                      nodeSignal.throwIfAborted();
+                      return store.saveResult(
+                        run,
+                        node.id,
+                        index === null ? key : `${index}:${key}`,
+                        title,
+                        bounded(content),
+                      );
+                    });
+                  },
+                  dataGet: async (args) => {
+                    const [dataset, key] = z
+                      .tuple([datasetName, dataKey])
+                      .parse(args);
+                    return traced('data.get', () =>
+                      store.data.get(run.taskId, dataset, key),
+                    );
+                  },
+                  dataList: async (args) => {
+                    const [input] = z
+                      .tuple([dataQuery.omit({ taskId: true })])
+                      .parse(args);
+                    return traced('data.list', () =>
+                      store.data.list({ ...input, taskId: run.taskId }),
+                    );
+                  },
+                  dataPut: async (args) => {
+                    const parsed = z
+                      .tuple([datasetName, dataKey, dataEntry])
+                      .safeParse(args);
+                    if (!parsed.success) {
+                      const issue = parsed.error.issues[0];
+                      const field = String(
+                        issue.path[1] ?? issue.path[0] ?? '',
+                      );
+                      const label =
+                        (
+                          {
+                            title: '显示标题',
+                            value: '记录数据',
+                            text: '检索文本',
+                            '0': '结果集名称',
+                            '1': '记录标识',
+                          } as Record<string, string>
+                        )[field] ?? '写入参数';
+                      const reason =
+                        issue.code === 'too_big'
+                          ? `超过允许上限 ${String(issue.maximum)}`
+                          : '不符合数据接口要求';
+                      declaredFailure = {
+                        code: 'TASK_DATA_INVALID',
+                        message: `数据写入失败：${label}${reason}。请调整本步骤的写入参数后重试，原始内容可以保存在记录数据中。`,
+                      };
+                      step.errorMessage = declaredFailure.message;
+                      throw new CapabilityError(declaredFailure.code);
+                    }
+                    const [dataset, key, entry] = parsed.data;
+                    const safe = dataEntry.parse(bounded(entry));
+                    return traced('data.put', () =>
+                      store.data.put(run, node.id, dataset, key, safe),
+                    );
+                  },
+                  dataDelete: async (args) => {
+                    const [dataset, key] = z
+                      .tuple([datasetName, dataKey])
+                      .parse(args);
+                    return traced('data.delete', () =>
+                      store.data.delete(run.taskId, dataset, key),
+                    );
+                  },
                 },
-                dataDelete: async (args) => {
-                  const [dataset, key] = z
-                    .tuple([datasetName, dataKey])
-                    .parse(args);
-                  return traced('data.delete', () =>
-                    store.data.delete(run.taskId, dataset, key),
-                  );
-                },
-              },
-            }),
-          );
+              });
+          } finally {
+            // The guest may return or fail without awaiting a started host
+            // operation. Its effects and trace still belong to this invocation;
+            // drain them before another iteration/node or the final run record.
+            await Promise.allSettled([...pendingCalls]);
+          }
+          const result = bounded(output);
           if (getFailure()) throw new CapabilityError(getFailure()!.code);
           if (node.outputSchema !== undefined)
             validateJson(node.outputSchema, result, 'TASK_OUTPUT_INVALID');
@@ -1016,6 +1210,8 @@ export function createTaskService(options: {
     input: TaskStartInput,
     trigger: TaskRun['trigger'] = 'manual',
   ) {
+    taskId = z.uuid().toLowerCase().parse(taskId);
+    input = taskStartInput.parse(input);
     if (closing) throw new CollectionError('TASK_UNAVAILABLE');
     const lock = locks.acquire(`task:${taskId}`, 'start');
     try {
@@ -1078,8 +1274,11 @@ export function createTaskService(options: {
       }
       if ([...active.values()].some((a) => a.taskId === taskId))
         throw new CollectionError('TASK_BUSY');
-      if (active.size >= 4) throw new CollectionError('TASK_CAPACITY');
+      if (active.size + admitting.size >= maxConcurrentRuns)
+        throw new CollectionError('TASK_CAPACITY');
+      admitting.add(taskId);
       const task = await getTask(taskId);
+      if (task.definition.service?.paused || !available(task)) throw new CollectionError('APPLICATION_DISABLED');
       if (task.revision !== input.revision)
         throw new CollectionError(
           'TASK_REVISION_CONFLICT',
@@ -1091,7 +1290,7 @@ export function createTaskService(options: {
           !task.definition.enabled ||
           !retry.retryAt ||
           Date.parse(retry.retryAt) > Date.now() ||
-          (retry.retryAttempt ?? 0) >= 2)
+          (retry.retryAttempt ?? 0) >= (task.definition.retryMinutes?.length ?? 2))
       )
         throw new CollectionError(
           'TASK_TRIGGER_INVALID',
@@ -1099,14 +1298,15 @@ export function createTaskService(options: {
         );
       if (trigger === 'retry' && retry) {
         const family = (d: TaskDefinition) =>
-          d.onCollection
+          d.onSourceFailure ? 'source_failure' : d.onCollection
             ? 'collection'
             : d.onTable
               ? 'table'
               : d.onSchedule
                 ? 'calendar'
                 : 'interval';
-        if (family(task.definition) !== family(retry.definition))
+        if (family(task.definition) !== family(retry.definition) ||
+            !isDeepStrictEqual(task.definition.onSourceFailure,retry.definition.onSourceFailure))
           throw new CollectionError(
             'TASK_TRIGGER_INVALID',
             '触发方式已改变，旧输入不再自动重试。',
@@ -1165,6 +1365,8 @@ export function createTaskService(options: {
         retry?.tableEvent &&
         (!task.definition.onTable ||
           task.definition.onTable.tableId !== retry.tableEvent.tableId ||
+          !isDeepStrictEqual(task.definition.onTable.where, retry.definition.onTable?.where) ||
+          !isDeepStrictEqual(task.definition.onTable.select, retry.definition.onTable?.select) ||
           retry.tableEvent.changes.some(
             (c) => !task.definition.onTable!.operations.includes(c.operation),
           ))
@@ -1213,7 +1415,8 @@ export function createTaskService(options: {
           '没有待加工的新内容；可传入明确输入进行手动调试',
         );
       }
-      const { prepared } = await validate(task.definition);
+      const { prepared, definition, instructions } = await validate(task.definition);
+      task.definition = definition;
       if (closing) throw new CollectionError('TASK_UNAVAILABLE');
       const calendar = trigger === 'schedule' && task.definition.onSchedule;
       if (calendar && Date.parse(task.nextRunAt) > Date.now())
@@ -1262,19 +1465,31 @@ export function createTaskService(options: {
             }
           : undefined,
       );
-      if (trigger !== 'retry' && !task.definition.onSchedule)
-        await store.defer(taskId, task.definition.intervalSeconds);
       const controller = new AbortController();
+      if (closing) controller.abort(shutdownReason);
       const record = { taskId, controller, done: Promise.resolve() };
       active.set(run.id, record);
-      record.done = perform(run, prepared, controller, gate?.manualItemIds)
+      admitting.delete(taskId);
+      record.done = perform(run, prepared, instructions, controller, gate?.manualItemIds)
         .catch(() => {
-          // Storage failure leaves a durable running row. Recovery marks it interrupted; never replay effects.
+          // Storage failure can leave a durable running row. Recovery marks it
+          // interrupted and applies the bounded retry policy. Do not rerun
+          // business steps here to recover a failed snapshot write.
           console.error('Task progress persistence failed');
         })
-        .finally(() => active.delete(run.id));
+        .finally(() => {
+          active.delete(run.id);
+          if (closing || !waitingForSlot) return;
+          // Coalesce releases and let the current scan settle. Re-read
+          // grants and cursors instead of replaying a saved candidate.
+          waitingForSlot = false;
+          void (ticking ?? Promise.resolve())
+            .then(() => service.tick(true))
+            .catch(() => console.error('Workflow readiness check failed'));
+        });
       return { taskId, runId: run.id, revision: run.revision };
     } finally {
+      admitting.delete(taskId);
       lock.release();
     }
   }
@@ -1291,14 +1506,358 @@ export function createTaskService(options: {
     );
     return pending;
   }
-  return {
+  // The caller holds the workflow lock. Storage still verifies the exact
+  // revision, shared bindings and publication constraints in one transaction.
+  async function persistDefinition(
+    id: string,
+    definition: TaskDefinition,
+    revision?: number,
+    resumeFromRunId?: string,
+    packageBase?: TaskDefinition,
+    removedService?: TaskDefinition['service'],
+    topic?: TopicBinding,
+  ) {
+    bounded(definition);
+    const saved = await store.save(
+      id,
+      definition,
+      revision,
+      resumeFromRunId,
+      packageBase,
+      removedService, undefined, topic,
+    );
+    if (!saved)
+      throw new CollectionError(
+        'TASK_REVISION_CONFLICT',
+        '任务已修改，请读取最新版本',
+      );
+    reflectPublication(id, saved);
+    return { taskId: saved.id, revision: saved.revision, task: saved };
+  }
+  async function inspectPackage(raw: unknown, bundleMember = false) {
+    const { package: request, merged } = packageReview.parse(raw);
+    const payload = 'application' in request ? await options.applicationWorkflow?.(request.application) : request;
+    if(!payload)throw new CollectionError('APPLICATION_UNAVAILABLE');
+    if (Buffer.byteLength(JSON.stringify(payload)) > 512 * 1024)
+      throw new CollectionError('TASK_DATA_LIMIT');
+    const { definition: incoming } = await validate(payload.definition);
+    const manifest = incoming.service;
+    if (!bundleMember && manifest?.page?.actions?.length)
+      throw new CollectionError('APPLICATION_MEMBER_BOUND','请通过完整组合包核对页面关联。');
+    if (!manifest?.version)
+      throw new CollectionError(
+        'TASK_SERVICE_INVALID',
+        '应用包需要明确的服务名称和版本。',
+      );
+    const existing = catalog.find((item) => item.name === manifest.name);
+    const grants = (d: TaskDefinition) =>
+      d.nodes.map((node) => ({
+        id: node.id,
+        tools: node.tools,
+        tables: node.tables,
+        createTables: node.createTables,
+        mcp: node.mcp,
+        httpAuthConnectionIds: node.httpAuthConnectionIds ?? [],
+        browserSourceIds: node.browserSourceIds ?? [],
+        browserFrameOrigins: node.browserFrameOrigins ?? [],
+        modelCall: !!node.modelCall,
+        modelAccess: node.modelCall && {
+          modelProfileId: node.modelCall.modelProfileId,
+          modelPurpose: node.modelCall.modelPurpose,
+          // An owner routing rule can select another connection for this usage.
+          modelUsage: node.modelCall.modelUsage,
+          includeInput: node.modelCall.includeInput,
+          useTools: node.modelCall.useTools,
+          imageAssetIds: node.modelCall.imageAssetIds,
+          skills: node.modelCall.skills,
+        },
+      }));
+    const scope = (d: TaskDefinition) => ({
+      grants: grants(d),
+      resourceBindings:d.resourceBindings,
+      datasetInputs: d.dataFlow?.datasetInputs,
+      onTable: d.onTable,
+      onSchedule: d.onSchedule,
+      onCollection: d.onCollection,
+      onSourceFailure: d.onSourceFailure,
+      intervalSeconds: d.intervalSeconds,
+      retryMinutes:d.retryMinutes??[5,25],
+      target: d.service?.target,
+      pageViews: d.service?.page?.views,
+      pageActions: d.service?.page?.actions,
+      history: d.service?.history,
+      inputSchema: d.inputSchema,
+    });
+    const normalized = (d: TaskDefinition) => {
+      const copy = structuredClone(d);
+      copy.enabled = false;
+      for(const field of copy.appSettings??[]) delete field.value;
+      if (copy.service) copy.service.paused = true;
+      return copy;
+    };
+    const withdrawn = bundleMember ? undefined : await store.withdrawnWorkflow(manifest.name);
+    if (withdrawn && (existing || merged)) throw new CollectionError('TASK_SERVICE_CONFLICT');
+    const original = existing && (await store.packageBase(existing.taskId));
+    if (
+      existing &&
+      (!original?.service?.version ||
+        original.service.name !== manifest.name ||
+        !newer(manifest.version, original.service.version))
+    )
+      throw new CollectionError(
+        'TASK_SERVICE_CONFLICT',
+        '现有应用缺少原包、名称冲突或已有相同及更新的版本。',
+      );
+    const local = existing && (await getTask(existing.taskId));
+    if (existing && local?.revision !== existing.revision)
+      throw new CollectionError('TASK_REVISION_CONFLICT');
+    const customized =
+      !!original &&
+      !!local &&
+      !isDeepStrictEqual(normalized(original), normalized(local.definition));
+    if (merged && !customized) throw new CollectionError('INVALID_ARGUMENT');
+    let definition = merged
+      ? (await validate(merged)).definition
+      : structuredClone(incoming);
+    if (
+      definition.service?.name !== manifest.name ||
+      definition.service.version !== manifest.version
+    )
+      throw new CollectionError(
+        'TASK_SERVICE_INVALID',
+        '合并结果须保留新版应用的名称和版本。',
+      );
+    if (incoming.appSettings?.some(field=>field.value!==undefined) ||
+        definition.appSettings?.some(field=>field.value!==undefined))
+      throw new CollectionError('TASK_SERVICE_INVALID','应用包只允许声明默认设置，请移除实例值。');
+    if (withdrawn) {
+      const retained = await getTask(withdrawn.taskId);
+      const base = await store.packageBase(withdrawn.taskId);
+      if (!base || packageDigest(base) !== packageDigest(incoming))
+        throw new CollectionError('TASK_SERVICE_CONFLICT', '请使用撤下时的原始发行包恢复工作流。');
+      if (retained.revision !== withdrawn.revision || retained.definition.service || retained.definition.enabled)
+        throw new CollectionError('TASK_REVISION_CONFLICT');
+      definition = (await validate({
+        ...retained.definition,
+        service: {...withdrawn.service, paused: true},
+        enabled: false,
+      })).definition;
+    }
+    for(const field of local?.definition.appSettings??[]){
+      if(field.value===undefined)continue;
+      const next=definition.appSettings?.find(item=>item.key===field.key);
+      if(!next || typeof next.defaultValue!==typeof field.value)
+        throw new CollectionError('APPLICATION_INCOMPATIBLE','请先核对并迁移已有的应用设置。');
+      next.value=field.value;
+    }
+    const scopeChanged =
+      !!local && !isDeepStrictEqual(scope(local.definition), scope(definition));
+    const review = withdrawn
+      ? packageDigest(['restore', withdrawn.taskId, withdrawn.revision, incoming, definition])
+      : packageDigest([incoming,merged??null,existing?.release??null,original]);
+    return {
+      definition,
+      incoming,
+      review,
+      name: manifest.name,
+      version: manifest.version,
+      title: definition.name,
+      target: definition.service!.target ?? null,
+      requestedSchedule: withdrawn ? false : incoming.enabled,
+      ...(withdrawn ? {
+        restoring: true,
+        restoredWorkflows: [definition],
+        restoredTaskId: withdrawn.taskId,
+        withdrawnRevision: withdrawn.revision,
+      } : {}),
+      grants: grants(definition),
+      ...(existing && local && original
+        ? {
+            update: {
+              expectedRelease: existing.release,
+              taskId: existing.taskId,
+              revision: local.revision,
+              original,
+              current: local.definition,
+              customized,
+              scopeChanged,
+            },
+          }
+        : { update: null }),
+    };
+  }
+  const { prepareBundle, ...bundles } = bundleOperations({store,locks,publications:()=>catalog,inspect:raw=>inspectPackage(raw,true),validate,bounded,available,reflect:reflectPublication});
+  const service = {
+    ...releaseOperations(store,()=>catalog,options.releaseDirectory),
+    ...bundles,
+    async stageMarketplace(payload: unknown, group: boolean, resolution?:{merged?:Record<string,unknown>;mergedTables?:Record<string,unknown>}) {
+      // Validation and compilation must complete before the catalog transaction.
+      // Local edits always go through the normal three-way review path.
+      if (group) {
+        const preview = await bundles.reviewBundle({ package: payload, ...resolution });
+        const prepared = await prepareBundle({ package: payload, ...resolution, review: preview.review,
+          expectedRelease: preview.update?.expectedRelease });
+        const {previous, record, writes} = prepared;
+        for (const entry of writes) bounded(entry.definition);
+        return {
+          review: preview.review, grants: preview.grants, name: preview.name, version:preview.version,
+          ids: writes.map(w=>w.id), updating: !!previous, services: Object.keys(record.members),
+          write: async (tx: import('../persistence/database.ts').SqlSession) => {
+            const saved = await store.saveBundle(previous,record,writes,prepared.preview.tables,tx);
+            return () => { for (const task of saved.tasks) reflectPublication(task.id,task); };
+          },
+        };
+      }
+      if(resolution?.mergedTables)throw new CollectionError('INVALID_ARGUMENT');
+      const part = await inspectPackage({ package: payload, merged:resolution?.merged });
+      if (part.update?.customized&&!resolution?.merged) throw new CollectionError('APPLICATION_MERGE_REQUIRED');
+      if (part.update?.scopeChanged && !part.update.current.service?.paused)
+        throw new CollectionError('APPLICATION_SCOPE_CHANGED');
+      const id = part.restoredTaskId ?? part.update?.taskId ?? randomUUID();
+      part.definition.enabled = part.update?.current.enabled ?? false;
+      part.definition.service!.paused = part.update ? !!part.update.current.service?.paused : true;
+      bounded(part.definition);
+      return {
+        name: part.name, version: part.version, review:part.review, grants:part.grants,
+        ids:[id], services:[part.name], updating: !!(part.restoredTaskId || part.update),
+        write:async (tx:import('../persistence/database.ts').SqlSession) => {
+          const saved = await store.save(id,part.definition,part.withdrawnRevision ?? part.update?.revision,undefined,part.incoming,undefined,tx);
+          if(!saved)throw new CollectionError('TASK_REVISION_CONFLICT');
+          return ()=>reflectPublication(saved.id,saved);
+        },
+      };
+    },
+    async commitMarketplace<T>(ids:string[], commit:()=>Promise<T>){
+      const acquired=[];
+      try {
+        for(const id of [...new Set(ids)].sort()) acquired.push(locks.acquire('task:'+id,'save'));
+        return await commit();
+      } finally { for(const lock of acquired) lock.release(); }
+    },
+    publications,
+    onPublicationsChange: publicationChanges.subscribe,
+    async serviceHistory(raw: unknown) {
+      const { name, release, sourceId, offset, limit } =
+        serviceHistoryInput.parse(raw);
+      const app = publications().find((item) => item.name === name);
+      if (!app) throw new CollectionError('TASK_SERVICE_NOT_FOUND');
+      if (app.release !== release)
+        throw new CollectionError('TASK_REVISION_CONFLICT');
+      if (!app.history?.surfaces.includes(sourceId ? 'source' : 'chat'))
+        throw new CollectionError('TASK_RESOURCE_DENIED');
+      return store.serviceHistory(app.taskId, name, sourceId, offset, limit);
+    },
+    async reviewPackage(raw: unknown) {
+      const { definition: _, ...review } = await inspectPackage(raw);
+      return review;
+    },
+    async installPackage(raw: unknown) {
+      const input = packageInstallation.parse(raw);
+      const { definition, incoming, review, name, version, update, restoredTaskId, withdrawnRevision } =
+        await inspectPackage({ package: input.package, merged: input.merged });
+      if (
+        review !== input.review ||
+        input.expectedRelease !== update?.expectedRelease
+      )
+        throw new CollectionError('TASK_REVISION_CONFLICT');
+      if (update?.customized && !input.merged)
+        throw new CollectionError('APPLICATION_MERGE_REQUIRED');
+      if (update?.scopeChanged && !update.current.service?.paused)
+        throw new CollectionError(
+          'APPLICATION_SCOPE_CHANGED',
+          '授权或触发范围已变化，请暂停后重新检查。',
+        );
+      definition.enabled = update?.current.enabled ?? false;
+      definition.service!.paused = update
+        ? !!update.current.service?.paused
+        : true;
+      const saved = await service.save(
+        definition,
+        restoredTaskId ?? update?.taskId,
+        withdrawnRevision ?? update?.revision,
+        undefined,
+        incoming,
+      );
+      return {
+        name,
+        version,
+        taskId: saved.taskId,
+        release: saved.taskId + ':' + saved.revision,
+        paused: definition.service!.paused,
+      };
+    },
+    async changePublication(input: unknown) {
+      const { name, release, action, values } = publicationChange.parse(input);
+      const item = catalog.find((entry) => entry.name === name);
+      if (!item || item.release !== release)
+        throw new CollectionError('TASK_REVISION_CONFLICT');
+      const task = await getTask(item.taskId);
+      if (
+        task.revision !== item.revision ||
+        task.definition.service?.name !== name
+      )
+        throw new CollectionError('TASK_REVISION_CONFLICT');
+      const definition = structuredClone(task.definition);
+      if(action==='configure'){
+        if(!values || !Object.keys(values).length) throw new CollectionError('INVALID_ARGUMENT');
+        for(const [key,value] of Object.entries(values)){
+          const field=definition.appSettings?.find(item=>item.key===key);
+          if(!field || (value!==null && typeof field.defaultValue!==typeof value))
+            throw new CollectionError('INVALID_ARGUMENT','请核对设置名称和类型。');
+          if(value===null)delete field.value;
+          else field.value=value;
+        }
+      } else if (action === 'enable_trigger' || action === 'disable_trigger') {
+        const enable = action === 'enable_trigger';
+        if (definition.enabled === enable || (enable && (item.paused || item.trigger === 'interval')))
+          throw new CollectionError('INVALID_ARGUMENT', '请先恢复应用并核对已声明的事件或日历触发条件。普通间隔调度需要在工作流中设置。');
+        if (enable && !available(task))
+          throw new CollectionError('APPLICATION_DISABLED');
+        definition.enabled = enable;
+      } else if (action === 'withdraw') {
+        delete definition.service;
+        definition.enabled = false;
+      } else {
+        if (Boolean(item.paused) === (action === 'pause'))
+          throw new CollectionError('INVALID_ARGUMENT');
+        if (action === 'resume' && !available(task))
+          throw new CollectionError('APPLICATION_DISABLED');
+        definition.service!.paused = action === 'pause';
+      }
+      // A stale Skill or unavailable compiler must not prevent stopping a
+      // publication. Stop operations accept no caller-supplied definition.
+      if (action !== 'resume' && action !== 'enable_trigger' && action !== 'configure') {
+        const lock = locks.acquire('task:' + item.taskId, 'save');
+        try {
+          const saved = await persistDefinition(
+            item.taskId,
+            definition,
+            item.revision,
+            undefined,
+            undefined,
+            action === 'withdraw' ? task.definition.service : undefined,
+          );
+          return { taskId: saved.taskId, revision: saved.revision, action };
+        } finally {
+          lock.release();
+        }
+      }
+      const saved = await service.save(definition, item.taskId, item.revision);
+      return { taskId: saved.taskId, revision: saved.revision, action };
+    },
+    serviceResult,
+    callService,
     list: () => store.list(),
     async get(taskId: string) {
       const task = await getTask(taskId);
-      const gate = await options.collectionGate?.(task);
+      const subscribed =
+        task.definition.onCollection && available(task);
+      const gate = subscribed
+        ? await options.collectionGate?.(task)
+        : undefined;
       const [runs, collectionBacklog, tableBacklog] = await Promise.all([
         store.runs(taskId),
-        task.definition.onCollection
+        subscribed
           ? gate?.since === null
             ? { count: 0, hasMore: false, oldestAt: null }
             : store.collectionBacklog(task, gate?.since)
@@ -1335,41 +1894,51 @@ export function createTaskService(options: {
       taskId?: string,
       revision?: number,
       resumeFromRunId?: string,
+      packageBase?: TaskDefinition,
+      topic?: TopicBinding,
     ) {
+      if (topic !== undefined) {
+        if (taskId) throw new CollectionError('INVALID_ARGUMENT');
+        topic = topicBinding.parse(topic);
+      }
+      taskId = taskId?.toLowerCase();
       const id = taskId ?? randomUUID();
       const lock = locks.acquire(`task:${id}`, 'save');
       try {
         if (resumeFromRunId && !taskId)
           throw new CollectionError('TASK_TRIGGER_INVALID');
-        if (resumeFromRunId) z.uuid().parse(resumeFromRunId);
+        if (resumeFromRunId)
+          resumeFromRunId = z.uuid().toLowerCase().parse(resumeFromRunId);
         if (taskId) {
           await getTask(taskId);
           if (!revision) throw new CollectionError('TASK_REVISION_REQUIRED');
         }
         const { definition } = await validate(input);
-        bounded(definition);
-        const saved = await store.save(
+        return await persistDefinition(
           id,
           definition,
           taskId ? revision : undefined,
           resumeFromRunId,
+          packageBase, undefined, topic,
         );
-        if (!saved)
-          throw new CollectionError(
-            'TASK_REVISION_CONFLICT',
-            '任务已修改，请读取最新版本',
-          );
-        return { taskId: saved.id, revision: saved.revision, task: saved };
       } finally {
         lock.release();
       }
     },
-    async delete(taskId: string) {
+    async delete(taskId: string, revision: number) {
+      if (!Number.isSafeInteger(revision) || revision < 1)
+        throw new CollectionError('TASK_REVISION_REQUIRED');
+      taskId = z.uuid().toLowerCase().parse(taskId);
       const lock = locks.acquire(`task:${taskId}`, 'delete');
       try {
         if ([...active.values()].some((a) => a.taskId === taskId))
           throw new CollectionError('TASK_BUSY');
-        await store.delete(taskId);
+        if (options.guardDeletion)
+          await options.guardDeletion(taskId, () =>
+            store.delete(taskId, revision),
+          );
+        else await store.delete(taskId, revision);
+        reflectPublication(taskId);
         return { deleted: true };
       } finally {
         lock.release();
@@ -1391,90 +1960,181 @@ export function createTaskService(options: {
       );
     },
     async cancel(runId: string) {
+      runId = z.uuid().toLowerCase().parse(runId);
       await getRun(runId);
       const a = active.get(runId);
       a?.controller.abort();
       const pending = await store.cancelRetry(runId);
       return { runId, cancellationRequested: Boolean(a) || pending };
     },
-    recover: () => store.recover(),
-    async tick() {
-      if (closing || ticking) return;
-      ticking = true;
-      try {
-        for (const task of await store.due()) {
-          if (active.size >= 4) break;
-          if ([...active.values()].some((a) => a.taskId === task.id)) continue;
-          if (options.canSchedule && !(await options.canSchedule(task)))
-            continue;
-          const pending = await store.retryDue(task.id);
-          const retry = async () => {
-            if (!pending) return false;
-            try {
-              await start(
-                task.id,
-                {
-                  requestId: randomUUID(),
-                  revision: task.revision,
-                  retryRunId: pending.run.id,
-                },
-                'retry',
-              );
-              return true;
-            } catch (e) {
-              // Admission still uses current scope/grants; incompatible old work is never forced through.
-              if (
-                e instanceof CollectionError &&
-                ![
-                  'TASK_BUSY',
-                  'TASK_CAPACITY',
-                  'TASK_REVISION_CONFLICT',
-                ].includes(e.code)
-              ) {
-                await store.cancelRetry(pending.run.id);
-                console.error(
-                  'Automatic workflow retry could not start:',
-                  e.code,
-                );
-              }
-              return false;
+    async recover() {
+      const result = await store.recover();
+      catalog = (await store.publishedServices()).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      announcePublications();
+      return result;
+    },
+    tick(readyOnly = false) {
+      if (closing || ticking) return Promise.resolve();
+      ticking = Promise.resolve()
+        .then(async () => {
+          if (closing) return;
+          const scope = currentScope();
+          for (const task of await store.due(
+            readyOnly, scope.collection, scope.blocked, scope.accounts, scope,
+          )) {
+            if (closing) break;
+            if (active.size + admitting.size >= maxConcurrentRuns) {
+              if (readyOnly && active.size) waitingForSlot = true;
+              break;
             }
-          };
-          if (pending?.prefer && (await retry())) continue;
-          if (
-            task.definition.onCollection ||
-            task.definition.onTable ||
-            Date.parse(task.nextRunAt) <= Date.now()
-          ) {
-            try {
-              await start(
-                task.id,
-                { requestId: randomUUID(), revision: task.revision },
-                task.definition.onTable
-                  ? 'table'
-                  : task.definition.onCollection
-                    ? 'collection'
-                    : 'schedule',
-              );
+            if ([...active.values()].some((a) => a.taskId === task.id)) {
+              if (readyOnly) waitingForSlot = true;
               continue;
-            } catch {
-              /* Empty input and temporary admission waits leave retry progress intact. */
             }
+            if (!available(task)) continue;
+            const allowed =
+              !options.canSchedule || (await options.canSchedule(task));
+            if (closing) break;
+            if (!allowed) {
+              if (task.definition.onCollection || task.definition.onTable)
+                await store.defer(task.id, 5);
+              continue;
+            }
+            const pending = await store.retryDue(task.id);
+            if (closing) break;
+            const retry = async () => {
+              if (!pending) return false;
+              try {
+                await start(
+                  task.id,
+                  {
+                    requestId: randomUUID(),
+                    revision: task.revision,
+                    retryRunId: pending.run.id,
+                  },
+                  'retry',
+                );
+                return true;
+              } catch (e) {
+                if (closing) return false;
+                // Admission still uses current scope/grants; incompatible old work is never forced through.
+                if (
+                  e instanceof CollectionError &&
+                  ![
+                    'TASK_BUSY',
+                    'TASK_CAPACITY',
+                    'TASK_REVISION_CONFLICT',
+                  ].includes(e.code)
+                ) {
+                  await store.cancelRetry(pending.run.id);
+                  console.error(
+                    'Automatic workflow retry could not start:',
+                    e.code,
+                  );
+                }
+                return false;
+              }
+            };
+            if (pending?.prefer && (await retry())) continue;
+            if (closing) break;
+            if (
+              task.definition.onCollection ||
+              task.definition.onSourceFailure ||
+              task.definition.onTable ||
+              Date.parse(task.nextRunAt) <= Date.now()
+            ) {
+              try {
+                if (task.definition.onSourceFailure) {
+                  const event = await store.nextFailure(task.id, task.revision);
+                  if (event) {
+                    await start(
+                      task.id,
+                      {
+                        requestId: event.sourceRunId,
+                        revision: task.revision,
+                        input: event,
+                      },
+                      'source_failure',
+                    );
+                    continue;
+                  }
+                  if (pending && !pending.prefer) await retry();
+                  continue;
+                }
+                await start(
+                  task.id,
+                  { requestId: randomUUID(), revision: task.revision },
+                  task.definition.onTable
+                    ? 'table'
+                    : task.definition.onCollection
+                      ? 'collection'
+                      : 'schedule',
+                );
+                continue;
+              } catch (error) {
+                if (closing) break;
+                // Event subscribers are always due; rotate empty or blocked entries
+                // past the bounded scan without moving their input cursors.
+                if (
+                  task.definition.onCollection ||
+                  task.definition.onTable ||
+                  task.definition.onSourceFailure
+                )
+                  await store.defer(task.id, 5);
+                if (!(
+                  error instanceof CollectionError &&
+                  [
+                    'TASK_NO_ITEMS',
+                    'TASK_BUSY',
+                    'TASK_CAPACITY',
+                    'TASK_REVISION_CONFLICT',
+                    'TASK_UNAVAILABLE',
+                  ].includes(error.code)
+                ))
+                  console.error(
+                    'Automatic workflow could not start:',
+                    errorCode(error),
+                  );
+              }
+            }
+            if (!pending?.prefer) await retry();
           }
-          if (!pending?.prefer) await retry();
-        }
-      } finally {
-        ticking = false;
-      }
-      await store.pruneChanges();
+          if (!closing && Date.now() >= nextPruneAt) {
+            nextPruneAt = Date.now() + pruneIntervalMs;
+            await store.pruneChanges(options.collectionEnabled?.());
+          }
+        })
+        .finally(() => {
+          ticking = undefined;
+        });
+      return ticking;
     },
     async close() {
       closing = true;
       for (const a of active.values()) a.controller.abort(shutdownReason);
+      await ticking?.catch(() => {});
       await Promise.allSettled([...starting]);
       for (const a of active.values()) a.controller.abort(shutdownReason);
       await Promise.all([...active.values()].map((a) => a.done));
     },
   };
+  async function reviewRestoration(raw:unknown){
+    const ref=restoration.parse(raw);
+    const input={package:await store.withdrawnOriginal(ref)};
+    const plan=ref.kind==='bundle' ? await service.reviewBundle(input) : await service.reviewPackage(input);
+    if (!('restoring' in plan && plan.restoring)) throw new CollectionError('TASK_REVISION_CONFLICT');
+    return plan;
+  }
+  async function restore(raw:unknown) {
+    const {review,...ref}=restoreRequest.parse(raw);
+    const input={package:await store.withdrawnOriginal(ref),review};
+    // Both installers recompute the review against the current database
+    // inside their normal validation path, including the withdrawal identity.
+    return ref.kind==='bundle'?service.installBundle(input):service.installPackage(input);
+  }
+  return Object.assign(service,{listWithdrawn:store.listWithdrawn,reviewRestoration,restore});
+
 }
 export type TaskService = ReturnType<typeof createTaskService>;

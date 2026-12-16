@@ -232,16 +232,13 @@
   width: 40%;
 }
 .au-col-token {
-  width: 19%;
+  width: 23%;
 }
 .au-col-ratio {
-  width: 17%;
+  width: 21%;
 }
 .au-col-count {
-  width: 14%;
-}
-.au-col-action {
-  width: 10%;
+  width: 16%;
 }
 .au-ranking-table thead {
   background: var(--theme-surface-muted, #f7f9fb);
@@ -272,7 +269,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 28px !important;
+  min-height: 36px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -332,9 +329,6 @@
 .au-mobile-share {
   display: none;
 }
-.au-action-cell {
-  text-align: right;
-}
 .au-drill-link {
   display: inline-flex;
   align-items: center;
@@ -350,6 +344,27 @@
 }
 .au-drill-link b {
   font-weight: 400;
+}
+.au-name.au-drill-link {
+  display: flex;
+  padding: 0;
+  white-space: normal;
+  color: var(--au-ink);
+}
+.au-name.au-drill-link:hover,
+.au-name.au-drill-link[aria-expanded='true'] {
+  color: var(--au-teal);
+}
+.au-row-toggle {
+  flex: none;
+  width: 12px;
+  font-size: 20px;
+  line-height: 1;
+  text-align: center;
+  color: var(--au-muted);
+}
+.au-name[aria-expanded='true'] .au-row-toggle {
+  transform: rotate(90deg);
 }
 .au-scope-details {
   border-top: 1px solid var(--au-border);
@@ -669,13 +684,10 @@
     width: 45%;
   }
   .au-ranking-table .au-col-token {
-    width: 23%;
+    width: 31%;
   }
   .au-ranking-table .au-col-count {
-    width: 17%;
-  }
-  .au-ranking-table .au-col-action {
-    width: 15%;
+    width: 24%;
   }
   .au-col-ratio,
   .au-ratio-cell,
@@ -693,10 +705,6 @@
   }
   .au-number {
     font-size: 13px;
-  }
-  .au-action-cell .au-drill-link {
-    gap: 3px;
-    font-size: 11px;
   }
   .au-row-note {
     font-size: 9px;
@@ -752,17 +760,16 @@
 }
 @media (max-width: 1100px) {
   .au-inline-panel .au-col-name {
-    width: 35%;
+    width: 40%;
   }
   .au-inline-panel .au-col-token {
     width: 20%;
   }
   .au-inline-panel .au-col-ratio {
-    width: 15%;
+    width: 20%;
   }
-  .au-inline-panel .au-col-count,
-  .au-inline-panel .au-col-action {
-    width: 15%;
+  .au-inline-panel .au-col-count {
+    width: 20%;
   }
 }
 @media (max-width: 720px) {
@@ -771,30 +778,28 @@
     border-left-width: 2px;
   }
   .au-inline-panel .au-col-name {
-    width: 43%;
+    width: 45%;
   }
   .au-inline-panel .au-col-token {
-    width: 25%;
+    width: 31%;
   }
   .au-inline-panel .au-col-count {
-    width: 14%;
-  }
-  .au-inline-panel .au-col-action {
-    width: 18%;
+    width: 24%;
   }
   .au-inline-panel .au-ranking-table td,
   .au-inline-panel .au-ranking-table th {
     padding-inline: 6px;
-  }
-  .au-inline-panel .au-action-cell .au-drill-link {
-    font-size: 10px;
-    gap: 2px;
   }
   .au-inline-heading {
     gap: 6px;
   }
   .au-inline-heading > div {
     min-width: 0;
+  }
+}
+@media (pointer: coarse) {
+  #settings-ai-usage button {
+    min-height: 44px !important;
   }
 }
 .au-run-list {

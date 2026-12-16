@@ -14,8 +14,8 @@
 
 - `apps/server/src/topics/service.ts` 的 `topicDefinition` 保存名称、目标、发现任务关联、工作流关联和表驱动视图。`save` 事务验证引用并保存配置，不运行加工工作流。
 - `apps/server/schema.sql` 的 `topic_tasks.task_id` 唯一；专题保存遇到其他专题已归属的工作流会返回 `TOPIC_TASK_ASSIGNED`。跨专题复用不能设计成任意重复挂载同一个工作流。
-- `research/service.ts` 的 `draftTopicPlan` 与 `research-topic-plan.md` 只拟定来源发现任务，不是整套专题建设方案；需要使用现有工具组合后续能力。
-- `research/service.ts` 与专题研究 Skill 负责有界调查、候选账本、试采、保存和正式采集证据。发现、采集和持续来源探索是不同操作。
+- `apps/server/applications/research/host/lifecycle.ts` 的 `draftTopicPlan` 与 `research-topic-plan.md` 只拟定来源发现任务，不是整套专题建设方案；需要使用现有工具组合后续能力。
+- `apps/server/applications/research/host/lifecycle.ts` 与专题研究 Skill 负责有界调查、候选账本、试采、保存和正式采集证据。发现、采集和持续来源探索是不同操作。
 - `skills/operator/omniweaver-overview/references/tasks.md` 与 `docs/tasks.md` 定义采集/表订阅、发布、工作流、显式数据流和视图。来源范围不保证内容实际进入专题；表授权不等于依赖；已有库存不会因为新增订阅而自动全部重放。
 - 会话仍以普通对话和修复记录为类型。专题用途现保存到现有用户消息元数据，来源/文章反馈以 `data-research-context` 保留任务、运行和内容引用；会话列表与详情从服务端恢复用途，调查卡从真实工具结果恢复关联。这实现来源讨论与检查的恢复，不等于完整的专题建设关联、需求版本和建设生命周期已经实现。
 - 当前 topic 定义没有独立的通用推送配置对象。发送行为需要可用连接与工作流能力；阅读器负责结果呈现。不能在 UI 中凭空承诺任意渠道发送或已发送成功。

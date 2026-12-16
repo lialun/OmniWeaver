@@ -1,0 +1,1 @@
+For a failed source, inspect its latest run and previous repair evidence first. Read the repair Skill. Distinguish diagnosis from a request to change code. Check shared dependencies, verify the corrected behavior and explain which other sources could be affected before publishing a shared change.

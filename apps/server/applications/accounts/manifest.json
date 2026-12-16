@@ -1,0 +1,274 @@
+{
+  "contract": "omniweaver.application/1",
+  "id": "accounts",
+  "version": "1.0.2",
+  "title": "外部账号与连接",
+  "englishTitle": "External accounts",
+  "description": "管理外部网站的登录驱动、授权连接和续期。",
+  "requires": [],
+  "views": [
+    "settings.accounts"
+  ],
+  "policies": [
+    "accounts-exchange",
+    "accounts-renewal"
+  ],
+  "prompts": [
+    "chat-accounts"
+  ],
+  "methods": [
+    "method-source-auth"
+  ],
+  "operations": [
+    {
+      "name": "auth_drivers_list",
+      "title": "List login drivers",
+      "description": "List installed dynamic login drivers.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_drivers_list"
+      }
+    },
+    {
+      "name": "auth_drivers_get",
+      "title": "Get login driver",
+      "description": "Read login code and definition; no credentials.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_drivers_get"
+      }
+    },
+    {
+      "name": "auth_drivers_save",
+      "title": "Save login driver",
+      "description": "Validate and compile a dynamic login driver. On update supply expectedUpdatedAt from auth_drivers_get. Omit it only for a new key. Saving the driver alone does not configure a site for Add sign-in. For a new site, start a validated auth_login_new or complete application setup and check auth_sites_list. Existing sessions retain their snapshots.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_drivers_save"
+      }
+    },
+    {
+      "name": "auth_drivers_delete",
+      "title": "Delete login driver",
+      "description": "Delete the reviewed driver only when no connection references it.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_drivers_delete"
+      }
+    },
+    {
+      "name": "auth_connections_save",
+      "title": "Save authorization connection",
+      "description": "Create or replace non-secret installation configuration. Authorization changes clear old credentials, except display-link-only externalOrigins changes, read-only checks at permitted credential origins and Cookie origins already approved by both browser and cookie policy. Omit id to create.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_connections_save"
+      }
+    },
+    {
+      "name": "auth_connections_delete",
+      "title": "Delete authorization connection",
+      "description": "Delete an unused connection and its encrypted credentials. Referenced connections cannot be deleted.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_connections_delete"
+      }
+    },
+    {
+      "name": "auth_login_new",
+      "title": "Login with a new connection",
+      "description": "Start an in-memory login draft with an owner-supplied installation policy. The first valid launch saves the site default for Add sign-in even if the account login is cancelled or fails. Existing defaults are retained. Successful login creates a connection or replaces credentials of the same verified account and authorization context. Use a fresh requestId for each intent; after an unknown acknowledgement resend the identical input and requestId with retry:true for lookup-only recovery. Unavailable recovery requires an explicit new intent.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_login_new"
+      }
+    },
+    {
+      "name": "auth_application_secrets_list",
+      "title": "List application credential names",
+      "description": "Read configured application credential names only. Never returns the stored values.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_application_secrets_list"
+      }
+    },
+    {
+      "name": "auth_site_setup_get",
+      "title": "Inspect sign-in setup",
+      "description": "Read public client IDs, profile requirements, setup instructions and current driverHash. Inspect availability before asking the owner for input.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_site_setup_get"
+      }
+    },
+    {
+      "name": "auth_site_setup_save",
+      "title": "Select an installed sign-in application",
+      "description": "Save public client identifiers with the driverHash from auth_site_setup_get. Existing encrypted credentials are reused only for their matching client. If a new secret is needed, use Add sign-in in the workbench. This operation does not log in or create an account.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_site_setup_save"
+      }
+    },
+    {
+      "name": "auth_application_secrets_set",
+      "title": "Set application secret",
+      "description": "Encrypt a named OAuth application secret for a driver. Connections reference its name; the value is never returned.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_application_secrets_set"
+      }
+    },
+    {
+      "name": "auth_application_secrets_delete",
+      "title": "Delete application secret",
+      "description": "Delete a named OAuth application secret from a driver.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_application_secrets_delete"
+      }
+    },
+    {
+      "name": "auth_sites_list",
+      "title": "List site accounts",
+      "description": "Group every saved account by website, with usernames, masked credentials and login methods. Site configuration survives deleting the last account.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_sites_list"
+      }
+    },
+    {
+      "name": "auth_sites_login",
+      "title": "Add a site account",
+      "description": "Start a new account login using the saved website installation policy. No account is persisted until login succeeds. Retain requestId for this intent; retry:true reads only its recorded session and cannot start another authorization. Use a new ID for an explicit restart, changed method or another account.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_sites_login"
+      }
+    },
+    {
+      "name": "auth_connections_rename",
+      "title": "Rename an account",
+      "description": "Change the account remark without modifying its username, authorization policy, credentials or source bindings.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_connections_rename"
+      }
+    },
+    {
+      "name": "auth_connections_list",
+      "title": "List authorization connections",
+      "description": "List authorization connections with their methods and verification state.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_connections_list"
+      }
+    },
+    {
+      "name": "auth_connections_get",
+      "title": "Get authorization connection",
+      "description": "Read one authorization connection. Does not check the network or start a login.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_connections_get"
+      }
+    },
+    {
+      "name": "auth_credentials_set",
+      "title": "Import auth credentials",
+      "description": "Advanced owner import of credential values for a connection. A browser cookie target accepts a Cookie header or a Playwright cookie array. Replacing an identified account requires explicit confirmIdentityReset and clears its identity/name. Values are encrypted and not returned.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_credentials_set"
+      }
+    },
+    {
+      "name": "auth_credentials_clear",
+      "title": "Clear auth credentials",
+      "description": "Delete local credentials for a connection without logging out of the third-party site.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_credentials_clear"
+      }
+    },
+    {
+      "name": "auth_verify",
+      "title": "Verify authorization connection",
+      "description": "Ask the dynamic driver to verify the current stored credentials without showing an interaction. Returns the session result; does not replace secret values.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_verify"
+      }
+    },
+    {
+      "name": "auth_refresh",
+      "title": "Refresh authorization connection",
+      "description": "Run the refresh event for a connection using its current stored credentials and optional non-secret data. Updates credentials only when the driver completes.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_refresh"
+      }
+    },
+    {
+      "name": "auth_login_start",
+      "title": "Start auth login",
+      "description": "Start or resume a dynamic login session. An existing active session for the connection is returned so the owner can continue it or cancel it before starting again. Use the returned interaction; QR images and links are display data, while sensitive fields are submitted back. Retain requestId for this intent; after an unknown acknowledgement use identical input and retry:true for lookup-only recovery. An unavailable request never relaunches automatically.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_login_start"
+      }
+    },
+    {
+      "name": "auth_login_get",
+      "title": "Get auth login",
+      "description": "Read login state. This does not advance OAuth, device polling or timers.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_login_get"
+      }
+    },
+    {
+      "name": "auth_login_submit",
+      "title": "Submit auth interaction",
+      "description": "Submit one dynamic interaction action. Use a new UUID submissionId per action; retry the same id only with the same values.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_login_submit"
+      }
+    },
+    {
+      "name": "auth_login_cancel",
+      "title": "Cancel auth login",
+      "description": "Cancel a login session. Idempotent; a committed session returns succeeded.",
+      "group": "auth",
+      "handler": {
+        "kind": "binding",
+        "key": "auth_login_cancel"
+      }
+    }
+  ]
+}

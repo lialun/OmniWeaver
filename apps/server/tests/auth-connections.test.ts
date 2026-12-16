@@ -1,5 +1,6 @@
 import { fixtureExecute } from '@omniweaver/runtime/testing';
 import { test } from 'node:test';
+import { setTimeout as setNodeTimeout } from 'node:timers';
 import type { AuthJson } from '@omniweaver/collector-sdk/auth';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -13,7 +14,7 @@ import { createAuthService } from '../src/auth/service.ts';
 import { createCollectionStore } from '../src/persistence/collection-store.ts';
 import { createLockManager } from '../src/persistence/locks.ts';
 import { createSourceService } from '../src/source/service.ts';
-import { embeddedDatabase } from './helpers.ts';
+import { testDatabase } from './helpers.ts';
 import { createSecretStore } from '../src/persistence/secrets.ts';
 
 const code = `import type {AuthContext,AuthOutput} from '@omniweaver/collector-sdk/auth';
@@ -67,7 +68,7 @@ const config = {
     {
       output: 'token',
       secretName: 'access_token',
-      format: 'secret',
+      format: 'secret' as const,
       useAt: ['https://api.example.com'],
     },
   ],
@@ -75,8 +76,8 @@ const config = {
   defaultMethod: 'token',
   useProxy: false,
 };
-async function setup() {
-  const db = embeddedDatabase();
+async function setup(authExecute = fixtureExecute) {
+  const db = await testDatabase();
   await db.exec(
     await readFile(new URL('../schema.sql', import.meta.url), 'utf8'),
   );
@@ -88,7 +89,7 @@ async function setup() {
   let requestCount = 0;
   let username: string | undefined = 'Alice';
   const auth = createAuthService({
-    execute: fixtureExecute,
+    execute: authExecute,
     store,
     locks,
     assets: createFileAssetStore('/tmp/omni-auth-connections'),
@@ -137,24 +138,10 @@ async function setup() {
     capabilities: () => ({}),
   });
   await engine.initialize();
-  const repair = {
-    close: async () => {},
-    list: async () => [],
-    get: async () => undefined,
-    pruneExpiredSnapshots: () => {},
-    maybeRepair: async () => {},
-    start: async () => {
-      throw new Error('unused');
-    },
-    repair: async () => {
-      throw new Error('unused');
-    },
-  };
   const sources = createSourceService({
     engine,
     authStore: store,
     locks,
-    repair,
   });
   const sourceInput = {
     name: 'Source',
@@ -165,8 +152,8 @@ async function setup() {
   };
   async function login(token: string, id?: string, input = config) {
     const started = id
-      ? await auth.start(id, 'token')
-      : await auth.startNew(input, 'token');
+      ? await auth.start(id, { method: 'token' })
+      : await auth.startNew(input, { method: 'token' });
     assert.equal(started.status, 'waiting_user', JSON.stringify(started));
     if (started.status !== 'waiting_user') throw new Error('fixture');
     return auth.submit(started.sessionId, {
@@ -383,6 +370,372 @@ test('concurrent new logins for the same verified identity converge through the 
     await app.close();
   }
 });
+
+test('a stale identity lookup cannot overwrite a newly occupied target connection', async () => {
+  const app = await setup();
+  const original = app.store.listConnections.bind(app.store);
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let held = false;
+  app.store.listConnections = async () => {
+    const rows = await original();
+    if (!held && rows.length === 0) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return rows;
+  };
+  let late: ReturnType<typeof app.login> | undefined,
+    fresh: ReturnType<typeof app.login> | undefined;
+  let timer: ReturnType<typeof setNodeTimeout> | undefined;
+  try {
+    late = app.login('late-fixture-token');
+    await entered.promise;
+    fresh = app.login('fresh-fixture-token');
+    // Both serializing identity commits and detecting a stale merge at commit
+    // are valid implementations. Exercise the busy target if it can be created.
+    const first = await Promise.race([
+      fresh,
+      new Promise<undefined>((resolve) => {
+        timer = setNodeTimeout(() => resolve(undefined), 2000);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (first) {
+      assert.equal(first.status, 'succeeded');
+      const target = first.result!.connectionId;
+      const busy = await app.auth.start(target, { method: 'token' });
+      assert.equal(busy.status, 'waiting_user');
+      release.resolve();
+      const result = await late;
+      assert.equal(
+        await app.auth.resolveCredential(target, 'access_token'),
+        'fresh-fixture-token',
+        'A late draft cannot replace credentials while the target is busy.',
+      );
+      assert.equal(result.status, 'failed');
+      assert.equal(result.error?.code, 'AUTH_BUSY');
+      await app.auth.cancel(busy.sessionId);
+    } else {
+      release.resolve();
+      const results = await Promise.all([late, fresh]);
+      assert.equal(results[0].status, 'succeeded');
+      assert.equal(results[1].status, 'succeeded');
+      assert.equal(
+        results[0].result!.connectionId,
+        results[1].result!.connectionId,
+      );
+      assert.equal((await app.auth.connections()).length, 1);
+    }
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    await Promise.allSettled([late, fresh]);
+    app.store.listConnections = original;
+    await app.close();
+  }
+});
+
+test('a confirmed credential commit does not become a failed login when its follow-up read is unavailable', async () => {
+  const app = await setup();
+  const originalCommit = app.store.commitCredentials.bind(app.store);
+  const originalRead = app.store.getConnection.bind(app.store);
+  let committedId: string | undefined;
+  app.store.commitCredentials = async (input) => {
+    const id = await originalCommit(input);
+    committedId = id;
+    return id;
+  };
+  app.store.getConnection = async (id) => {
+    if (id === committedId)
+      throw new Error('fixture post-commit read unavailable');
+    return originalRead(id);
+  };
+  try {
+    const result = await app.login('committed-fixture-token');
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.result?.credentialsSaved, true);
+    assert.equal(result.result?.connectionId, committedId);
+    const bundle = await app.store.getCredentials(committedId!);
+    assert.equal(bundle.access_token.value, 'committed-fixture-token');
+  } finally {
+    app.store.getConnection = originalRead;
+    await app.close();
+  }
+});
+
+test('cancelling a login waiting for the same identity never commits its candidate', async () => {
+  const app = await setup();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const list = app.store.listConnections.bind(app.store),
+    commit = app.store.commitCredentials.bind(app.store);
+  let held = false;
+  const candidates: string[] = [];
+  app.store.listConnections = async () => {
+    const rows = await list();
+    if (!held && rows.length === 0) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return rows;
+  };
+  app.store.commitCredentials = async (input) => {
+    candidates.push(input.values[0].value);
+    return commit(input);
+  };
+  let first: ReturnType<typeof app.login> | undefined,
+    second: ReturnType<typeof app.auth.submit> | undefined,
+    cancelling: ReturnType<typeof app.auth.cancel> | undefined;
+  try {
+    first = app.login('first-fixture-token');
+    await entered.promise;
+    const waiting = await app.auth.startNew(config, { method: 'token' });
+    assert.equal(waiting.status, 'waiting_user');
+    second = app.auth.submit(waiting.sessionId, {
+      interactionId: waiting.interaction.id,
+      actionId: 'save',
+      submissionId: crypto.randomUUID(),
+      values: { token: 'cancelled-fixture-token' },
+    });
+    const deadline = Date.now() + 5000;
+    while (app.requestCount() < 2 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(app.requestCount(), 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    cancelling = app.auth.cancel(waiting.sessionId);
+    assert.equal(app.auth.getSession(waiting.sessionId)?.status, 'cancelled');
+    release.resolve();
+    const done = await first;
+    assert.equal(done.status, 'succeeded');
+    assert.equal((await cancelling).status, 'cancelled');
+    assert.equal((await second).status, 'cancelled');
+    assert.deepEqual(candidates, ['first-fixture-token']);
+    const next = await app.login('next-fixture-token');
+    assert.equal(next.status, 'succeeded');
+    assert.equal(next.result.connectionId, done.result.connectionId);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second, cancelling]);
+    await app.close();
+  }
+});
+
+test('a rejected identity commit does not prevent the next login from saving', async () => {
+  const app = await setup();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const original = app.store.commitCredentials.bind(app.store);
+  let rejected = false;
+  app.store.commitCredentials = async (input) => {
+    if (!rejected) {
+      rejected = true;
+      entered.resolve();
+      await release.promise;
+      throw new Error('fixture commit failure');
+    }
+    return original(input);
+  };
+  let first: ReturnType<typeof app.login> | undefined,
+    second: ReturnType<typeof app.login> | undefined;
+  try {
+    first = app.login('failed-fixture-token');
+    await entered.promise;
+    second = app.login('retained-fixture-token');
+    const deadline = Date.now() + 5000;
+    while (app.requestCount() < 2 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(app.requestCount(), 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release.resolve();
+    assert.equal((await first).status, 'failed');
+    const done = await second;
+    assert.equal(done.status, 'succeeded');
+    assert.equal(
+      await app.auth.resolveCredential(
+        done.result.connectionId,
+        'access_token',
+      ),
+      'retained-fixture-token',
+    );
+    assert.equal((await app.auth.connections()).length, 1);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second]);
+    await app.close();
+  }
+});
+
+test('different authorization contexts do not wait for an unrelated identity commit', async () => {
+  const app = await setup();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const original = app.store.listConnections.bind(app.store);
+  let held = false,
+    first: ReturnType<typeof app.login> | undefined;
+  app.store.listConnections = async () => {
+    const rows = await original();
+    if (!held && rows.length === 0) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return rows;
+  };
+  try {
+    first = app.login('first-context-token');
+    await entered.promise;
+    const other = await app.login('other-context-token', undefined, {
+      ...config,
+      params: { organization: 'other' },
+    });
+    assert.equal(other.status, 'succeeded');
+    release.resolve();
+    const done = await first;
+    assert.equal(done.status, 'succeeded');
+    assert.notEqual(done.result.connectionId, other.result.connectionId);
+  } finally {
+    release.resolve();
+    await first;
+    await app.close();
+  }
+});
+
+test('an identity commit that expires while waiting cannot begin a credential write', async (t) => {
+  const app = await setup();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const original = app.store.listConnections.bind(app.store);
+  let held = false,
+    first: ReturnType<typeof app.login> | undefined,
+    second: ReturnType<typeof app.login> | undefined;
+  app.store.listConnections = async () => {
+    const rows = await original();
+    if (!held && rows.length === 0) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return rows;
+  };
+  try {
+    first = app.login('expired-first-token');
+    await entered.promise;
+    second = app.login('expired-second-token');
+    const deadline = performance.now() + 5000;
+    while (app.requestCount() < 2 && performance.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(app.requestCount(), 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    t.mock.timers.setTime(now + 601_000);
+    release.resolve();
+    assert.equal((await first).status, 'expired');
+    assert.equal((await second).status, 'expired');
+    assert.equal((await app.auth.connections()).length, 0);
+    assert.equal((await app.login('after-expiry-token')).status, 'succeeded');
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second]);
+    await app.close();
+  }
+});
+
+test('a login event returning after the session deadline expires before its references are processed', async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const app = await setup(async (options) => {
+    const result = await fixtureExecute(options);
+    if (result && typeof result === 'object' && !Array.isArray(result) && result.outcome === 'complete') {
+      entered.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  let pending: ReturnType<typeof app.login> | undefined;
+  try {
+    pending = app.login('late-event-fixture');
+    await entered.promise;
+    t.mock.timers.setTime(now + 601_000);
+    release.resolve();
+    assert.equal((await pending).status, 'expired');
+    assert.equal((await app.auth.connections()).length, 0);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(pending ? [pending] : []);
+    await app.close();
+  }
+});
+
+test('verification establishing identity coordinates with a concurrent new login', async () => {
+  const app = await setup();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let verifying: ReturnType<typeof app.auth.verify> | undefined,
+    loggingIn: ReturnType<typeof app.login> | undefined;
+  try {
+    await app.auth.saveDriver({
+      key: 'demo',
+      name: 'Demo',
+      definition,
+      code: code.replace(',account:evidence', ''),
+    });
+    const first = await app.login('existing-fixture-token');
+    assert.equal(first.status, 'succeeded');
+    assert.equal(first.result.identity, 'unknown');
+    const id = first.result.connectionId;
+    const verifyingCode = code
+      .replace(
+        "if(ctx.event.type==='input')",
+        "if(ctx.event.type==='input'||ctx.event.type==='verify')",
+      )
+      .replace(
+        'ctx.event.values.token as never',
+        "(ctx.event.type==='input'?ctx.event.values.token:ctx.event.credentials.token) as never",
+      );
+    await app.auth.saveDriver({
+      key: 'demo',
+      name: 'Demo',
+      definition,
+      code: verifyingCode,
+    });
+    const original = app.store.markVerified.bind(app.store);
+    app.store.markVerified = async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return original(...args);
+    };
+    verifying = app.auth.verify(id);
+    await entered.promise;
+    loggingIn = app.login('new-fixture-token');
+    const deadline = Date.now() + 5000;
+    while (app.requestCount() < 3 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(app.requestCount(), 3);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await app.auth.connections()).length, 1);
+    release.resolve();
+    assert.equal((await verifying).status, 'succeeded');
+    const result = await loggingIn;
+    if (result.status === 'succeeded')
+      assert.equal(result.result.connectionId, id);
+    else {
+      assert.equal(result.status, 'failed');
+      assert.equal(result.error.code, 'AUTH_BUSY');
+    }
+    assert.equal((await app.auth.connections()).length, 1);
+    assert.equal((await app.auth.connection(id))?.identity, 'identified');
+  } finally {
+    release.resolve();
+    await Promise.allSettled([verifying, loggingIn]);
+    await app.close();
+  }
+});
 test('user input cannot impersonate verified account evidence', async () => {
   const app = await setup();
   try {
@@ -495,7 +848,7 @@ test('deleting the last account preserves site configuration and supports login 
     });
     try {
       assert.equal((await auth.sites())[0].canLogin, true);
-      const draft = await auth.siteLogin('demo', 'token');
+      const draft = await auth.siteLogin('demo', { method: 'token' });
       assert.equal(draft.status, 'waiting_user');
       assert.equal((await app.store.listConnections()).length, 0);
       await auth.cancel(draft.sessionId);
@@ -511,10 +864,10 @@ test('a first cancelled or failed login leaves Add sign-in ready without storing
   for (const outcome of ['cancelled', 'failed']) {
     const app = await setup();
     try {
-      await assert.rejects(app.auth.startNew(config, 'unknown'), /AUTH_METHOD_NOT_FOUND/);
+      await assert.rejects(app.auth.startNew(config, { method: 'unknown' }), /AUTH_METHOD_NOT_FOUND/);
       assert.equal(await app.store.siteTemplate('demo'), undefined);
       if (outcome === 'cancelled') {
-        const draft = await app.auth.startNew(config, 'token');
+        const draft = await app.auth.startNew(config, { method: 'token' });
         assert.equal(draft.status, 'waiting_user');
         await app.auth.cancel(draft.sessionId);
       } else {
@@ -525,10 +878,13 @@ test('a first cancelled or failed login leaves Add sign-in ready without storing
       assert.equal(site.canLogin, true);
       assert.deepEqual(site.accounts, []);
 
-      const alternate = await app.auth.startNew({
-        ...config,
-        params: { alternate: true },
-      }, 'token');
+      const alternate = await app.auth.startNew(
+        {
+          ...config,
+          params: { alternate: true },
+        },
+        { method: 'token' },
+      );
       await app.auth.cancel(alternate.sessionId);
       assert.deepEqual((await app.store.siteTemplate('demo'))?.params, config.params);
 
@@ -542,7 +898,7 @@ test('a first cancelled or failed login leaves Add sign-in ready without storing
       });
       try {
         assert.equal((await restarted.sites())[0].canLogin, true);
-        const retry = await restarted.siteLogin('demo', 'token');
+        const retry = await restarted.siteLogin('demo', { method: 'token' });
         assert.equal(retry.status, 'waiting_user');
         assert.deepEqual(await app.store.listConnections(), []);
         await restarted.cancel(retry.sessionId);
@@ -725,7 +1081,7 @@ test('failed browser login releases its isolated browser scope without creating 
           browserOrigins: ['https://api.example.com'],
         },
       },
-      'token',
+      { method: 'token' },
     );
     assert.equal(failed.status, 'failed');
     await new Promise((resolve) => setImmediate(resolve));
@@ -1171,7 +1527,7 @@ test('credential and identity evidence cannot be attached to an unrelated saved 
         "submitFields:['token','other']",
       );
       await useOptionalIdentity(app, mixed);
-      const session = await app.auth.startNew(config, 'token');
+      const session = await app.auth.startNew(config, { method: 'token' });
       assert.equal(session.status, 'waiting_user', JSON.stringify(session));
       if (session.status !== 'waiting_user') throw new Error('fixture');
       const result = await app.auth.submit(session.sessionId, {
@@ -1223,6 +1579,34 @@ test('optional profile resolution reuses a sealed response and can show a name w
     const second = await app.login('second');
     assert.equal(second.status, 'succeeded');
     assert.notEqual(first.result?.connectionId, second.result?.connectionId);
+  } finally {
+    await app.close();
+  }
+});
+
+test('display link policy changes preserve credentials, identity and source bindings without expanding secret access', async () => {
+  const app = await setup();
+  try {
+    const first = await app.login('retained-token');
+    assert.equal(first.status, 'succeeded');
+    const id = first.result!.connectionId;
+    const original = (await app.auth.connection(id))!;
+    const source = await app.sources.create({ ...app.sourceInput, auth: { driverKey: 'demo', connectionId: id } });
+    const withHelp = { ...config, policy: { ...config.policy, externalOrigins: ['https://help.example.com'] } };
+    await app.auth.saveConnection({ ...withHelp, id });
+    const updated = (await app.auth.connection(id))!;
+    assert.equal(await app.auth.resolveCredential(id, 'access_token'), 'retained-token');
+    assert.equal(updated.identity, original.identity);
+    assert.equal(updated.accountName, original.accountName);
+    assert.equal(updated.verifiedAt, original.verifiedAt);
+    assert.equal((await app.sources.get(source.id))?.auth?.connectionId, id);
+    assert.deepEqual((await app.store.siteTemplate('demo'))?.policy.externalOrigins, ['https://help.example.com']);
+    // A display-link permission does not authorize secret injection at that origin.
+    assert.equal(retainsCredentials(withHelp, { ...withHelp, credentialTargets: [{ ...config.credentialTargets[0], useAt: ['https://help.example.com'] }] }), false);
+    assert.equal(retainsCredentials(withHelp, { ...withHelp, policy: { ...withHelp.policy, browserOrigins: ['https://help.example.com'] } }), false);
+    await app.auth.saveConnection({ ...config, id });
+    assert.equal(await app.auth.resolveCredential(id, 'access_token'), 'retained-token');
+    assert.equal((await app.auth.connection(id))?.verification, original.verification);
   } finally {
     await app.close();
   }
@@ -1392,7 +1776,7 @@ test('browser observation uses the SDK ref envelope and is bound to the captured
     { switched: true, format: 'cookie_header' },
     { switched: false, format: 'browser_cookies_json' },
   ] as const) {
-    const db = embeddedDatabase();
+    const db = await testDatabase();
     await db.exec(
       await readFile(new URL('../schema.sql', import.meta.url), 'utf8'),
     );
@@ -1460,11 +1844,9 @@ test('browser observation uses the SDK ref envelope and is bound to the captured
             browserOrigins: ['https://api.example.com'],
             cookieDomains: ['api.example.com'],
           },
-          credentialTargets: [
-            { ...config.credentialTargets[0], format },
-          ],
+          credentialTargets: [{ ...config.credentialTargets[0], format }],
         },
-        'token',
+        { method: 'token' },
       );
       assert.equal(
         result.status,
@@ -1537,7 +1919,6 @@ test('account adoption preflights the real binding, removes only shadows and sha
     engine,
     authStore: app.store,
     locks: createLockManager(),
-    repair: {} as Parameters<typeof createSourceService>[0]['repair'],
   });
   const collector = `import type {Collector} from '@omniweaver/collector-sdk';
     const collect:Collector=async ctx=>{

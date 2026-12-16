@@ -41,7 +41,7 @@ async function fixture(page: Page) {
         privateNetworkAllowlist: [],
         articleTranslation: { enabled: false, taskId: null },
       };
-    if (path === '/api/overview') json = { sources: [source], serverTime: at };
+    if ((path === '/api/overview' || path === '/api/sources/catalog')) json = { sources: [source], serverTime: at };
     if (path === '/api/research/tasks') json = { items: [discovery] };
     if (path === '/api/research/tasks/' + discovery.id)
       json = { task: discovery, runs: [], candidates: [], moreRuns: false };
@@ -77,7 +77,7 @@ for (const theme of ['light', 'dark'] as const) {
             discovery.name,
           );
         if (route === 'settings/language')
-          await expect(page.locator('#translation-task')).toBeEnabled();
+          await expect(page.locator('#default-language')).toBeEnabled();
         if (route === 'settings/proxy')
           await expect(page.locator('#proxy-input')).toBeEnabled();
         await assertAccessible(page, info, route.replace('/', '-'));

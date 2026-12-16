@@ -1,0 +1,13 @@
+{
+  "name": "reading-desk",
+  "title": "阅读工作台",
+  "version": "1.0.0",
+  "description": "在专题中查看采集源列表，按名称搜索并打开完整管理页面。不会自动创建数据源。",
+  "keywords": ["专题","数据源","目录"],
+  "license": "MIT",
+  "requires": {"collection":"1.0.0","topics":"1.0.0"},
+  "resources": [{"id":"desk","kind":"page","definition":{
+    "html":"<main><h1>阅读工作台</h1><button data-workspace-open=\"sources\">管理来源</button><section data-workspace-list=\"sources\"><label>查找来源 <input type=\"search\" data-topic-search></label><template><article><button data-workspace-item data-field=\"name\"></button><span data-field=\"status\"></span></article></template><footer><button data-topic-previous>上一页</button><span data-topic-status></span><button data-topic-next>下一页</button></footer></section></main>",
+    "css":"main{max-width:54rem;margin:auto;padding:20px}button,input{color:inherit;background:transparent;padding:10px;border:1px solid currentColor;border-radius:6px}section{margin-top:18px}article,footer{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:10px 0}"
+  }}]
+}

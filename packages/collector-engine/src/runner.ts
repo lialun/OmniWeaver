@@ -1,12 +1,18 @@
 import { createHash } from 'node:crypto';
 import { reportFilterContract } from './report.ts';
-import { compile, execute, CapabilityError } from '@omniweaver/runtime';
-import type { Capability, PreparedCode } from '@omniweaver/runtime';
+import {
+  textPrefix,
+  createSecretMask,
+  compile,
+  execute,
+  CapabilityError,
+  moduleImports,
+} from '@omniweaver/runtime';
+import type { Capability, ExecutionPhase, PreparedCode } from '@omniweaver/runtime';
 import { contextFactory } from '@omniweaver/collector-sdk/guest';
 import {
   collectorDeclarations,
   collectorEntryCheck,
-  SdkError,
   createHistoryCapabilities,
   itemAssetIds,
 } from '@omniweaver/collector-sdk/host';
@@ -19,7 +25,7 @@ import {
 } from '@omniweaver/collector-sdk/contracts';
 import { CollectionError, sourceInputSchema } from './contracts.ts';
 import type { Source, SourceInput } from './contracts.ts';
-import { failureOf, formatFailure, toCollectionError } from './failures.ts';
+import { formatFailure, toCollectionError } from './failures.ts';
 import type { CollectionStore } from './persistence.ts';
 
 /** A source being previewed or executed. New previews have no local id yet. */
@@ -29,24 +35,59 @@ export type AdapterOverride = { key: string; code: string };
 export type LogSink = (message: string) => void;
 export interface RunHelpers {
   log: LogSink;
+  /** Register an actually used host credential for diagnostics, never guest data. */
+  protectSecret: (value: string) => void;
   preview: boolean;
   onCleanup: (cleanup: () => Promise<void>) => void;
 }
 
 const MAX_LOG_LINES = 200;
 const MAX_LOG_CHARS = 64 * 1024;
+const HOST_LOG_LINES = 32;
+const HOST_LOG_CHARS = 4096;
+const HOST_FAILURE = 'COLLECTION_HOST_FAILED';
 
-function createRunLog(): { lines: string[]; add: LogSink } {
+type RunPhase = 'compile' | 'capabilities' | `runtime.${ExecutionPhase}` |
+  'validate' | 'capabilities.cleanup' | 'persist' | 'failed';
+
+function createRunLog() {
   const lines: string[] = [];
-  let chars = 0;
+  const started = performance.now();
+  const secrets = new Set<string>();
+  let mask = createSecretMask(secrets);
+  let maskChanged = false;
+  const sanitize = (message: string) => {
+    if (maskChanged) {
+      mask = createSecretMask(secrets);
+      maskChanged = false;
+    }
+    return mask(message);
+  };
+  let guestLines = 0, chars = 0, hostLines = 0;
   return {
     lines,
-    add(message) {
-      if (lines.length >= MAX_LOG_LINES) return;
-      const line = message.replace(/[\r\n]+/g, ' ').slice(0, 4000);
-      if (chars + line.length > MAX_LOG_CHARS) return;
+    mask: sanitize,
+    protectSecret(value: string) {
+      if (!value || secrets.has(value)) return;
+      secrets.add(value);
+      maskChanged = true;
+    },
+    add(message: string) {
+      if (guestLines >= MAX_LOG_LINES - HOST_LOG_LINES) return;
+      const messageLine = sanitize(message).replace(/[\r\n]+/g, ' ');
+      // Reserve the host marker so guest prose cannot impersonate a stage.
+      const line = textPrefix(
+        messageLine.startsWith('[host]') ? `[collector] ${messageLine}` : messageLine,
+        4000,
+      );
+      if (chars + line.length > MAX_LOG_CHARS - HOST_LOG_CHARS) return;
       chars += line.length;
+      guestLines++;
       lines.push(line);
+    },
+    phase(stage: RunPhase) {
+      if (hostLines++ >= HOST_LOG_LINES) return;
+      lines.push(`[host] stage=${stage} elapsedMs=${Math.floor(performance.now() - started)}`);
     },
   };
 }
@@ -60,7 +101,11 @@ export interface EngineOptions {
   timeoutMs?: number;
   execute?: typeof execute;
   clearWorkspace?: (id: string) => Promise<void>;
-  removeSourceAssets?: (id: string) => Promise<void>;
+  listSourceAssetIds?: (id: string) => Promise<string[]>;
+  claimReportAssets?: (
+    sourceId: string,
+    items: CollectedItem[],
+  ) => Promise<void>;
   removeUnusedItemAssets?: (sourceId: string, ids: string[]) => Promise<void>;
   validateItem?: (
     item: CollectedItem,
@@ -72,16 +117,12 @@ export interface EngineOptions {
     source: RunSource,
   ) => import('@omniweaver/runtime').ExecuteOptions['connect'];
 }
-const adapterImport =
-  /import\s*\{([^}]+)\}\s*from\s*['"]@omniweaver\/adapters\/([^'"]+)['"];?/g;
-
-/** The same named imports that the engine resolves when compiling a source. */
-export function sourceAdapterKeys(code: string): string[] {
-  return [
-    ...new Set(
-      [...code.matchAll(adapterImport)].map((match) => match[2]!.trim()),
-    ),
-  ];
+/** Inspect the same actual module references used by compilation. */
+export async function sourceAdapterKeys(code: string, signal?: AbortSignal): Promise<string[]> {
+  const prefix = '@omniweaver/adapters/';
+  return (await moduleImports(code, { includeTypes: true, signal }))
+    .filter((specifier) => specifier.startsWith(prefix))
+    .map((specifier) => specifier.slice(prefix.length));
 }
 
 export function createCollectorEngine(options: EngineOptions) {
@@ -97,7 +138,10 @@ export function createCollectorEngine(options: EngineOptions) {
   ) {
     if (!items.length) return items;
     const excluded = new Set(
-      await options.store.excludedItemIds(sourceId, items.map((item) => item.externalId)),
+      await options.store.excludedItemIds(
+        sourceId,
+        items.map((item) => item.externalId),
+      ),
     );
     return items.filter((item) => {
       if (!excluded.has(item.externalId)) return true;
@@ -130,20 +174,27 @@ export function createCollectorEngine(options: EngineOptions) {
     source: string,
     dependencies: Record<string, string> = {},
     override?: AdapterOverride,
+    observed?: Map<string, string>,
+    signal?: AbortSignal,
   ) => {
-    const adapters = sourceAdapterKeys(source);
+    const adapters = await sourceAdapterKeys(source, signal);
     if (override && !adapters.includes(override.key))
-      throw new CollectionError('REPAIR_SCOPE_DENIED', 'Source does not import this adapter');
+      throw new CollectionError(
+        'REPAIR_SCOPE_DENIED',
+        'Source does not import this adapter',
+      );
     const modules: Record<string, string> = {};
     if (adapters.length) {
       for (const key of adapters) {
         const adapter = await options.store.getPlatformAdapter(key);
-        if (!adapter)
+        if (!adapter && key !== override?.key)
           throw new CollectionError(
             'ADAPTER_NOT_FOUND',
             `Missing platform adapter: ${key}`,
           );
-        modules[`@omniweaver/adapters/${key}`] = key === override?.key ? override.code : adapter.code;
+        modules[`@omniweaver/adapters/${key}`] =
+          key === override?.key ? override.code : adapter!.code;
+        if (adapter) observed?.set(key, adapter.code);
       }
     }
     return compile(
@@ -153,7 +204,7 @@ export function createCollectorEngine(options: EngineOptions) {
         declarations: collectorDeclarations,
         entryCheck: collectorEntryCheck,
       },
-      { dependencies, modules },
+      { dependencies, modules, signal },
     );
   };
   const run = async (
@@ -161,13 +212,21 @@ export function createCollectorEngine(options: EngineOptions) {
     prepared: PreparedCode,
     signal: AbortSignal | undefined,
     sourceId: string | undefined,
-    log: LogSink,
-    persistent = true,
-    commit?: (item: CollectedItem, signal: AbortSignal) => Promise<void>,
+    log: ReturnType<typeof createRunLog>,
+    mode:
+      | { persistent: false }
+      | {
+          persistent: true;
+          commit: (item: CollectedItem, signal: AbortSignal) => Promise<void>;
+          discardedAssets: Set<string>;
+        },
   ) => {
+    const persistent = mode.persistent;
+    const commit = mode.persistent ? mode.commit : undefined;
     const cleanups: Array<() => Promise<void>> = [];
     const helpers: RunHelpers = {
-      log,
+      log: log.add,
+      protectSecret: log.protectSecret,
       preview: !persistent,
       onCleanup: (cleanup) => cleanups.push(cleanup),
     };
@@ -190,61 +249,69 @@ export function createCollectorEngine(options: EngineOptions) {
     let submitted = 0;
     let writes = Promise.resolve();
     let writeFailure: CollectionError | undefined;
-    // Engine-owned names override any provider registration; scope is never in guest config.
-    for (const [name, fn] of Object.entries({
-      ...(await options.capabilities({ ...source, id: sourceId }, helpers)),
-      ...history,
-      'items.commit': (args: JsonValue[], abort: AbortSignal) => {
-        const write = writes.then(async () => {
-          if (writeFailure) throw writeFailure;
-          if (abort.aborted) throw new CollectionError('EXECUTION_CANCELLED');
-          const result = itemSchema.safeParse(args[0]);
-          if (++submitted > 1000 || args.length !== 1 || !result.success) {
-            throw new CollectionError(
-              'OUTPUT_INVALID',
-              '采集条目格式无效或超过单次提交上限',
-            );
-          }
-          if (commit) {
-            await commit(result.data, abort);
-          } else {
-            await options.validateItem?.(result.data, sourceId, !persistent);
-            if (abort.aborted) throw new CollectionError('EXECUTION_CANCELLED');
-            previewItems.set(result.data.externalId, result.data);
-          }
-          return null;
-        });
-        writes = write.then(
-          () => undefined,
-          (error) => {
-            writeFailure =
-              error instanceof CollectionError
-                ? error
-                : new CollectionError('COLLECTION_FAILED');
-          },
-        );
-        return write.catch((error) => {
-          throw new CapabilityError(
-            error instanceof CollectionError ? error.code : 'COLLECTION_FAILED',
-          );
-        });
-      },
-    })) {
-      capabilities[name] = async (args, abort) => {
-        try {
-          return await fn(args, abort);
-        } catch (error) {
-          if (error instanceof SdkError)
-            throw new CapabilityError(error.message);
-          throw error;
-        }
-      };
-    }
+    let runtimePhase: Exclude<ExecutionPhase, 'cleanup'> | undefined;
     const deadline = AbortSignal.timeout(timeoutMs);
     const executionSignal = signal
       ? AbortSignal.any([signal, deadline])
       : deadline;
     try {
+      if (executionSignal.aborted)
+        throw new CollectionError('EXECUTION_CANCELLED');
+      log.phase('capabilities');
+      const provided = await options.capabilities(
+        { ...source, id: sourceId },
+        helpers,
+      );
+      if (executionSignal.aborted)
+        throw new CollectionError('EXECUTION_CANCELLED');
+      // Engine-owned names override provider registration; scope is never guest config.
+      for (const [name, fn] of Object.entries({
+        ...provided,
+        ...history,
+        'items.commit': (args: JsonValue[], abort: AbortSignal) => {
+          const write = writes.then(async () => {
+            if (writeFailure) throw writeFailure;
+            if (abort.aborted) throw new CollectionError('EXECUTION_CANCELLED');
+            const result = itemSchema.safeParse(args[0]);
+            if (++submitted > 1000 || args.length !== 1 || !result.success) {
+              throw new CollectionError(
+                'OUTPUT_INVALID',
+                '采集条目格式无效或超过单次提交上限',
+              );
+            }
+            if (commit) {
+              await commit(result.data, abort);
+            } else {
+              await options.validateItem?.(result.data, sourceId, !persistent);
+              if (abort.aborted)
+                throw new CollectionError('EXECUTION_CANCELLED');
+              previewItems.set(result.data.externalId, result.data);
+            }
+            return null;
+          });
+          writes = write.then(
+            () => undefined,
+            (error) => {
+              writeFailure = toCollectionError(error, HOST_FAILURE, log.mask);
+            },
+          );
+          return write.catch((error) => {
+            throw new CapabilityError(
+              toCollectionError(error, HOST_FAILURE, log.mask).code,
+            );
+          });
+        },
+      })) {
+        capabilities[name] = async (args, abort) => {
+          try {
+            return await fn(args, abort);
+          } catch (error) {
+            throw new CapabilityError(
+              formatFailure(toCollectionError(error, HOST_FAILURE, log.mask)),
+            );
+          }
+        };
+      }
       const output = await (options.execute ?? execute)({
         prepared,
         workspaceId: persistent ? sourceId : undefined,
@@ -259,9 +326,16 @@ export function createCollectorEngine(options: EngineOptions) {
         limits: { timeoutMs },
         signal: executionSignal,
         waitForCapacity: true,
+        onPhase: (phase) => {
+          if (phase !== 'cleanup') runtimePhase = phase;
+          log.phase(`runtime.${phase}`);
+        },
       });
       await writes;
       if (writeFailure) throw writeFailure;
+      if (executionSignal.aborted)
+        throw new CollectionError('EXECUTION_CANCELLED');
+      log.phase('validate');
       if (output === null) return [...previewItems.values()];
       const result = resultSchema.safeParse(output);
       if (!result.success)
@@ -277,15 +351,33 @@ export function createCollectorEngine(options: EngineOptions) {
           'OUTPUT_INVALID',
           '逐条提交后不能再返回一批条目',
         );
-      return submitted ? [...previewItems.values()] : result.data;
+      // Apply host exclusions before ownership validation, just as individual
+      // commits do. Keep that accepted snapshot even if a tombstone expires
+      // during cleanup; an ignored, unvalidated item cannot reenter this run.
+      const accepted =
+        mode.persistent && sourceId
+          ? await skipExcluded(sourceId, result.data, mode.discardedAssets)
+          : result.data;
+      if (executionSignal.aborted)
+        throw new CollectionError('EXECUTION_CANCELLED');
+      for (const item of accepted) {
+        await options.validateItem?.(item, sourceId, !persistent);
+        if (executionSignal.aborted)
+          throw new CollectionError('EXECUTION_CANCELLED');
+      }
+      return submitted ? [...previewItems.values()] : accepted;
     } catch (error) {
       await writes;
       if (writeFailure) throw writeFailure;
       if (deadline.aborted && !signal?.aborted)
-        throw new CollectionError('SANDBOX_TIMEOUT');
+        throw new CollectionError(
+          runtimePhase === 'capacity' ? 'EXECUTION_LIMIT' : 'SANDBOX_TIMEOUT',
+        );
+      if (signal?.aborted) throw new CollectionError('EXECUTION_CANCELLED');
       // Every sandbox/guest failure becomes one code plus one user message.
-      throw toCollectionError(error);
+      throw toCollectionError(error, HOST_FAILURE, log.mask);
     } finally {
+      log.phase('capabilities.cleanup');
       for (const cleanup of cleanups.reverse()) {
         try {
           await cleanup();
@@ -300,15 +392,25 @@ export function createCollectorEngine(options: EngineOptions) {
     initialize: () => options.store.interruptRunning(),
     listDue: (limit: number, excludedIds: string[] = []) =>
       options.store.listDue(limit, [...new Set([...busy, ...excludedIds])]),
-    async listSourceSummaries() {
-      return (await options.store.listSourceSummaries()).map((source) => ({
+    async listSourceSummaries(sourceIds?: string[]) {
+      return (await options.store.listSourceSummaries(sourceIds)).map(
+        (source) => ({
+          ...source,
+          running: running.has(source.id),
+        }),
+      );
+    },
+    async listSourceCatalog() {
+      return (await options.store.listSourceCatalog()).map((source) => ({
         ...source,
         running: running.has(source.id),
       }));
     },
-    async saveSource(input: unknown, id?: string) {
+    async saveSource(input: unknown, id?: string, signal?: AbortSignal) {
       const save = async () => {
+        if (signal?.aborted) throw new CollectionError('EXECUTION_CANCELLED');
         const source = sourceInputSchema.parse(input);
+        const adapterCodes = new Map<string, string>();
         const prepared =
           source.type === 'report'
             ? {
@@ -317,10 +419,13 @@ export function createCollectorEngine(options: EngineOptions) {
                   .update(source.report?.filterCode ?? '')
                   .digest('hex'),
               }
-            : await prepare(source.code, source.dependencies);
+            : await prepare(
+                source.code, source.dependencies, undefined, adapterCodes, signal,
+              );
         if (source.type === 'report' && source.report?.filterCode)
           await compile(source.report.filterCode, reportFilterContract, {
             dependencies: source.dependencies,
+            signal,
           });
         let previous: Source | undefined;
         if (id) {
@@ -343,21 +448,31 @@ export function createCollectorEngine(options: EngineOptions) {
           await run(
             source,
             prepared,
-            undefined,
+            signal,
             previous?.id,
-            createRunLog().add,
-            false,
+            createRunLog(),
+            { persistent: false },
           );
         }
-        const saved = await options.store.saveSource(source, prepared.hash, id);
+        if (previous && source.scheduleGroup === undefined)
+          source.scheduleGroup = previous.scheduleGroup;
+        if (signal?.aborted) throw new CollectionError('EXECUTION_CANCELLED');
+        const saved = await options.store.saveSource(
+          source, prepared.hash, id, Object.fromEntries(adapterCodes),
+        );
         return saved;
       };
       return id ? exclusive(id, save) : save();
     },
-    async validateAdapterBinding(source: Source, adapter: AdapterOverride) {
-      await prepare(source.code, source.dependencies, adapter);
+    async validateAdapterBinding(source: Source, adapter: AdapterOverride, signal?: AbortSignal) {
+      await prepare(source.code, source.dependencies, adapter, undefined, signal);
     },
-    async preview(input: unknown, signal?: AbortSignal, sourceId?: string, adapter?: AdapterOverride) {
+    async preview(
+      input: unknown,
+      signal?: AbortSignal,
+      sourceId?: string,
+      adapter?: AdapterOverride,
+    ) {
       const source = sourceInputSchema.parse(input);
       if (source.type === 'report')
         throw new CollectionError('REPORT_USE_SAMPLE');
@@ -368,13 +483,14 @@ export function createCollectorEngine(options: EngineOptions) {
       if (source.browserProvider === undefined)
         source.browserProvider = existing?.browserProvider;
       const runLog = createRunLog();
+      runLog.phase('compile');
       const items = await run(
         source,
-        await prepare(source.code, source.dependencies, adapter),
+        await prepare(source.code, source.dependencies, adapter, undefined, signal),
         signal,
         existing?.id,
-        runLog.add,
-        false,
+        runLog,
+        { persistent: false },
       );
       return { items, logs: runLog.lines };
     },
@@ -393,16 +509,18 @@ export function createCollectorEngine(options: EngineOptions) {
         if (running.has(id)) throw new CollectionError('SOURCE_BUSY');
         // Clear only after the host source lock is held; no guest path is accepted.
         await options.clearWorkspace?.(id);
-        const deleted = await options.store.deleteSource(id);
-        if (deleted) await options.removeSourceAssets?.(id);
-        return deleted;
+        const uploadedAssetIds = await options.listSourceAssetIds?.(id);
+        return options.store.deleteSource(id, uploadedAssetIds);
       });
     },
     async deleteItem(sourceId: string, id: string) {
       return exclusive(sourceId, async () => {
         const deleted = await options.store.deleteItem(sourceId, id);
         if (!deleted) throw new CollectionError('ITEM_NOT_FOUND');
-        const mediaCleaned = await cleanUnused(sourceId, itemAssetIds(deleted, true));
+        const mediaCleaned = await cleanUnused(
+          sourceId,
+          itemAssetIds(deleted, true),
+        );
         return { deleted: true as const, mediaCleaned };
       });
     },
@@ -424,9 +542,10 @@ export function createCollectorEngine(options: EngineOptions) {
         )
           return undefined;
         const { filterCode } = delivery;
-        const record = await options.store.startRun(source);
+        const record = await options.store.startRun(source, 'report');
         running.add(id);
         const discardedAssets = new Set<string>();
+        const claimedAssets = new Set<string>();
         try {
           let items = await skipExcluded(id, input, discardedAssets);
           if (items.length && filterCode.trim()) {
@@ -446,7 +565,6 @@ export function createCollectorEngine(options: EngineOptions) {
             // One execution per delivery, rather than starting one sandbox for each item.
             const output = await (options.execute ?? execute)({
               prepared: { ...filter, code: batchCode },
-              workspaceId: id,
               input:
                 items as unknown as import('@omniweaver/runtime').JsonValue,
               contextFactory: '(input) => input',
@@ -458,6 +576,10 @@ export function createCollectorEngine(options: EngineOptions) {
             if (!result.success) throw new CollectionError('OUTPUT_INVALID');
             items = result.data;
           }
+          for (const item of items)
+            for (const assetId of itemAssetIds(item, true))
+              claimedAssets.add(assetId);
+          await options.claimReportAssets?.(id, items);
           return await options.store.complete(
             record.id,
             id,
@@ -466,10 +588,11 @@ export function createCollectorEngine(options: EngineOptions) {
             delivery.receiptId,
           );
         } catch (error) {
+          for (const assetId of claimedAssets) discardedAssets.add(assetId);
           await options.store.fail(
             record.id,
             id,
-            formatFailure(toCollectionError(error)),
+            formatFailure(toCollectionError(error, HOST_FAILURE)),
             [],
           );
           throw error;
@@ -489,7 +612,10 @@ export function createCollectorEngine(options: EngineOptions) {
             'OUTPUT_INVALID',
             '导入需要非空的标准采集条目',
           );
-        if (new Set(parsed.data.map((item) => item.externalId)).size !== parsed.data.length)
+        if (
+          new Set(parsed.data.map((item) => item.externalId)).size !==
+          parsed.data.length
+        )
           throw new CollectionError(
             'OUTPUT_INVALID',
             '导入批次包含重复的条目标识',
@@ -502,13 +628,16 @@ export function createCollectorEngine(options: EngineOptions) {
             await options.validateItem?.(item, id, false);
           }
           signal?.throwIfAborted();
-          const record = await options.store.startRun(source);
+          const record = await options.store.startRun(source, 'import');
           try {
             return await options.store.completeImport(record.id, id, items);
           } catch (error) {
             return await options.store.fail(
-              record.id, id, formatFailure(toCollectionError(error)),
-              ['导入历史内容'], true,
+              record.id,
+              id,
+              formatFailure(toCollectionError(error, HOST_FAILURE)),
+              ['导入历史内容'],
+              true,
             );
           }
         } finally {
@@ -516,35 +645,56 @@ export function createCollectorEngine(options: EngineOptions) {
         }
       });
     },
-    async runSource(id: string, signal?: AbortSignal, adapter?: AdapterOverride) {
+    async runSource(
+      id: string,
+      signal?: AbortSignal,
+      adapter?: AdapterOverride,
+    ) {
       return exclusive(id, async () => {
         const source = await options.store.getSource(id);
         if (!source) throw new CollectionError('SOURCE_NOT_FOUND');
         if (source.type === 'report')
           throw new CollectionError('REPORT_NOT_POLLABLE');
-        const candidate = adapter && await prepare(source.code, source.dependencies, adapter);
+        const candidate =
+          adapter && (await prepare(source.code, source.dependencies, adapter, undefined, signal));
         if (adapter) signal?.throwIfAborted();
-        const record = await options.store.startRun(candidate ? { ...source, codeHash: candidate.hash } : source);
+        const record = await options.store.startRun(
+          candidate ? { ...source, codeHash: candidate.hash } : source,
+          'poll',
+        );
         const runLog = createRunLog();
+        runLog.phase('compile');
         running.add(id);
         const discardedAssets = new Set<string>();
         try {
-          const prepared = candidate ?? await prepare(source.code, source.dependencies);
+          const prepared =
+            candidate ?? (await prepare(source.code, source.dependencies, undefined, undefined, signal));
+          if (record.codeHash !== prepared.hash)
+            await options.store.recordPreparedCode(record.id, id, prepared.hash);
           const items = await run(
             source,
             prepared,
             signal,
             source.id,
-            runLog.add,
-            true,
-            async (item, abort) => {
-              const [accepted] = await skipExcluded(id, [item], discardedAssets);
-              if (!accepted) return;
-              await options.validateItem?.(item, id, false);
-              if (abort.aborted) throw new CollectionError('EXECUTION_CANCELLED');
-              await options.store.commitItem(record.id, id, item);
+            runLog,
+            {
+              persistent: true,
+              discardedAssets,
+              commit: async (item, abort) => {
+                const [accepted] = await skipExcluded(
+                  id,
+                  [item],
+                  discardedAssets,
+                );
+                if (!accepted) return;
+                await options.validateItem?.(item, id, false);
+                if (abort.aborted)
+                  throw new CollectionError('EXECUTION_CANCELLED');
+                await options.store.commitItem(record.id, id, item);
+              },
             },
           );
+          runLog.phase('persist');
           return await options.store.complete(
             record.id,
             id,
@@ -552,18 +702,10 @@ export function createCollectorEngine(options: EngineOptions) {
             runLog.lines,
           );
         } catch (error) {
-          // `run` already returns CollectionError. Anything else comes from
-          // preparation or storage; only a real code may reach the record, so
-          // database text never becomes user-facing diagnostics.
-          const failure =
-            error instanceof CollectionError
-              ? error
-              : failureOf(error instanceof Error ? error.message : '');
-          const message =
-            failure && failure.code !== 'COLLECTION_FAILED'
-              ? formatFailure(failure)
-              : 'COLLECTION_FAILED';
-          return await options.store.fail(record.id, id, message, runLog.lines);
+          runLog.phase('failed');
+          return await options.store.fail(
+            record.id, id, formatFailure(toCollectionError(error, HOST_FAILURE, runLog.mask)), runLog.lines,
+          );
         } finally {
           await cleanUnused(id, discardedAssets);
           running.delete(id);

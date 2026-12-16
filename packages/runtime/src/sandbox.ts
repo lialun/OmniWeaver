@@ -1,5 +1,5 @@
-import { spawn, execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import {createExecutorClient,executorDirectory,type ExecutorLane} from './executor-client.ts';
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
@@ -17,8 +17,8 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
-import { CapabilityError, defaultLimits } from './contracts.ts';
-import type { ExecuteOptions, JsonValue, RuntimeLimits } from './contracts.ts';
+import { CapabilityError, ExecutionError, defaultLimits } from './contracts.ts';
+import type { ExecuteOptions, ExecutionPhase, JsonValue } from './contracts.ts';
 import {
   clearStorage,
   mountStorage,
@@ -27,208 +27,84 @@ import {
   writeLockOwner,
 } from './workspace.ts';
 import { createEgress } from './egress.ts';
-const exec = promisify(execFile);
-class GuestError extends Error {}
+import { readDependencyLock, publishDependencyLock, maxDependencyLockBytes } from './dependency-lock.ts';
+import { createDockerEngine, containerConfiguration } from './docker-engine.ts';
+interface CleanupOwner {
+  workspace?: string;
+  release(): Promise<void>;
+  attempt?: Promise<void>;
+}
+const cleanupByCapacity = new WeakMap<{ active: number }, Set<CleanupOwner>>();
+class GuestError extends ExecutionError {}
 /** Safe preparation context; never return shell output, paths or guest data. */
-export function preparationFailure(error: unknown, stage: 'image' | 'control' | 'artifact' | 'workspace' | 'execute') {
-  const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
-  return new Error(`SANDBOX_PREPARATION_FAILED: stage=${stage}${/^(ENOSPC|EACCES|EROFS|ENOENT|EMFILE|EBUSY)$/.test(code) ? ` code=${code}` : ''}`);
+export function preparationFailure(
+  error: unknown,
+  stage: 'image' | 'control' | 'artifact' | 'workspace' | 'execute',
+) {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String(error.code)
+      : '';
+  return new ExecutionError(
+    `SANDBOX_PREPARATION_FAILED: stage=${stage}${/^(ENOSPC|EACCES|EROFS|ENOENT|EMFILE|EBUSY)$/.test(code) ? ` code=${code}` : ''}`,
+  );
 }
 export interface NodeRuntimeOptions {
   /** Trusted Linux host directory, never a guest-provided path. */
   root: string;
   image?: string;
+  lane?:ExecutorLane;
   maxConcurrent?: number;
+  /** Share a capacity counter across trusted hosts with distinct workspaces. */
+  sharedSlots?: { active: number };
   artifactBytes?: number;
   maxArtifacts?: number;
   installConnect?: ExecuteOptions['connect'];
 }
-export function containerArguments(
-  image: string,
-  name: string,
-  limits: RuntimeLimits,
-  control: string,
-  app: string,
-  install: boolean,
-  workspace?: { path: string; id: string },
-) {
-  const args = [
-    'run',
-    '--rm',
-    '--log-driver=none',
-    '--name',
-    name,
-    '--runtime=runsc',
-    '--network=none',
-    '--read-only',
-    '--cap-drop=ALL',
-    '--security-opt=no-new-privileges',
-    '--user=1000:1000',
-    '--ipc=private',
-    '--cgroupns=private',
-    '--pids-limit',
-    String(limits.pids),
-    '--memory',
-    String(limits.memoryBytes),
-    '--memory-swap',
-    String(limits.memoryBytes),
-    '--cpus',
-    String(limits.cpuCount),
-    '--ulimit',
-    'nofile=256:256',
-    '--tmpfs',
-    `/tmp:rw,nosuid,nodev,size=${Math.min(limits.diskBytes, 64 * 1024 * 1024)},mode=1777`,
-    '--mount',
-    `type=bind,src=${control},dst=/control,readonly`,
-    '--mount',
-    `type=bind,src=${app},dst=/app${install ? '' : ',readonly'}`,
-    '--label',
-    `dynamic-runtime.artifact=${app}`,
-    '--env',
-    'HOME=/tmp',
-    '--env',
-    'HTTP_PROXY=http://127.0.0.1:18080',
-    '--env',
-    'HTTPS_PROXY=http://127.0.0.1:18080',
-    '--env',
-    'http_proxy=http://127.0.0.1:18080',
-    '--env',
-    'https_proxy=http://127.0.0.1:18080',
-    '--env',
-    'NODE_USE_ENV_PROXY=1',
-  ];
-  if (workspace)
-    args.push(
-      '--label',
-      `dynamic-runtime.workspace=${workspace.path}`,
-      '--mount',
-      `type=bind,src=${workspace.path},dst=/work/${workspace.id}`,
-      '--workdir',
-      `/work/${workspace.id}`,
-    );
-  else
-    args.push(
-      '--tmpfs',
-      `/work:rw,nosuid,nodev,size=${limits.diskBytes},mode=1777`,
-      '--workdir',
-      '/work',
-    );
-  args.push(
-    image,
-    'node',
-    '/control/runner.mjs',
-    install ? 'install' : 'execute',
-  );
-  return args;
-}
-function dockerRun(
-  args: string[],
-  signal: AbortSignal,
-  phase: 'install' | 'execute',
-) {
-  return new Promise<void>((resolve, reject) => {
-    let diagnostic: string | undefined;
-    let tail = '';
-    const child = spawn('docker', args, {
-      stdio: ['ignore', 'ignore', phase === 'install' ? 'pipe' : 'ignore'],
-      env: process.env,
-      signal,
-    });
-    child.stderr?.setEncoding('utf8');
-    child.stderr?.on('data', (chunk: string) => {
-      const text = tail + chunk;
-      const reported =
-        /(?:^|\n)OW_INSTALL_CODE:([A-Z0-9_]{2,40})(?:\r?\n|$)/.exec(text)?.[1];
-      if (
-        reported &&
-        [
-          'EUSAGE',
-          'ENOENT',
-          'EACCES',
-          'EPERM',
-          'EINTEGRITY',
-          'ENOTFOUND',
-          'ECONNRESET',
-          'ECONNREFUSED',
-          'ETIMEDOUT',
-          'EAI_AGAIN',
-          'ETARGET',
-          'ENOSPC',
-          'ENOMEM',
-          'ERR_SOCKET_TIMEOUT',
-          'EEXIST',
-          'ENOTEMPTY',
-          'ELIFECYCLE',
-          'E404',
-          'E401',
-          'E403',
-        ].includes(reported)
-      )
-        diagnostic = reported;
-      tail = text.slice(-128);
-    });
-    child.once('error', () =>
-      reject(
-        new Error(
-          signal.aborted ? 'EXECUTION_CANCELLED' : 'SANDBOX_UNAVAILABLE',
-        ),
-      ),
-    );
-    child.once('close', (code, exitSignal) =>
-      code === 0
-        ? resolve()
-        : reject(
-            new Error(
-              signal.aborted
-                ? 'EXECUTION_CANCELLED'
-                : `SANDBOX_PROCESS_FAILED: ${phase} exited with ${
-                    code === null
-                      ? `signal ${exitSignal ?? 'unknown'}`
-                      : `code ${code}`
-                  }${diagnostic ? ` (${diagnostic})` : ''}`,
-            ),
-          ),
-    );
-  });
-}
 export function createNodeRuntime(config: NodeRuntimeOptions) {
   const root = resolve(config.root);
+  const bridge = executorDirectory();
+  const executor = bridge ? createExecutorClient(bridge,config.lane??'collection') : undefined;
   if (root.includes(',') || root.includes('\n'))
-    throw new Error('SANDBOX_STORAGE_INVALID');
-  let active = 0;
+    throw new ExecutionError('SANDBOX_STORAGE_INVALID');
+  const slots = config.sharedSlots ?? { active: 0 };
+  let capacityCleanup = cleanupByCapacity.get(slots);
+  if (!capacityCleanup) {
+    capacityCleanup = new Set();
+    cleanupByCapacity.set(slots, capacityCleanup);
+  }
+  const cleanupOwners = capacityCleanup;
+  async function retryOwnedCleanup(signal?: AbortSignal, workspacePath?: string) {
+    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    const owners = [...cleanupOwners].filter(owner => workspacePath === undefined || owner.workspace === workspacePath);
+    if (!owners.length) return;
+    const attempt = Promise.allSettled(owners.map(owner => {
+      owner.attempt ??= Promise.resolve().then(() => owner.release()).then(() => {
+        cleanupOwners.delete(owner);
+      }).finally(() => { owner.attempt = undefined; });
+      return owner.attempt;
+    })).then(() => {});
+    if (!signal) return await attempt;
+    await new Promise<void>((resolve, reject) => {
+      const abortWait = () => {
+        signal.removeEventListener('abort', abortWait);
+        reject(new DOMException('The operation was aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', abortWait, { once: true });
+      if (signal.aborted) abortWait();
+      // Caller cancellation releases only its wait. The original execution
+      // owns this independent mutation/close attempt through its completion.
+      void attempt.then(() => { signal.removeEventListener('abort', abortWait); resolve(); });
+    });
+  }
   let image: Promise<string> | undefined;
+  let engine: ReturnType<typeof createDockerEngine> | undefined;
   async function imageId() {
     image ??= (async () => {
       if (process.platform !== 'linux')
-        throw new Error('SANDBOX_REQUIRES_LINUX');
-      const runtimes = JSON.parse(
-        (
-          await exec('docker', ['info', '--format', '{{json .Runtimes}}'], {
-            timeout: 10000,
-          })
-        ).stdout,
-      );
-      if (!Object.hasOwn(runtimes, 'runsc'))
-        throw new Error('SANDBOX_GVISOR_REQUIRED');
-      const args = runtimes.runsc.runtimeArgs ?? [];
-      if (!args.includes('--host-uds=open') && !args.includes('--host-uds=all'))
-        throw new Error('SANDBOX_BRIDGE_REQUIRED');
-      const id = (
-        await exec(
-          'docker',
-          [
-            'image',
-            'inspect',
-            config.image ?? 'omniweaver-executor:node24',
-            '--format',
-            '{{.Id}}',
-          ],
-          { timeout: 10000 },
-        )
-      ).stdout.trim();
-      if (!/^sha256:[a-f0-9]{64}$/.test(id))
-        throw new Error('SANDBOX_IMAGE_INVALID');
-      return id;
+        throw new ExecutionError('SANDBOX_REQUIRES_LINUX');
+      engine ??= createDockerEngine();
+      return await engine.imageId(config.image ?? 'omniweaver-executor:node24');
     })().catch((error) => {
       image = undefined;
       throw error;
@@ -275,21 +151,35 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
     }
   }
   async function execute(options: ExecuteOptions): Promise<JsonValue> {
+    const phase = (value: ExecutionPhase) => {
+      try {
+        options.onPhase?.(value);
+      } catch {
+        // An optional diagnostic sink cannot own execution or cleanup.
+      }
+    };
     const limits = { ...defaultLimits, ...options.limits };
     for (const value of Object.values(limits))
       if (!Number.isSafeInteger(value) || value <= 0)
-        throw new Error('INVALID_LIMIT');
+        throw new ExecutionError('INVALID_LIMIT');
     if (options.workspaceId) validWorkspaceId(options.workspaceId);
-    if (options.signal?.aborted) throw new Error('EXECUTION_CANCELLED');
-    const input = JSON.stringify(options.input);
-    if (input.length > limits.maxMessageChars) throw new Error('INPUT_LIMIT');
-    while (active >= (config.maxConcurrent ?? 4)) {
-      if (!options.waitForCapacity || !options.signal)
-        throw new Error('EXECUTION_LIMIT');
-      await delay(100, undefined, { signal: options.signal });
+    if (options.signal?.aborted) throw new ExecutionError('EXECUTION_CANCELLED');
+    const capacitySignal =
+      options.signal ??
+      (config.sharedSlots ? AbortSignal.timeout(limits.timeoutMs) : undefined);
+    phase('capacity');
+    await retryOwnedCleanup(capacitySignal);
+    while (slots.active >= (config.maxConcurrent ?? 4)) {
+      if ((!options.waitForCapacity && !config.sharedSlots) || !capacitySignal)
+        throw new ExecutionError('EXECUTION_LIMIT');
+      await delay(100, undefined, { signal: capacitySignal });
+      await retryOwnedCleanup(capacitySignal);
     }
-    if (options.signal?.aborted) throw new Error('EXECUTION_CANCELLED');
-    active++;
+    if (capacitySignal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (options.signal?.aborted) throw new ExecutionError('EXECUTION_CANCELLED');
+    // Materialize potentially large inputs only after waiting for a slot.
+    if (JSON.stringify(options.input).length > limits.maxMessageChars) throw new ExecutionError('INPUT_LIMIT');
+    slots.active++;
     const abort = new AbortController();
     let timedOut = false;
     const cancel = () => abort.abort();
@@ -301,6 +191,7 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
     }, limits.timeoutMs);
     const name = 'ow-' + randomUUID();
     let containerAttempted = false;
+    let execution: Promise<void> | undefined;
     let watchdog: ReturnType<typeof spawn> | undefined;
     const started = Date.now();
     let control: string | undefined;
@@ -308,23 +199,40 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
     let artifact: Awaited<ReturnType<typeof mountStorage>> | undefined;
     let rpc: ReturnType<typeof createServer> | undefined;
     let egress: ReturnType<typeof createEgress> | undefined;
+    const activeCalls = new Set<Promise<unknown>>();
     let stopResult = (_error: Error) => {};
-    let preparationStage: 'image' | 'control' | 'artifact' | 'workspace' | 'execute' = 'image';
+    let preparationStage:
+      'image' | 'control' | 'artifact' | 'workspace' | 'execute' = 'image';
+    async function releaseStorage() {
+      watchdog?.kill();
+      const cleanup = await Promise.allSettled([
+        workspace?.close(), artifact?.close(),
+        control ? rm(control, { recursive: true, force: true }) : Promise.resolve(),
+      ]);
+      if (cleanup.some(result => result.status === 'rejected'))
+        throw new ExecutionError('SANDBOX_CLEANUP_FAILED');
+    }
     try {
-      const pinnedImage = await imageId();
-      watchdog = spawn(
-        process.execPath,
-        [
-          fileURLToPath(new URL('./watchdog.mjs', import.meta.url)),
-          name,
-          String(Math.max(1, limits.timeoutMs - (Date.now() - started))),
-        ],
-        { detached: true, stdio: 'ignore', env: process.env },
-      );
-      watchdog.on('error', () => abort.abort());
-      watchdog.unref();
-      if (abort.signal.aborted) throw new Error('EXECUTION_CANCELLED');
+      phase('image');
+      let pinnedImage='';
+      if (!executor) {
+        pinnedImage = await imageId();
+        watchdog = spawn(
+          process.execPath,
+          [
+            fileURLToPath(new URL('./watchdog.mjs', import.meta.url)),
+            name,
+            String(Math.max(1, limits.timeoutMs - (Date.now() - started))),
+            engine!.socketPath,
+          ],
+          { detached: true, stdio: 'ignore', env: process.env },
+        );
+        watchdog.on('error', () => abort.abort());
+        watchdog.unref();
+      }
+      if (abort.signal.aborted) throw new ExecutionError('EXECUTION_CANCELLED');
       preparationStage = 'control';
+      phase('control');
       await mkdir(root, { recursive: true, mode: 0o700 });
       const rootStat = await lstat(root);
       if (
@@ -332,7 +240,14 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
         rootStat.uid !== process.getuid?.() ||
         (rootStat.mode & 0o077) !== 0
       )
-        throw new Error('SANDBOX_STORAGE_INVALID');
+        throw new ExecutionError('SANDBOX_STORAGE_INVALID');
+      if(bridge){
+        const stat=await lstat(bridge);
+        if(!stat.isDirectory()||stat.uid!==process.getuid?.()||(stat.mode&0o077)!==0)
+          throw new ExecutionError('SANDBOX_STORAGE_INVALID');
+        control=join(bridge,name);
+        await mkdir(control,{mode:0o700});
+      }else{
       control = await mkdtemp(join(root, 'control-'));
       await chmod(control, 0o755);
       await writeFile(
@@ -340,13 +255,14 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
         await readFile(new URL('./guest-runner.mjs', import.meta.url)),
         { mode: 0o444 },
       );
+      }
       let executing = false;
       egress = createEgress(
         async (hostname, port, signal) => {
           const connect = executing
             ? options.connect
             : (config.installConnect ?? options.connect);
-          if (!connect) throw new Error('NETWORK_DENIED');
+          if (!connect) throw new ExecutionError('NETWORK_DENIED');
           return connect(hostname, port, signal);
         },
         abort.signal,
@@ -363,6 +279,14 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
       const result = new Promise<JsonValue>((ok, fail) => {
         stopResult = fail;
         rpc = createServer(async (req, res) => {
+          if(executor && !executing && !finished && !abort.signal.aborted && req.url==='/activate' && req.method==='POST'){
+            phase('workspace');
+            executing=true;
+            preparationStage='execute';
+            phase('execute');
+            res.writeHead(204).end();
+            return;
+          }
           if (!executing || finished || abort.signal.aborted) {
             res.writeHead(410);
             res.end();
@@ -396,10 +320,24 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
                 throw new CapabilityError('CAPABILITY_DENIED');
               if (!Array.isArray(message.args))
                 throw new CapabilityError('INVALID_ARGUMENTS');
-              value = await options.capabilities[message.name](
-                message.args,
-                abort.signal,
-              );
+              // A body may finish after another request returned the guest's
+              // result. It must not start new host work after that boundary.
+              if (finished || abort.signal.aborted)
+                throw new CapabilityError('EXECUTION_CANCELLED');
+              const invocation = Promise.resolve().then(() => {
+                if (finished || abort.signal.aborted)
+                  throw new CapabilityError('EXECUTION_CANCELLED');
+                return options.capabilities[message.name](
+                  message.args,
+                  abort.signal,
+                );
+              });
+              activeCalls.add(invocation);
+              try {
+                value = await invocation;
+              } finally {
+                activeCalls.delete(invocation);
+              }
             } else if (req.url === '/result') {
               if (!Object.hasOwn(message, 'value'))
                 throw new CapabilityError('OUTPUT_INVALID');
@@ -446,249 +384,257 @@ export function createNodeRuntime(config: NodeRuntimeOptions) {
       });
       await chmod(join(control, 'rpc.sock'), 0o666);
       preparationStage = 'artifact';
-      let app = join(control, 'app');
-      const dependencies = options.prepared.dependencies ?? {};
-      if (Object.keys(dependencies).length) {
-        const id = createHash('sha256')
-          .update(pinnedImage)
-          .update(options.prepared.code)
-          .update(JSON.stringify(Object.entries(dependencies).sort()))
-          .digest('hex');
-        const directory = join(root, 'artifacts');
-        const lockDirectory = join(root, 'locks');
-        await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
-        const lockKey = createHash('sha256')
-          .update(pinnedImage)
-          .update(JSON.stringify(Object.entries(dependencies).sort()))
-          .digest('hex');
-        const lockPath = join(lockDirectory, lockKey + '.json');
-        // Multiple isolated jobs may use the same compiled module. The artifact
-        // lock protects installation and eviction; it is not a source workspace.
-        // Wait within this execution's deadline rather than rejecting its caller.
-        while (true) {
-          abort.signal.throwIfAborted();
-          try {
-            artifact = await mountStorage(
-              directory,
-              id,
-              config.artifactBytes ?? 512 * 1024 * 1024,
-            );
-            break;
-          } catch (error) {
-            if (!(error instanceof Error) || error.message !== 'WORKSPACE_BUSY')
-              throw error;
-            await delay(100, undefined, { signal: abort.signal });
-          }
-        }
-        app = artifact.path;
-        const ready = join(directory, id + '.ready');
-        const exists = await lstat(ready)
-          .then((s) => s.isFile())
-          .catch(() => false);
-        if (!exists) {
-          await trimArtifacts();
-          // The failed artifact is reset without following any guest-created symlinks.
-          for (const file of await readdir(app))
-            await rm(join(app, file), { recursive: true, force: true });
-          await writeFile(
-            join(app, 'package.json'),
-            JSON.stringify({ private: true, type: 'module', dependencies }),
-            { mode: 0o644 },
-          );
-          await writeFile(join(app, 'entry.mjs'), options.prepared.code, {
-            mode: 0o644,
-          });
-          const lockGuard = lockPath + '.guard';
+      phase('artifact');
+      if(executor){
+        execution=executor.operate('/execute',{
+          id:name,workspaceId:options.workspaceId,
+          timeoutMs:Math.max(1,limits.timeoutMs-(Date.now()-started)),
+          memoryBytes:limits.memoryBytes,diskBytes:limits.diskBytes,
+          dependencies:options.prepared.dependencies??{},code:options.prepared.code,
+        },abort.signal);
+      }else{
+        let app = join(control, 'app');
+        const dependencies = options.prepared.dependencies ?? {};
+        if (Object.keys(dependencies).length) {
+          const id = createHash('sha256')
+            .update(pinnedImage)
+            .update(options.prepared.code)
+            .update(JSON.stringify(Object.entries(dependencies).sort()))
+            .digest('hex');
+          const directory = join(root, 'artifacts');
+          const lockDirectory = join(root, 'locks');
+          await mkdir(lockDirectory, { recursive: true, mode: 0o700 });
+          const lockKey = createHash('sha256')
+            .update(pinnedImage)
+            .update(JSON.stringify(Object.entries(dependencies).sort()))
+            .digest('hex');
+          const lockPath = join(lockDirectory, lockKey + '.json');
+          // Multiple isolated jobs may use the same compiled module. The artifact
+          // lock protects installation and eviction; it is not a source workspace.
+          // Wait within this execution's deadline rather than rejecting its caller.
           while (true) {
             abort.signal.throwIfAborted();
             try {
-              await mkdir(lockGuard);
-              await writeLockOwner(lockGuard);
+              artifact = await mountStorage(
+                directory,
+                id,
+                config.artifactBytes ?? 512 * 1024 * 1024,
+              );
               break;
             } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
+              if (!(error instanceof Error) || error.message !== 'WORKSPACE_BUSY')
                 throw error;
-              const owner = Number(
-                await readFile(join(lockGuard, 'pid'), 'utf8').catch(() => '0'),
-              );
-              if (!(await lockOwnerIsActive(owner, lockGuard))) {
-                await rm(lockGuard, { recursive: true, force: true });
+              await delay(100, undefined, { signal: abort.signal });
+            }
+          }
+          app = artifact.path;
+          const ready = join(directory, id + '.ready');
+          const exists = await lstat(ready)
+            .then((s) => s.isFile())
+            .catch(() => false);
+          if (!exists) {
+            await trimArtifacts();
+            // The failed artifact is reset without following any guest-created symlinks.
+            for (const file of await readdir(app))
+              await rm(join(app, file), { recursive: true, force: true });
+            await writeFile(
+              join(app, 'package.json'),
+              JSON.stringify({ private: true, type: 'module', dependencies }),
+              { mode: 0o644 },
+            );
+            await writeFile(join(app, 'entry.mjs'), options.prepared.code, {
+              mode: 0o644,
+            });
+            const lockGuard = lockPath + '.guard';
+            while (true) {
+              abort.signal.throwIfAborted();
+              try {
+                await mkdir(lockGuard);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
+                  throw error;
+                const owner = Number(
+                  await readFile(join(lockGuard, 'pid'), 'utf8').catch(() => '0'),
+                );
+                if (!(await lockOwnerIsActive(owner, lockGuard))) {
+                  await rm(lockGuard, { recursive: true, force: true });
+                  continue;
+                }
+                await delay(100, undefined, { signal: abort.signal });
                 continue;
               }
-              await new Promise((resolve) => setTimeout(resolve, 100));
+              try {
+                await writeLockOwner(lockGuard);
+              } catch (error) {
+                await rm(lockGuard, { recursive: true, force: true });
+                throw error;
+              }
+              break;
             }
-          }
-          try {
-            const lock = await readFile(lockPath, 'utf8').catch(
-              () => undefined,
-            );
-            if (lock)
-              await writeFile(join(app, 'package-lock.json'), lock, {
-                mode: 0o644,
-              });
-            const installArgs = containerArguments(
-              pinnedImage,
-              name,
-              limits,
-              control,
-              app,
-              true,
-            );
-            if (lock) installArgs.push('ci');
-            containerAttempted = true;
-            await dockerRun(installArgs, abort.signal, 'install');
-            // Never follow a guest-created symlink while retaining the dependency lock.
-            const file = await open(
-              join(app, 'package-lock.json'),
-              constants.O_RDONLY | constants.O_NOFOLLOW,
-            );
             try {
-              const stat = await file.stat();
-              if (!stat.isFile() || stat.size > 8 * 1024 * 1024)
-                throw new Error('SANDBOX_LOCK_INVALID');
-              const resolved = await file.readFile('utf8');
-              JSON.parse(resolved);
-              // Atomic first-writer wins; concurrent artifacts with the same dependency set reuse this lock next time.
-              await writeFile(lockPath, resolved, {
-                mode: 0o600,
-                flag: 'wx',
-              }).catch((error) => {
-                if (error.code !== 'EEXIST') throw error;
-              });
-            } finally {
-              await file.close();
-            }
+              const lock = await readDependencyLock(lockPath);
+              if (lock)
+                await writeFile(join(app, 'package-lock.json'), lock, {
+                  mode: 0o644,
+                });
+              const installConfig = containerConfiguration(
+                pinnedImage,
+                limits,
+                control,
+                app,
+                true,
+                undefined,
+                Boolean(lock),
+              );
+              containerAttempted = true;
+              await engine!.run(name, installConfig, abort.signal, 'install');
+              if (!(await engine!.remove(name)))
+                throw new ExecutionError('SANDBOX_CLEANUP_FAILED');
+              // Never follow a guest-created symlink while retaining the dependency lock.
+              const file = await open(
+                join(app, 'package-lock.json'),
+                constants.O_RDONLY | constants.O_NOFOLLOW,
+              );
+              try {
+                const stat = await file.stat();
+                if (!stat.isFile() || stat.size > maxDependencyLockBytes)
+                  throw new ExecutionError('SANDBOX_LOCK_INVALID');
+                const resolved = await file.readFile('utf8');
+                await publishDependencyLock(lockPath, resolved);
+              } finally {
+                await file.close();
+              }
 
-            // Lockfile stays in the immutable artifact. No host npm invocation or archive extraction.
-            await writeFile(ready, pinnedImage, { mode: 0o600 });
-          } finally {
-            await rm(lockGuard, { recursive: true, force: true });
+              // Lockfile stays in the immutable artifact. No host npm invocation or archive extraction.
+              await writeFile(ready, pinnedImage, { mode: 0o600 });
+            } finally {
+              await rm(lockGuard, { recursive: true, force: true });
+            }
           }
+        } else {
+          await mkdir(app);
+          await writeFile(join(app, 'entry.mjs'), options.prepared.code, {
+            mode: 0o444,
+          });
         }
-      } else {
-        await mkdir(app);
-        await writeFile(join(app, 'entry.mjs'), options.prepared.code, {
-          mode: 0o444,
-        });
-      }
-      preparationStage = 'workspace';
-      if (options.workspaceId)
-        workspace = await mountStorage(
-          join(root, 'workspaces'),
-          options.workspaceId,
-          limits.diskBytes,
-        );
-      executing = true;
-      preparationStage = 'execute';
-      containerAttempted = true;
-      const execution = dockerRun(
-        containerArguments(
-          pinnedImage,
+        preparationStage = 'workspace';
+        phase('workspace');
+        if (options.workspaceId)
+          workspace = await mountStorage(
+            join(root, 'workspaces'),
+            options.workspaceId,
+            limits.diskBytes,
+          );
+        executing = true;
+        preparationStage = 'execute';
+        phase('execute');
+        containerAttempted = true;
+        execution = engine!.run(
           name,
-          limits,
-          control,
-          app,
-          false,
-          workspace
-            ? { path: workspace.path, id: options.workspaceId! }
-            : undefined,
-        ),
-        abort.signal,
-        'execute',
-      );
+          containerConfiguration(
+            pinnedImage,
+            limits,
+            control,
+            app,
+            false,
+            workspace
+              ? { path: workspace.path, id: options.workspaceId! }
+              : undefined,
+          ),
+          abort.signal,
+          'execute',
+        );
+      }
       const aborted = new Promise<never>((_ok, fail) => {
         const reject = () =>
-          fail(new Error(timedOut ? 'SANDBOX_TIMEOUT' : 'EXECUTION_CANCELLED'));
+          fail(new ExecutionError(timedOut ? 'SANDBOX_TIMEOUT' : 'EXECUTION_CANCELLED'));
         abort.signal.addEventListener('abort', reject, { once: true });
         if (abort.signal.aborted) reject();
       });
       const exited = execution.then(
         () =>
           new Promise<never>((_ok, fail) =>
-            setTimeout(() => fail(new Error('OUTPUT_INVALID')), 50),
+            setTimeout(() => fail(new ExecutionError('OUTPUT_INVALID')), 50),
           ),
       );
-      return await Promise.race([result, aborted, exited]);
+      const output=await Promise.race([result, aborted, exited]);
+      // A result message is provisional until the sidecar has reaped every
+      // descendant and published its private workspace.
+      if(executor) await Promise.race([execution,aborted]);
+      return output;
     } catch (error) {
       if (error instanceof GuestError) throw error;
-      if (timedOut) throw new Error('SANDBOX_TIMEOUT');
-      if (options.signal?.aborted) throw new Error('EXECUTION_CANCELLED');
-      if (
-        error instanceof Error &&
-        /^(SANDBOX_|WORKSPACE_|DISK_|INPUT_|OUTPUT_|GUEST_|ENTRY_|CALL_|CAPABILITY_|EXECUTION_)/.test(
-          error.message,
-        )
-      )
-        throw error;
+      if (timedOut) throw new ExecutionError('SANDBOX_TIMEOUT');
+      if (options.signal?.aborted) throw new ExecutionError('EXECUTION_CANCELLED');
+      if (error instanceof ExecutionError) throw error;
       throw preparationFailure(error, preparationStage);
     } finally {
+      phase('cleanup');
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', cancel);
       abort.abort();
-      stopResult(new Error('EXECUTION_CANCELLED'));
+      stopResult(new ExecutionError('EXECUTION_CANCELLED'));
+      // Creation/start may have committed after caller cancellation. Drain their
+      // acknowledgements before checking removal or releasing mounted storage.
+      await execution?.catch(() => {});
       // Kill every descendant in the cgroup before unmounting either filesystem.
       let killed = !containerAttempted;
-      try {
-        let remaining = await exec(
-          'docker',
-          ['ps', '-aq', '--filter', `name=^${name}$`],
-          { timeout: 10000 },
-        );
-        if (remaining.stdout.trim()) {
-          await exec('docker', ['rm', '-f', name], { timeout: 10000 }).catch(
-            () => {},
-          );
-          // Auto-removal and an attached client's signal can race with docker rm.
-          for (let attempt = 0; attempt < 10; attempt++) {
-            remaining = await exec(
-              'docker',
-              ['ps', '-aq', '--filter', `name=^${name}$`],
-              { timeout: 10000 },
-            );
-            if (!remaining.stdout.trim()) break;
-            await new Promise((resolve) => setTimeout(resolve, 100));
-          }
+      if (containerAttempted) {
+        try {
+          killed = await engine!.remove(name);
+        } catch {
+          /* The independent watchdog remains armed when daemon state is unknown. */
         }
-        killed = !remaining.stdout.trim();
-      } catch {
-        /* The independent watchdog remains armed when daemon state is unknown. */
       }
       rpc?.closeAllConnections();
       rpc?.close();
-      egress?.close();
-      if (!killed) {
-        active--;
-        throw new Error('SANDBOX_CLEANUP_FAILED');
+      await egress?.close();
+      // Aborting the guest does not roll back a durable host operation. Keep
+      // its admission/workspace ownership until every started call settles.
+      await Promise.allSettled([...activeCalls]);
+      const release = async () => {
+        if (!killed) {
+          killed = await engine!.remove(name);
+          if (!killed) throw new ExecutionError('SANDBOX_CLEANUP_FAILED');
+        }
+        await releaseStorage();
+        slots.active--;
+      };
+      try {
+        if (!killed) throw new ExecutionError('SANDBOX_CLEANUP_FAILED');
+        await release();
+      } catch {
+        // These are still-owned executions, bounded by the existing capacity.
+        // A later caller shares their original delete/close attempt; no guest
+        // or filesystem ownership is replaced on a lost acknowledgement.
+        cleanupOwners.add({
+          workspace: options.workspaceId ? join(root, 'workspaces', options.workspaceId) : undefined,
+          release,
+        });
+        throw new ExecutionError('SANDBOX_CLEANUP_FAILED');
       }
-      watchdog?.kill();
-      const cleanup = await Promise.allSettled([
-        workspace?.close(),
-        artifact?.close(),
-        control
-          ? rm(control, { recursive: true, force: true })
-          : Promise.resolve(),
-      ]);
-      active--;
-      if (cleanup.some((result) => result.status === 'rejected'))
-        throw new Error('SANDBOX_CLEANUP_FAILED');
     }
   }
   return {
     execute,
     async status() {
       try {
-        return { available: true, image: await imageId() };
+        if(executor)return {available:true,...await executor.status()};
+        return {available:true,image:await imageId()};
       } catch (error) {
         return {
           available: false,
           error:
-            error instanceof Error && /^[A-Z][A-Z_]+$/.test(error.message)
+            error instanceof ExecutionError
               ? error.message
               : 'SANDBOX_UNAVAILABLE',
         };
       }
     },
-    clearWorkspace(id: string) {
+    async clearWorkspace(id: string) {
+      validWorkspaceId(id);
+      await retryOwnedCleanup(undefined, join(root, 'workspaces', id));
+      if(executor)return executor.operate('/clear',{id:'ow-'+randomUUID(),workspaceId:id,timeoutMs:30000});
       return clearStorage(join(root, 'workspaces'), id);
     },
   };

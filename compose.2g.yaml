@@ -1,0 +1,37 @@
+# Optional HTTP collection and remote model budget for the standard stack.
+# Choose only one memory overlay. Docker, the OS and builds need headroom.
+x-support: &support
+  cpus: 0.10
+  mem_limit: 192m
+  memswap_limit: 192m
+services:
+  db:
+    cpus: 0.40
+    mem_limit: 448m
+    memswap_limit: 448m
+    command: [postgres, -c, shared_buffers=48MB, -c, work_mem=2MB, -c, maintenance_work_mem=32MB, -c, jit=off]
+  server:
+    build:
+      args:
+        INSTALL_CHROME: 'false'
+        INSTALL_OBSCURA: 'false'
+    environment:
+      LOW_MEMORY_MODE: 'true'
+      MALLOC_ARENA_MAX: '2'
+    cpus: 0.65
+    mem_limit: 704m
+    memswap_limit: 704m
+  web:
+    cpus: 0.10
+    mem_limit: 64m
+    memswap_limit: 64m
+  executor:
+    cpus: 0.30
+    mem_limit: 256m
+    memswap_limit: 256m
+  executor-workflow:
+    cpus: 0.35
+    mem_limit: 192m
+    memswap_limit: 192m
+  executor-auxiliary: *support
+  executor-computation: *support

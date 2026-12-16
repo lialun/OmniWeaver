@@ -1,0 +1,31 @@
+# Optional single-owner, HTTP-only trial on top of compose.standard.yaml.
+# These are aggregate service limits. The OS and Docker need separate headroom.
+x-small-worker: &small-worker
+  cpus: 0.10
+  mem_limit: 96m
+  memswap_limit: 96m
+services:
+  db:
+    cpus: 0.15
+    mem_limit: 128m
+    memswap_limit: 128m
+    command: [postgres, -c, shared_buffers=24MB, -c, work_mem=1MB, -c, max_connections=16, -c, maintenance_work_mem=16MB, -c, jit=off]
+  server:
+    build:
+      args:
+        INSTALL_CHROME: 'false'
+        INSTALL_OBSCURA: 'false'
+    environment:
+      LOW_MEMORY_MODE: 'true'
+      MALLOC_ARENA_MAX: '2'
+    cpus: 0.40
+    mem_limit: 480m
+    memswap_limit: 480m
+  web:
+    cpus: 0.05
+    mem_limit: 32m
+    memswap_limit: 32m
+  executor: *small-worker
+  executor-workflow: *small-worker
+  executor-auxiliary: *small-worker
+  executor-computation: *small-worker

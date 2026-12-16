@@ -41,6 +41,25 @@ function parseRecentWindow(value: string) {
   return seconds;
 }
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const nodeContractFields = [
+  'description',
+  'inputSchema',
+  'outputSchema',
+  'bindings',
+  'when',
+  'join',
+  'forEach',
+  'tables',
+  'createTables',
+  'httpAuthConnectionIds',
+  'browserSourceIds',
+  'browserFrameOrigins',
+  'tools',
+  'mcp',
+  'timeoutSeconds',
+  'maxCalls',
+  'outputFields',
+];
 interface Node {
   id: string;
   name: string;
@@ -57,11 +76,13 @@ interface Node {
   browserSourceIds?: string[];
   httpAuthConnectionIds?: string[];
   browserFrameOrigins?: string[];
-  code: string;
+  code?: string;
+  modelCall?: {prompt:string;includeInput?:boolean;useTools?:boolean;[key:string]:unknown};
   dependsOn: string[];
   tools: string[];
-  mcp: Array<{ connectionId: string; tools: string[] }>;
+  mcp: Array<{ connectionId: string; bindingId?: string; tools: string[] }>;
   timeoutSeconds: number;
+  maxCalls?: number;
 }
 interface Definition {
   name: string;
@@ -69,6 +90,7 @@ interface Definition {
   nodes: Node[];
   enabled: boolean;
   intervalSeconds: number;
+  retryMinutes?:number[];
   timeoutSeconds: number;
   input: unknown;
   datasets?: Array<{
@@ -86,10 +108,13 @@ interface Definition {
   dataFlow?: WorkflowSummary['dataFlow'];
   onTable?: {
     tableId: string;
+    where?: Record<string, unknown>;
     operations: string[];
     batchSize: number;
+    select?: string[];
     recentWindowSeconds?: number;
   };
+  onSourceFailure?: {sourceIds:string[]};
   onCollection?: {
     committedSince?: string;
     prioritySourceIds?: string[];
@@ -134,6 +159,7 @@ interface Step {
 interface Run {
   retryOfRunId?: string;
   retryAttempt?: number;
+  retryLimit?:number;
   retryAt?: string | null;
   itemFailures?: number;
   id: string;
@@ -161,6 +187,7 @@ type RunSummary = Pick<
   | 'trigger'
   | 'itemFailures'
   | 'retryOfRunId'
+  | 'retryLimit'
   | 'retryAttempt'
   | 'retryAt'
 >;
@@ -201,7 +228,11 @@ async function api<T>(
       'Service unavailable; try again shortly',
     ),
   }));
-  if (!r.ok) throw new Error(v.message ?? v.error ?? `HTTP ${r.status}`);
+  if (!r.ok)
+    throw Object.assign(new Error(v.message ?? v.error ?? `HTTP ${r.status}`), {
+      code: typeof v.error === 'string' ? v.error : undefined,
+      status: r.status,
+    });
   return v as T;
 }
 const status = (s: string) =>
@@ -219,8 +250,8 @@ const runStatus = (r: RunSummary) =>
     ? tr('等待自动重试', 'Waiting for automatic retry')
     : r.trigger === 'retry' && r.status === 'running'
       ? tr(
-          `自动重试中（${r.retryAttempt ?? 1}/2）`,
-          `Automatic retry (${r.retryAttempt ?? 1}/2)`,
+          `自动重试中（${r.retryAttempt ?? 1}/${r.retryLimit??2}）`,
+          `Automatic retry (${r.retryAttempt ?? 1}/${r.retryLimit??2})`,
         )
       : r.status === 'succeeded' && r.itemFailures
         ? tr(
@@ -236,7 +267,7 @@ const jsonText = (v: unknown) =>
       : JSON.stringify(v, null, 2);
 
 /** Cards are derived only from named, structured platform tool results. */
-export function taskCardPlaceholders(parts: ReadonlyArray<unknown>) {
+export function taskCardPlaceholders(parts: ReadonlyArray<unknown>, resultView: (name:unknown)=>string|undefined) {
   const refs = new Map<string, string>();
   for (const raw of parts) {
     if (!raw || typeof raw !== 'object') continue;
@@ -255,9 +286,7 @@ export function taskCardPlaceholders(parts: ReadonlyArray<unknown>) {
           : '';
     const actual = name === 'platform_tool_call' ? p.input?.name : name;
     if (
-      !['tasks_save', 'tasks_get', 'tasks_run', 'task_runs_get'].includes(
-        actual ?? '',
-      ) ||
+      (resultView(actual)!=='workflow' && !['tasks_get', 'tasks_run', 'task_runs_get'].includes(actual ?? '')) ||
       p.state !== 'output-available'
     )
       continue;
@@ -531,7 +560,30 @@ class TaskCard {
       if (target.matches('[data-task-dataset-select]'))
         void this.searchData(false);
     });
-    host.addEventListener('focusin', () => this.rememberInspectorPosition());
+    const revealFocusedInspector = () => {
+      const focused = document.activeElement;
+      // Keep the pre-resize anchor even if zoom arrives before the next frame.
+      this.rememberInspectorPosition();
+      requestAnimationFrame(() => {
+        if (
+          focused instanceof HTMLElement &&
+          document.activeElement === focused &&
+          this.q('[data-task-detail]')?.contains(focused) &&
+          focused.checkVisibility()
+        ) {
+          const { owner, top, bottom } = this.inspectorScrollArea();
+          const rect = focused.getBoundingClientRect();
+          if (rect.height <= bottom - top) {
+            if (rect.bottom > bottom)
+              owner.scrollTop += rect.bottom - bottom + 8;
+            else if (rect.top < top) owner.scrollTop += rect.top - top - 8;
+          }
+        }
+        this.rememberInspectorPosition();
+      });
+    };
+    host.addEventListener('focusin', revealFocusedInspector);
+    host.addEventListener('keyup', revealFocusedInspector);
     host.addEventListener('keydown', (e) => {
       const source = e.target;
       if (
@@ -662,13 +714,17 @@ class TaskCard {
   unsaved() {
     this.error(
       tr(
-        '请先保存更改，或在编辑区选择“放弃更改”。刷新会保留草稿。',
-        'Save your changes or choose Discard changes in the editor. Refresh keeps your draft.',
+        '请先保存更改，或在编辑区选择“放弃更改”。刷新工作流数据会保留草稿。',
+        'Save your changes or choose Discard changes in the editor. Refreshing workflow data keeps your draft.',
       ),
     );
     this.inspectorTab = this.selected === '@trigger' ? 'overview' : 'code';
     this.renderInspectorTabs();
     this.openStepInspector();
+  }
+  hasUnsavedChanges() {
+    return this.dirty || this.savingEditor ||
+      [...this.nodeModelPanels.values()].some(panel => panel.hasAttribute('data-model-edited'));
   }
   context(): TaskContext | undefined {
     if (!this.task) return;
@@ -899,7 +955,7 @@ class TaskCard {
     this.q('[data-task-description]').title = d.description;
     this.q('[data-task-meta]').textContent = this.runId
       ? ''
-      : `${tr('版本', 'Revision')} ${task.revision} · ${d.nodes.length} ${tr('个处理步骤', 'processing steps')} · ${task.definition.enabled ? (task.definition.onTable ? tr('数据表变化后运行', 'Run after table changes') : task.definition.onCollection ? tr('采集后自动运行', 'Run after collection') : tr('定时已开启', 'Schedule on')) : task.definition.onCollection || task.definition.onTable ? tr('自动运行已停用', 'Automatic processing off') : tr('手动运行', 'Manual')}${this.runs[0] ? ' · ' + tr('最近 ', 'Latest ') + runStatus(this.runs[0]) : ''}`;
+      : `${tr('版本', 'Revision')} ${task.revision} · ${d.nodes.length} ${tr('个处理步骤', 'processing steps')} · ${task.definition.enabled ? (task.definition.onSourceFailure ? tr('采集失败后运行','Run after collection failure') : task.definition.onTable ? tr('数据表变化后运行', 'Run after table changes') : task.definition.onCollection ? tr('采集后自动运行', 'Run after collection') : tr('定时已开启', 'Schedule on')) : task.definition.onSourceFailure || task.definition.onCollection || task.definition.onTable ? tr('自动运行已停用', 'Automatic processing off') : tr('手动运行', 'Manual')}${this.runs[0] ? ' · ' + tr('最近 ', 'Latest ') + runStatus(this.runs[0]) : ''}`;
     this.q<HTMLButtonElement>('[data-action="run"]').disabled = this.runs.some(
       (r) => r.status === 'running',
     );
@@ -1140,6 +1196,7 @@ class TaskCard {
       this.canvas?.destroy();
       this.canvas = new FlowCanvas(g, nodes, edges, {
         label: tr('任务流程图', 'Task graph'),
+        labelsOnDemand: true,
         resize: () => this.keepInspectorVisible(),
         scroll: () => this.rememberInspectorPosition(),
         select: (id) => {
@@ -1375,12 +1432,12 @@ class TaskCard {
       metrics = taskMetrics(s?.output);
     this.set(
       '[data-task-overview]',
-      `<p class="task-step-description">${esc(n.description || tr('此步骤执行任务中保存的动态代码。', 'This step runs the task’s saved dynamic code.'))}</p><div class="task-step-status" data-status="${esc(s?.status ?? 'definition')}">${esc(s ? status(s.status) : tr('当前配置', 'Current settings'))}${s ? `<span>${this.duration(s.startedAt, s.finishedAt)}</span>` : ''}</div>${s?.errorCode ? `<div class="task-step-error"><strong>${esc(s.errorMessage ?? tr('该步骤未完成，后续步骤没有执行。', 'This step did not complete; its successors were not run.'))}</strong><small>${esc(s.errorCode)}</small><button type="button" class="text-button" data-inspector-tab="input">${tr('检查输入', 'Inspect input')} →</button></div>` : ''}${s?.skipReason ? `<p class="task-muted">${esc(s.skipReason)}</p>` : ''}${n.when ? `<p class="task-muted">${tr('执行条件', 'Condition')}: ${esc(n.when.nodeId)}.${esc(n.when.path ?? '')} = ${esc(JSON.stringify(n.when.equals))}</p>` : ''}${n.forEach ? `<p class="task-muted">${tr('逐条处理', 'For each')} · ${tr('上限', 'Limit')} ${n.forEach.maxItems} · ${n.forEach.onError === 'continue' ? tr('记录单条失败并继续', 'Continue after item errors') : tr('失败即停止', 'Stop on error')}</p>` : ''}${n.tables?.length ? `<details><summary>${tr('数据表权限', 'Table grants')}</summary>${taskValue(n.tables)}</details>` : ''}<h5>${tr('输入来自', 'Input from')}</h5><div class="task-chips">${n.dependsOn.length ? n.dependsOn.map((id) => `<span>${esc(d.nodes.find((p) => p.id === id)?.name ?? id)}</span>`).join('') : `<span>${tr('触发器与任务输入', 'Trigger and task input')}</span>`}</div>${metrics.length ? `<h5>${tr('本次处理', 'This run')}</h5><div class="task-metrics">${metrics.map(([k, v]) => `<div><strong>${v}</strong><span>${esc(k)}</span></div>`).join('')}</div>` : ''}<p class="task-muted">${this.run ? tr('输入、输出和调用记录对应所选的这次运行。', 'Input, output and activity belong to the selected run.') : tr('选择运行记录后，可在这里查看真实输入、输出和处理数量。', 'Choose a run to see its actual input, output and counts.')}</p><div class="task-inspector-links"><button type="button" class="text-button" data-inspector-tab="output">${tr('查看输出', 'View output')} →</button><button type="button" class="text-button" data-inspector-tab="code">${tr('查看代码与设置', 'Code & settings')} →</button></div>`,
+      `<p class="task-step-description">${esc(n.description || (n.modelCall?tr('直接调用模型，等待期间不占用工作流执行器。','Calls a model without holding a workflow executor while waiting.'):tr('此步骤执行任务中保存的动态代码。', 'This step runs the task’s saved dynamic code.')))}</p><div class="task-step-status" data-status="${esc(s?.status ?? 'definition')}">${esc(s ? status(s.status) : tr('当前配置', 'Current settings'))}${s ? `<span>${this.duration(s.startedAt, s.finishedAt)}</span>` : ''}</div>${s?.errorCode ? `<div class="task-step-error"><strong>${esc(s.errorMessage ?? tr('该步骤未完成，后续步骤没有执行。', 'This step did not complete; its successors were not run.'))}</strong><small>${esc(s.errorCode)}</small><button type="button" class="text-button" data-inspector-tab="input">${tr('检查输入', 'Inspect input')} →</button></div>` : ''}${s?.skipReason ? `<p class="task-muted">${esc(s.skipReason)}</p>` : ''}${n.when ? `<p class="task-muted">${tr('执行条件', 'Condition')}: ${esc(n.when.nodeId)}.${esc(n.when.path ?? '')} = ${esc(JSON.stringify(n.when.equals))}</p>` : ''}${n.forEach ? `<p class="task-muted">${tr('逐条处理', 'For each')} · ${tr('上限', 'Limit')} ${n.forEach.maxItems} · ${n.forEach.onError === 'continue' ? tr('记录单条失败并继续', 'Continue after item errors') : tr('失败即停止', 'Stop on error')}</p>` : ''}${n.tables?.length ? `<details><summary>${tr('数据表权限', 'Table grants')}</summary>${taskValue(n.tables)}</details>` : ''}<h5>${tr('输入来自', 'Input from')}</h5><div class="task-chips">${n.dependsOn.length ? n.dependsOn.map((id) => `<span>${esc(d.nodes.find((p) => p.id === id)?.name ?? id)}</span>`).join('') : `<span>${tr('触发器与任务输入', 'Trigger and task input')}</span>`}</div>${metrics.length ? `<h5>${tr('本次处理', 'This run')}</h5><div class="task-metrics">${metrics.map(([k, v]) => `<div><strong>${v}</strong><span>${esc(k)}</span></div>`).join('')}</div>` : ''}<p class="task-muted">${this.run ? tr('输入、输出和调用记录对应所选的这次运行。', 'Input, output and activity belong to the selected run.') : tr('选择运行记录后，可在这里查看真实输入、输出和处理数量。', 'Choose a run to see its actual input, output and counts.')}</p><div class="task-inspector-links"><button type="button" class="text-button" data-inspector-tab="output">${tr('查看输出', 'View output')} →</button><button type="button" class="text-button" data-inspector-tab="code">${tr('查看代码与设置', 'Code & settings')} →</button></div>`,
     );
     const key = `${this.runId}:${this.task.revision}:${n.id}`;
     if (key !== this.editingKey && !this.dirty && !this.savingEditor) {
       this.q('[data-task-editor]').innerHTML =
-        `<p class="task-muted">${this.run ? tr('这是当时运行的代码快照。切换到当前配置后可以修改。', 'This is the run’s code snapshot. Switch to current settings to edit.') : tr('代码、依赖和能力共同决定实际执行行为。', 'Code, dependencies and grants define the execution.')}</p><label>${tr('步骤名称', 'Step name')}<input data-edit-name required value="${esc(n.name)}" ${this.run ? 'readonly' : ''}></label><label>${tr('依赖步骤 ID（逗号分隔）', 'Dependency IDs (comma separated)')}<input data-edit-deps value="${esc(n.dependsOn.join(', '))}" ${this.run ? 'readonly' : ''}></label><label>${tr('执行代码', 'Code')}<textarea class="task-code" data-edit-code required spellcheck="false" aria-label="${tr('执行代码', 'Code')}" ${this.run ? 'readonly' : ''}>${esc(n.code)}</textarea></label><details><summary>${tr('输入输出、分流与资源配置', 'Contracts, routing & resources')}</summary><textarea class="task-code" data-edit-contract aria-label="${tr('步骤协议配置', 'Step contract')}" ${this.run ? 'readonly' : ''}>${esc(JSON.stringify(Object.fromEntries(['description', 'inputSchema', 'outputSchema', 'bindings', 'when', 'join', 'forEach', 'tables', 'createTables', 'httpAuthConnectionIds', 'browserSourceIds', 'browserFrameOrigins', 'tools', 'mcp', 'timeoutSeconds', 'outputFields'].filter((k) => Object.hasOwn(n, k)).map((k) => [k, (n as unknown as Record<string, unknown>)[k]])), null, 2))}</textarea></details><details><summary>${tr('允许的能力', 'Allowed capabilities')}</summary><p>${tr('平台工具', 'Platform tools')}: ${esc(n.tools.join(', ') || '—')}</p><p>MCP: ${esc(n.mcp.map((c) => c.tools.join(', ')).join('; ') || '—')}</p></details>${this.run ? `<button type="button" class="button secondary" data-action="current">${tr('编辑当前版本', 'Edit current version')}</button>` : `<button type="button" class="button secondary" data-action="save-node">${tr('保存步骤', 'Save step')}</button>`}`;
+        `<p class="task-muted">${this.run ? tr('这是当时运行的配置快照。切换到当前配置后可以修改。', 'This is the saved run configuration. Switch to current settings to edit.') : n.modelCall ? (n.modelCall.includeInput ? tr('模型会同时收到这条指令和步骤输入。', 'The model receives these instructions and the step input.') : tr('只向模型发送这条指令，不附加步骤输入。', 'Only these instructions are sent to the model.')) : tr('代码、依赖和能力共同决定实际执行行为。', 'Code, dependencies and grants define the execution.')}</p><label>${tr('步骤名称', 'Step name')}<input data-edit-name required value="${esc(n.name)}" ${this.run ? 'readonly' : ''}></label><label>${tr('依赖步骤 ID（逗号分隔）', 'Dependency IDs (comma separated)')}<input data-edit-deps value="${esc(n.dependsOn.join(', '))}" ${this.run ? 'readonly' : ''}></label><label>${n.modelCall?tr('模型指令','Model instructions'):tr('执行代码', 'Code')}<textarea class="task-code" data-edit-code required spellcheck="false" aria-label="${n.modelCall?tr('模型指令','Model instructions'):tr('执行代码', 'Code')}" ${this.run ? 'readonly' : ''}>${esc(n.modelCall?n.modelCall.prompt:(n.code??''))}</textarea></label><details><summary>${tr('输入输出、分流与资源配置', 'Contracts, routing & resources')}</summary><textarea class="task-code" data-edit-contract aria-label="${tr('步骤协议配置', 'Step contract')}" ${this.run ? 'readonly' : ''}>${esc(JSON.stringify(Object.fromEntries(nodeContractFields.filter((k) => Object.hasOwn(n, k)).map((k) => [k, (n as unknown as Record<string, unknown>)[k]])), null, 2))}</textarea></details><details><summary>${tr('允许的能力', 'Allowed capabilities')}</summary><p>${tr('平台工具', 'Platform tools')}: ${esc(n.tools.join(', ') || '—')}</p><p>MCP: ${esc(n.mcp.map((c) => c.tools.join(', ')).join('; ') || '—')}</p></details>${this.run ? `<button type="button" class="button secondary" data-action="current">${tr('编辑当前版本', 'Edit current version')}</button>` : `<button type="button" class="button secondary" data-action="save-node">${tr('保存步骤', 'Save step')}</button>`}`;
       this.editingKey = key;
       this.editorRevision = this.task.revision;
     }
@@ -1392,7 +1449,14 @@ class TaskCard {
     this.set(
       '[data-task-trace]',
       s?.events.length
-        ? `<ol class="task-activity">${s.events.slice().reverse().map((e) => `<li data-status="${esc(e.status)}"><div><strong>${esc(e.name)}</strong><span>${esc(status(e.status))}</span></div><small>${e.startedAt ? esc(new Date(e.startedAt).toLocaleTimeString()) : ''}${e.startedAt ? ` · ${this.duration(e.startedAt, e.finishedAt ?? null)}` : ''}</small></li>`).join('')}</ol>`
+        ? `<ol class="task-activity">${s.events
+            .slice()
+            .reverse()
+            .map(
+              (e) =>
+                `<li data-status="${esc(e.status)}"><div><strong>${esc(e.name)}</strong><span>${esc(status(e.status))}</span></div><small>${e.startedAt ? esc(new Date(e.startedAt).toLocaleTimeString()) : ''}${e.startedAt ? ` · ${this.duration(e.startedAt, e.finishedAt ?? null)}` : ''}</small></li>`,
+            )
+            .join('')}</ol>`
         : `<p class="task-empty-hint">${tr('此步骤暂时没有能力调用记录。', 'No capability calls recorded for this step.')}</p>`,
     );
     this.renderInspectorTabs();
@@ -1625,7 +1689,7 @@ class TaskCard {
         : '';
     this.set(
       '[data-task-overview]',
-      `<p class="task-step-description">${!d.enabled ? tr('自动运行未启用；可按需点击“运行当前版本”。下方保留自动运行配置，开启后才会生效。', 'Automatic runs are off; Run current version remains available. The saved automatic configuration takes effect when enabled.') : d.onTable ? tr('该数据表提交写入或删除后，变化记录进入此流程。', 'Committed table writes or deletes enter this flow.') : d.onCollection ? (d.onCollection.onlyNew ? tr('新内容首次采集成功入库后触发。已入库内容的更新不会触发此任务。', 'First collection commits enter this task.') : tr('采集内容成功入库后，符合范围的新增或更新内容进入此流程。相同内容重复抓取不会重复触发。', 'New or updated matching content enters this flow after collection is committed. Unchanged content does not trigger a run.')) : d.onSchedule ? tr('到达日历计划时，使用保存的输入执行；出刊窗口由工作流计算。', 'Runs at the configured calendar time using saved input; the workflow defines its reporting window.') : d.enabled ? tr('到达配置的时间间隔后，使用任务默认输入运行。', 'Runs with the saved input at the configured interval.') : tr('自动运行未启用；需要时可点击“运行当前版本”。这是运行操作，不是单独的自动触发器。', 'Automatic runs are off. Run current version remains available as an action, not an automatic trigger.')}</p>${d.onCollection ? `<div class="task-trigger-scope"><strong>${esc(title.detail)}</strong><p>${esc(d.onCollection.contentKinds.includes('message') ? tr('包含即时消息', 'Includes IM messages') : tr('不接收即时消息（IM）', 'IM messages are excluded'))} · ${esc(d.onCollection.contentKinds.includes('record') ? tr('包含结构化记录', 'Includes records') : tr('不接收结构化记录', 'Structured records are excluded'))}</p></div>` : ''}${waiting}${calendarPlan}`,
+      `<p class="task-step-description">${!d.enabled ? tr('自动运行未启用；可按需点击“运行当前版本”。下方保留自动运行配置，开启后才会生效。', 'Automatic runs are off; Run current version remains available. The saved automatic configuration takes effect when enabled.') : d.onSourceFailure ? tr('指定来源采集失败时，用失败运行的标识和错误码启动此流程。','Run this flow with the failed collection ID and error code.') : d.onTable ? tr('该数据表提交写入或删除后，变化记录进入此流程。', 'Committed table writes or deletes enter this flow.') : d.onCollection ? (d.onCollection.onlyNew ? tr('新内容首次采集成功入库后触发。已入库内容的更新不会触发此任务。', 'First collection commits enter this task.') : tr('采集内容成功入库后，符合范围的新增或更新内容进入此流程。相同内容重复抓取不会重复触发。', 'New or updated matching content enters this flow after collection is committed. Unchanged content does not trigger a run.')) : d.onSchedule ? tr('到达日历计划时，使用保存的输入执行；出刊窗口由工作流计算。', 'Runs at the configured calendar time using saved input; the workflow defines its reporting window.') : d.enabled ? tr('到达配置的时间间隔后，使用任务默认输入运行。', 'Runs with the saved input at the configured interval.') : tr('自动运行未启用；需要时可点击“运行当前版本”。这是运行操作，不是单独的自动触发器。', 'Automatic runs are off. Run current version remains available as an action, not an automatic trigger.')}</p>${d.onCollection ? `<div class="task-trigger-scope"><strong>${esc(title.detail)}</strong><p>${esc(d.onCollection.contentKinds.includes('message') ? tr('包含即时消息', 'Includes IM messages') : tr('不接收即时消息（IM）', 'IM messages are excluded'))} · ${esc(d.onCollection.contentKinds.includes('record') ? tr('包含结构化记录', 'Includes records') : tr('不接收结构化记录', 'Structured records are excluded'))}</p></div>` : ''}${waiting}${calendarPlan}`,
     );
     const key = `trigger:${this.runId}:${this.task!.revision}`;
     if (key !== this.editingKey && !this.dirty && !this.savingEditor) {
@@ -1633,7 +1697,7 @@ class TaskCard {
         ? 'calendar'
         : d.onTable
           ? 'table'
-          : d.onCollection
+          : d.onSourceFailure ? 'failure' : d.onCollection
             ? 'collection'
             : 'interval';
       const order = d.onCollection?.recentWindowSeconds
@@ -1642,7 +1706,7 @@ class TaskCard {
           ? 'source'
           : 'oldest';
       this.q('[data-task-trigger-settings]').innerHTML =
-        `<fieldset ${this.run ? 'disabled' : ''}><label>${tr('自动触发类型', 'Automatic trigger')}<select data-trigger-mode><option value="collection" ${mode === 'collection' ? 'selected' : ''}>${tr('采集后触发', 'After collection')}</option><option value="table" ${mode === 'table' ? 'selected' : ''}>${tr('数据表变化后触发', 'After table changes')}</option><option value="calendar" ${mode === 'calendar' ? 'selected' : ''}>${tr('固定日历时间（日 / 周 / 月）', 'Calendar time (day / week / month)')}</option><option value="interval" ${mode === 'interval' ? 'selected' : ''}>${tr('按时间间隔', 'Time interval')}</option></select></label><div data-trigger-mode-section="collection"><h5>${tr('接收的内容类型', 'Accepted content')}</h5><div class="task-kind-options">${[
+        `<fieldset ${this.run ? 'disabled' : ''}><label>${tr('自动触发类型', 'Automatic trigger')}<select data-trigger-mode><option value="collection" ${mode === 'collection' ? 'selected' : ''}>${tr('采集后触发', 'After collection')}</option><option value="failure" ${mode === 'failure' ? 'selected' : ''}>${tr('采集失败后触发', 'After a collection failure')}</option><option value="table" ${mode === 'table' ? 'selected' : ''}>${tr('数据表变化后触发', 'After table changes')}</option><option value="calendar" ${mode === 'calendar' ? 'selected' : ''}>${tr('固定日历时间（日 / 周 / 月）', 'Calendar time (day / week / month)')}</option><option value="interval" ${mode === 'interval' ? 'selected' : ''}>${tr('按时间间隔', 'Time interval')}</option></select></label><div data-trigger-mode-section="failure"><p class="task-muted">${tr('只接收启用后的新失败。输入包含数据源标识、运行标识与错误码，不含日志。','Only new failures after activation are delivered. Input contains the source ID, run ID and error code without logs.')}</p></div><div data-trigger-mode-section="collection"><h5>${tr('接收的内容类型', 'Accepted content')}</h5><div class="task-kind-options">${[
           ['document', tr('文档', 'Documents')],
           ['message', tr('即时消息（IM）', 'IM messages')],
           ['record', tr('结构化记录', 'Records')],
@@ -1653,7 +1717,7 @@ class TaskCard {
           )
           .join(
             '',
-          )} </div>${this.sourcePicker('scope', d.onCollection?.sourceIds ?? [])}<p class="task-muted" data-source-load-state role="status"></p><button type="button" class="text-button" data-source-retry hidden>${tr('重新读取来源', 'Retry source list')}</button><label>${tr('处理顺序', 'Processing order')}<select data-collection-order>${[
+          )} </div></div><div data-source-scope-controls>${this.sourcePicker('scope', d.onSourceFailure?.sourceIds ?? d.onCollection?.sourceIds ?? [])}<p class="task-muted" data-source-load-state role="status"></p><button type="button" class="text-button" data-source-retry hidden>${tr('重新读取来源', 'Retry source list')}</button></div><div data-trigger-mode-section="collection"><label>${tr('处理顺序', 'Processing order')}<select data-collection-order>${[
           ['oldest', tr('按入库顺序', 'Collection commit order')],
           ['recent', tr('近期内容优先', 'Recent content first')],
           ['source', tr('指定来源优先', 'Specific sources first')],
@@ -1664,14 +1728,14 @@ class TaskCard {
           )
           .join(
             '',
-          )}</select></label><label data-collection-recent ${order === 'recent' ? '' : 'hidden'}>${tr('近期窗口（分钟）', 'Recent window (minutes)')}<input data-trigger-recent-minutes type="number" min="1" max="10080" step="any" ${order === 'recent' ? 'required' : ''} value="${d.onCollection?.recentWindowSeconds ? d.onCollection.recentWindowSeconds / 60 : ''}"><small>${tr('窗口内新增内容先于更新，各自最新采集的优先；每四批至少一批处理最早待办。', 'Prefer new items before updates, newest first within this window; serve the oldest backlog at least every fourth batch.')}</small></label>${this.sourcePicker('priority', d.onCollection?.prioritySourceIds ?? [])}<label>${tr('每批处理数量', 'Items per batch')}<input data-trigger-batch type="number" min="1" max="20" value="${d.onCollection?.batchSize ?? 3}"></label><label class="task-auto-toggle"><input type="checkbox" data-trigger-only-new ${d.onCollection?.onlyNew ? 'checked' : ''}><span>${tr('仅新增内容', 'New items only')}</span></label><label>${tr('最早入库时间（可选）', 'Earliest collection commit (optional)')}<input data-trigger-committed-since value="${esc(d.onCollection?.committedSince ?? '')}" placeholder="2026-01-01T00:00:00+08:00"><small>${tr('填写含时区的时间。更早入库的原始数据仍可手动回放。', 'Use a timestamp with a timezone. Older items remain available to replay.')}</small></label><p class="task-muted">${tr('扩展范围会保留待办；缩小或替换范围从保存时开始。关闭自动运行仍可手动运行，等待处理会保留。', 'Expanding the scope retains pending work; narrowing or replacing it starts at save time. With automatic runs off, manual runs remain available and pending events are retained.')}</p></div><div data-trigger-mode-section="table"><label>${tr('数据表标识', 'Table ID')}<input data-trigger-table-id required value="${esc(d.onTable?.tableId ?? '')}" placeholder="${tr('在“数据表”中查看标识', 'Find the ID in Data tables')}"></label><div class="task-kind-options">${['put', 'delete'].map((operation) => `<label><input type="checkbox" data-trigger-operation value="${operation}" ${(d.onTable?.operations ?? ['put', 'delete']).includes(operation) ? 'checked' : ''}>${operation === 'put' ? tr('写入或更新', 'Write or update') : tr('删除', 'Delete')}</label>`).join('')}</div><label>${tr('每批变化数', 'Changes per batch')}<input data-trigger-table-batch type="number" min="1" max="20" value="${d.onTable?.batchSize ?? 5}"></label><label>${tr('近期数据优先（分钟，可留空）', 'Prefer recent data (minutes, optional)')}<input data-trigger-table-recent-minutes type="number" min="1" max="10080" step="any" value="${d.onTable?.recentWindowSeconds ? d.onTable.recentWindowSeconds / 60 : ''}"><small>${tr('窗口内最新提交的变化优先；每四批至少一批处理最早待办。适用于处理最新状态的流程；需要严格顺序时请留空。', 'Prefer newest commits in this window; serve the oldest backlog at least every fourth batch. Use for latest-state workflows; leave blank for strict commit order.')}</small></label><p class="task-muted">${tr('新订阅从保存时开始；相同记录未变更时不会触发。', 'Changing the table or operations starts a new scope at save time; ordering edits preserve pending work. Unchanged rows emit no changes.')}</p></div><details><summary>${tr('业务输入输出声明', 'Business inputs & outputs')}</summary><p>${tr('声明用于关系图和流程说明；读写权限与触发方式仍单独校验。', 'Declarations describe the graph; access grants and triggers are validated separately.')}</p><label>${tr('输入表标识（逗号分隔）', 'Input table IDs (comma separated)')}<input data-flow-input-tables value="${esc(d.dataFlow?.inputs.join(', ') ?? '')}"></label><label>${tr('输出表标识（逗号分隔）', 'Output table IDs (comma separated)')}<input data-flow-output-tables value="${esc(d.dataFlow?.outputs.join(', ') ?? '')}"></label><label>${tr('引用工作流结果集（JSON，可留空）', 'Input workflow datasets (JSON, optional)')}<textarea data-flow-dataset-inputs>${esc(d.dataFlow?.datasetInputs?.length ? JSON.stringify(d.dataFlow.datasetInputs, null, 2) : '')}</textarea></label><label>${tr('输入说明', 'Input description')}<textarea data-flow-input-description maxlength="1000">${esc(d.dataFlow?.inputDescription ?? '')}</textarea></label><label>${tr('输出与最终去向说明', 'Output & destination description')}<textarea data-flow-output-description maxlength="1000">${esc(d.dataFlow?.outputDescription ?? '')}</textarea></label></details><details><summary>${tr('默认输入与参数结构', 'Default input & schema')}</summary><label>JSON<input data-trigger-input value="${esc(JSON.stringify(d.input))}"></label><label>JSON Schema<textarea class="task-code" data-trigger-input-schema ${this.run ? 'readonly' : ''}>${esc(d.inputSchema === undefined ? '' : JSON.stringify(d.inputSchema, null, 2))}</textarea></label></details><div data-trigger-mode-section="calendar"><label>${tr('计划周期', 'Frequency')}<select data-calendar-frequency><option value="daily" ${!d.onSchedule || d.onSchedule.frequency === 'daily' ? 'selected' : ''}>${tr('每天', 'Daily')}</option><option value="weekly" ${d.onSchedule?.frequency === 'weekly' ? 'selected' : ''}>${tr('每周', 'Weekly')}</option><option value="monthly" ${d.onSchedule?.frequency === 'monthly' ? 'selected' : ''}>${tr('每月', 'Monthly')}</option></select></label><label data-calendar-weekday-row>${tr('星期', 'Day of week')}<select data-calendar-weekday>${[1, 2, 3, 4, 5, 6, 7].map((day) => `<option value="${day}" ${(d.onSchedule?.weekday ?? 1) === day ? 'selected' : ''}>${tr('周' + ['一', '二', '三', '四', '五', '六', '日'][day - 1], ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][day - 1])}</option>`).join('')}</select></label><label data-calendar-day-row>${tr('每月几日', 'Day of month')}<input data-calendar-day type="number" min="1" max="31" step="1" value="${d.onSchedule?.day ?? 1}"></label><label>${tr('执行时间', 'Time')}<input data-calendar-time type="time" step="60" value="${esc(d.onSchedule?.time ?? '08:00')}"></label><label>${tr('时区', 'Time zone')}<input data-calendar-zone value="${esc(d.onSchedule?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)}" placeholder="Asia/Shanghai"></label><small>${tr('使用完整时区名称，例如 Asia/Shanghai、Europe/London 或 UTC。计划按此时区计算；业务统计窗口由工作流定义。不存在的月内日期跳过，夏令时缺失时刻顺延，重复时刻每天只执行一次。', 'Use an IANA zone such as Asia/Shanghai, Europe/London or UTC. The workflow defines its reporting window. Missing month dates are skipped; DST gaps shift forward and repeated times run once per day.')}</small><p class="task-muted">${tr('停机错过多个时刻时，仅补执行最近一期；手动运行不改变下一次计划时间。', 'After downtime, run only the latest missed occurrence. Manual runs do not shift the next calendar time.')}</p></div><div data-trigger-mode-section="interval"><label>${tr('运行间隔（分钟）', 'Interval (minutes)')}<input data-trigger-interval type="number" min="1" value="${d.intervalSeconds / 60}"></label></div><label class="task-auto-toggle"><input type="checkbox" data-trigger-enabled ${d.enabled ? 'checked' : ''}><span>${tr('启用工作流自动触发', 'Enable automatic triggers for this workflow')}</span></label>${!this.run ? `<button type="button" class="button secondary" data-action="save-trigger">${tr('保存触发方式', 'Save trigger')}</button>` : ''}</fieldset>${this.run ? `<p class="task-muted">${tr('当前显示历史配置，编辑请切回当前版本。', 'Historical settings are read only. Switch to the current version to edit.')}</p><button type="button" class="text-button" data-action="current">${tr('编辑当前版本', 'Edit current version')}</button>` : ''}`;
+          )}</select></label><label data-collection-recent ${order === 'recent' ? '' : 'hidden'}>${tr('近期窗口（分钟）', 'Recent window (minutes)')}<input data-trigger-recent-minutes type="number" min="1" max="10080" step="any" ${order === 'recent' ? 'required' : ''} value="${d.onCollection?.recentWindowSeconds ? d.onCollection.recentWindowSeconds / 60 : ''}"><small>${tr('窗口内新增内容先于更新，各自最新采集的优先；每四批至少一批处理最早待办。', 'Prefer new items before updates, newest first within this window; serve the oldest backlog at least every fourth batch.')}</small></label>${this.sourcePicker('priority', d.onCollection?.prioritySourceIds ?? [])}<label>${tr('每批处理数量', 'Items per batch')}<input data-trigger-batch type="number" min="1" max="20" value="${d.onCollection?.batchSize ?? 3}"></label><label class="task-auto-toggle"><input type="checkbox" data-trigger-only-new ${d.onCollection?.onlyNew ? 'checked' : ''}><span>${tr('仅新增内容', 'New items only')}</span></label><label>${tr('最早入库时间（可选）', 'Earliest collection commit (optional)')}<input data-trigger-committed-since value="${esc(d.onCollection?.committedSince ?? '')}" placeholder="2026-01-01T00:00:00+08:00"><small>${tr('填写含时区的时间。更早入库的原始数据仍可手动回放。', 'Use a timestamp with a timezone. Older items remain available to replay.')}</small></label><p class="task-muted">${tr('扩展范围会保留待办；缩小或替换范围从保存时开始。关闭自动运行仍可手动运行，等待处理会保留。', 'Expanding the scope retains pending work; narrowing or replacing it starts at save time. With automatic runs off, manual runs remain available and pending events are retained.')}</p></div><div data-trigger-mode-section="table"><label>${tr('数据表标识', 'Table ID')}<input data-trigger-table-id required value="${esc(d.onTable?.tableId ?? '')}" placeholder="${tr('在“数据表”中查看标识', 'Find the ID in Data tables')}"></label><div class="task-kind-options">${['put', 'delete'].map((operation) => `<label><input type="checkbox" data-trigger-operation value="${operation}" ${(d.onTable?.operations ?? ['put', 'delete']).includes(operation) ? 'checked' : ''}>${operation === 'put' ? tr('写入或更新', 'Write or update') : tr('删除', 'Delete')}</label>`).join('')}</div><label>${tr('每批变化数', 'Changes per batch')}<input data-trigger-table-batch type="number" min="1" max="20" value="${d.onTable?.batchSize ?? 5}"></label><label>${tr('近期数据优先（分钟，可留空）', 'Prefer recent data (minutes, optional)')}<input data-trigger-table-recent-minutes type="number" min="1" max="10080" step="any" value="${d.onTable?.recentWindowSeconds ? d.onTable.recentWindowSeconds / 60 : ''}"><small>${tr('窗口内最新提交的变化优先；每四批至少一批处理最早待办。适用于处理最新状态的流程；需要严格顺序时请留空。', 'Prefer newest commits in this window; serve the oldest backlog at least every fourth batch. Use for latest-state workflows; leave blank for strict commit order.')}</small></label><p class="task-muted">${tr('新订阅从保存时开始；相同记录未变更时不会触发。', 'Changing the table or operations starts a new scope at save time; ordering edits preserve pending work. Unchanged rows emit no changes.')}</p></div><details><summary>${tr('业务输入输出声明', 'Business inputs & outputs')}</summary><p>${tr('声明用于关系图和流程说明；读写权限与触发方式仍单独校验。', 'Declarations describe the graph; access grants and triggers are validated separately.')}</p><label>${tr('输入表标识（逗号分隔）', 'Input table IDs (comma separated)')}<input data-flow-input-tables value="${esc(d.dataFlow?.inputs.join(', ') ?? '')}"></label><label>${tr('输出表标识（逗号分隔）', 'Output table IDs (comma separated)')}<input data-flow-output-tables value="${esc(d.dataFlow?.outputs.join(', ') ?? '')}"></label><label>${tr('引用工作流结果集（JSON，可留空）', 'Input workflow datasets (JSON, optional)')}<textarea data-flow-dataset-inputs>${esc(d.dataFlow?.datasetInputs?.length ? JSON.stringify(d.dataFlow.datasetInputs, null, 2) : '')}</textarea></label><label>${tr('输入说明', 'Input description')}<textarea data-flow-input-description maxlength="1000">${esc(d.dataFlow?.inputDescription ?? '')}</textarea></label><label>${tr('输出与最终去向说明', 'Output & destination description')}<textarea data-flow-output-description maxlength="1000">${esc(d.dataFlow?.outputDescription ?? '')}</textarea></label></details><details><summary>${tr('默认输入与参数结构', 'Default input & schema')}</summary><label>JSON<input data-trigger-input value="${esc(JSON.stringify(d.input))}"></label><label>JSON Schema<textarea class="task-code" data-trigger-input-schema ${this.run ? 'readonly' : ''}>${esc(d.inputSchema === undefined ? '' : JSON.stringify(d.inputSchema, null, 2))}</textarea></label></details><div data-trigger-mode-section="calendar"><label>${tr('计划周期', 'Frequency')}<select data-calendar-frequency><option value="daily" ${!d.onSchedule || d.onSchedule.frequency === 'daily' ? 'selected' : ''}>${tr('每天', 'Daily')}</option><option value="weekly" ${d.onSchedule?.frequency === 'weekly' ? 'selected' : ''}>${tr('每周', 'Weekly')}</option><option value="monthly" ${d.onSchedule?.frequency === 'monthly' ? 'selected' : ''}>${tr('每月', 'Monthly')}</option></select></label><label data-calendar-weekday-row>${tr('星期', 'Day of week')}<select data-calendar-weekday>${[1, 2, 3, 4, 5, 6, 7].map((day) => `<option value="${day}" ${(d.onSchedule?.weekday ?? 1) === day ? 'selected' : ''}>${tr('周' + ['一', '二', '三', '四', '五', '六', '日'][day - 1], ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][day - 1])}</option>`).join('')}</select></label><label data-calendar-day-row>${tr('每月几日', 'Day of month')}<input data-calendar-day type="number" min="1" max="31" step="1" value="${d.onSchedule?.day ?? 1}"></label><label>${tr('执行时间', 'Time')}<input data-calendar-time type="time" step="60" value="${esc(d.onSchedule?.time ?? '08:00')}"></label><label>${tr('时区', 'Time zone')}<input data-calendar-zone value="${esc(d.onSchedule?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)}" placeholder="Asia/Shanghai"></label><small>${tr('使用完整时区名称，例如 Asia/Shanghai、Europe/London 或 UTC。计划按此时区计算；业务统计窗口由工作流定义。不存在的月内日期跳过，夏令时缺失时刻顺延，重复时刻每天只执行一次。', 'Use an IANA zone such as Asia/Shanghai, Europe/London or UTC. The workflow defines its reporting window. Missing month dates are skipped; DST gaps shift forward and repeated times run once per day.')}</small><p class="task-muted">${tr('停机错过多个时刻时，仅补执行最近一期；手动运行不改变下一次计划时间。', 'After downtime, run only the latest missed occurrence. Manual runs do not shift the next calendar time.')}</p></div><div data-trigger-mode-section="interval"><label>${tr('运行间隔（分钟）', 'Interval (minutes)')}<input data-trigger-interval type="number" min="1" value="${d.intervalSeconds / 60}"></label></div><label>${tr('失败后重试间隔（分钟）','Retry delays after failure (minutes)')}<input data-retry-minutes value="${esc(d.retryMinutes?.join(', ')??'5, 25')}" placeholder="${tr('留空不自动重试','Blank disables retries')}"></label><p class="task-muted">${tr('最多两次，每次 5–1440 分钟，用逗号分隔。留空关闭自动重试。外部写入可能重复，请先核对。','Up to two delays of 5–1440 minutes, separated by commas. Leave blank to disable. Check for duplicate external writes.')}</p><label class="task-auto-toggle"><input type="checkbox" data-trigger-enabled ${d.enabled ? 'checked' : ''}><span>${tr('启用工作流自动触发', 'Enable automatic triggers for this workflow')}</span></label>${!this.run ? `<button type="button" class="button secondary" data-action="save-trigger">${tr('保存触发方式', 'Save trigger')}</button>` : ''}</fieldset>${this.run ? `<p class="task-muted">${tr('当前显示历史配置，编辑请切回当前版本。', 'Historical settings are read only. Switch to the current version to edit.')}</p><button type="button" class="text-button" data-action="current">${tr('编辑当前版本', 'Edit current version')}</button>` : ''}`;
       this.editingKey = key;
       this.editorRevision = this.task!.revision;
       this.triggerSections();
       this.renderSourceChoices();
     }
     if (
-      d.onCollection &&
+      (d.onCollection||d.onSourceFailure) &&
       !this.sourcesLoaded &&
       !this.sourcesLoading &&
       !this.sourcesError
@@ -1684,6 +1748,7 @@ class TaskCard {
       '[data-trigger-mode-section]',
     ))
       s.hidden = s.dataset.triggerModeSection !== mode;
+    this.q('[data-source-scope-controls]').hidden=mode!=='collection' && mode!=='failure';
     const frequency = this.q<HTMLSelectElement>(
       '[data-calendar-frequency]',
     )?.value;
@@ -1696,7 +1761,7 @@ class TaskCard {
       e.disabled = Boolean(this.run);
     }
     if (
-      mode === 'collection' &&
+      (mode === 'collection' || mode==='failure') &&
       !this.sourcesLoaded &&
       !this.sourcesLoading &&
       !this.sourcesError
@@ -2039,7 +2104,7 @@ class TaskCard {
     this.set(
       '[data-task-run-list]',
       this.runs.length
-        ? `<div class="task-run-cards">${this.runs.map((r) => `<button type="button" class="task-run-card" data-open-run="${esc(r.id)}"><span class="task-run-status" data-status="${esc(r.status)}">${esc(runStatus(r))}</span><div><strong>${esc(new Date(r.startedAt).toLocaleString())}</strong><small>${r.trigger === 'retry' ? tr(`自动重试 ${r.retryAttempt ?? 1}/2`, `Automatic retry ${r.retryAttempt ?? 1}/2`) : r.trigger === 'table' ? tr('数据表变化', 'Table changes') : r.trigger === 'collection' ? tr('采集后触发', 'Collection trigger') : r.trigger === 'schedule' ? tr('定时触发', 'Scheduled') : tr('手动触发', 'Manual')} · v${r.revision}</small></div><span>→</span></button>`).join('')}</div>`
+        ? `<div class="task-run-cards">${this.runs.map((r) => `<button type="button" class="task-run-card" data-open-run="${esc(r.id)}"><span class="task-run-status" data-status="${esc(r.status)}">${esc(runStatus(r))}</span><div><strong>${esc(new Date(r.startedAt).toLocaleString())}</strong><small>${r.trigger === 'retry' ? tr(`自动重试 ${r.retryAttempt ?? 1}/${r.retryLimit??2}`, `Automatic retry ${r.retryAttempt ?? 1}/${r.retryLimit??2}`) : r.trigger === 'source_failure' ? tr('采集失败','Collection failed') : r.trigger === 'table' ? tr('数据表变化', 'Table changes') : r.trigger === 'collection' ? tr('采集后触发', 'Collection trigger') : r.trigger === 'schedule' ? tr('定时触发', 'Scheduled') : tr('手动触发', 'Manual')} · v${r.revision}</small></div><span>→</span></button>`).join('')}</div>`
         : `<p class="task-empty-hint">${tr('还没有运行记录。触发任务后，会在这里留下记录。', 'No runs yet. Trigger the task to create a record.')}</p>`,
     );
     this.q('[data-run-saved-results]').hidden =
@@ -2279,6 +2344,7 @@ class TaskCard {
     if (action === 'refresh') {
       if (this.busy && !this.refreshing) return;
       const button = this.q<HTMLButtonElement>('[data-action="refresh"]');
+      button.focus({ preventScroll: true });
       const ownsFocus = document.activeElement === button;
       button.disabled = true;
       button.textContent = tr('刷新中…', 'Refreshing…');
@@ -2445,34 +2511,21 @@ class TaskCard {
           .value.split(',')
           .map((v) => v.trim())
           .filter(Boolean);
-        n.code = this.q<HTMLTextAreaElement>('[data-edit-code]').value;
+        const program = this.q<HTMLTextAreaElement>('[data-edit-code]').value;
+        if (n.modelCall) {
+          if (!program.trim())
+            this.invalidEditor('[data-edit-code]', tr('请提供模型指令。', 'Provide model instructions.'));
+          n.modelCall.prompt = program;
+        } else n.code = program;
         const contract = this.editorJson(
           '[data-edit-contract]',
           tr('步骤协议配置', 'Step contract'),
         );
-        const keys = [
-          'description',
-          'inputSchema',
-          'outputSchema',
-          'bindings',
-          'when',
-          'join',
-          'forEach',
-          'tables',
-          'createTables',
-          'httpAuthConnectionIds',
-          'browserSourceIds',
-          'browserFrameOrigins',
-          'tools',
-          'mcp',
-          'timeoutSeconds',
-          'outputFields',
-        ];
         if (
           !contract ||
           typeof contract !== 'object' ||
           Array.isArray(contract) ||
-          Object.keys(contract).some((k) => !keys.includes(k))
+          Object.keys(contract).some((k) => !nodeContractFields.includes(k))
         )
           this.invalidEditor(
             '[data-edit-contract]',
@@ -2482,7 +2535,7 @@ class TaskCard {
             ),
           );
         const contractFields = contract as Record<string, unknown>;
-        for (const key of keys) {
+        for (const key of nodeContractFields) {
           if (Object.hasOwn(contractFields, key))
             Object.assign(n, { [key]: contractFields[key] });
           else delete (n as unknown as Record<string, unknown>)[key];
@@ -2496,6 +2549,11 @@ class TaskCard {
         const d = structuredClone(task.definition),
           mode = this.q<HTMLSelectElement>('[data-trigger-mode]').value;
         d.enabled = this.q<HTMLInputElement>('[data-trigger-enabled]').checked;
+        const delays=this.q<HTMLInputElement>('[data-retry-minutes]').value.trim();
+        const schedule=delays?delays.split(/[,，]/).map(s=>s.trim()):[];
+        if(schedule.length>2||schedule.some(text=>!/^\d+$/.test(text)||+text<5||+text>1440))
+          this.invalidEditor('[data-retry-minutes]',tr('请填写最多两个 5 至 1440 的整数，或留空。','Enter up to two whole numbers from 5 to 1440, or leave blank.'));
+        if(d.retryMinutes!==undefined||schedule.join(',')!=='5,25')d.retryMinutes=schedule.map(Number);
         const list = (selector: string) => [
           ...new Set(
             this.q<HTMLInputElement>(selector)
@@ -2597,6 +2655,8 @@ class TaskCard {
             ...(frequency === 'monthly' ? { day } : {}),
           };
         }
+        if(mode==='failure')d.onSourceFailure={sourceIds:this.sourceSelection('scope')};
+        else delete d.onSourceFailure;
         if (mode !== 'table') delete d.onTable;
         if (mode === 'table') {
           delete d.onCollection;
@@ -2604,6 +2664,8 @@ class TaskCard {
             '[data-trigger-table-recent-minutes]',
           );
           d.onTable = {
+            ...(d.onTable?.where && { where: d.onTable.where }),
+            ...(d.onTable?.select && { select: d.onTable.select }),
             ...(recentWindowSeconds !== undefined && { recentWindowSeconds }),
             tableId: this.q<HTMLInputElement>(
               '[data-trigger-table-id]',
@@ -2755,6 +2817,9 @@ export function taskCardContext(host: HTMLElement) {
 export function taskCardHasEdits(host: HTMLElement) {
   return instances.get(host)?.dirty ?? false;
 }
+export function taskCardHasUnsavedChanges(host: HTMLElement) {
+  return instances.get(host)?.hasUnsavedChanges() ?? false;
+}
 export function refreshTaskCard(host: HTMLElement) {
   return instances.get(host)?.refresh();
 }
@@ -2765,26 +2830,40 @@ export function openTaskCardRun(host: HTMLElement, runId: string) {
   return instances.get(host)?.openRun(runId);
 }
 export async function openMcpConnections() {
+  const tokenHelpId = `mcp-token-help-${createClientId()}`;
   const dialog = document.createElement('dialog');
   dialog.className = 'task-resource-dialog task-connection-dialog';
   dialog.setAttribute(
     'aria-label',
     tr('外部 MCP 连接', 'External MCP connections'),
   );
-  dialog.innerHTML = `<header><div><h2>${tr('外部 MCP 连接', 'External MCP connections')}</h2><p>${tr('连接外部工具服务。支持 Streamable HTTP，凭据加密保存。', 'Connect an external tool service using Streamable HTTP. Credentials are encrypted.')}</p></div><button type="button" data-close aria-label="${tr('关闭', 'Close')}">×</button></header><select data-connection aria-label="${tr('选择连接', 'Select connection')}"></select><form><label>${tr('名称', 'Name')}<input name="name" required maxlength="120"></label><label>URL<input name="url" type="url" required></label><label>Bearer Token<input name="token" type="password" autocomplete="new-password" placeholder="${tr('留空保留原凭据', 'Leave blank to keep existing credential')}"></label><div class="task-toolbar"><button class="button primary" type="submit">${tr('保存连接', 'Save connection')}</button><button type="button" class="text-button" data-tools>${tr('检查工具', 'Inspect tools')}</button></div></form><pre data-output role="status"></pre><button type="button" class="button secondary" data-catalog-retry hidden>${tr('重新加载连接', 'Reload connections')}</button>`;
+  dialog.innerHTML = `<header><div><h2>${tr('外部 MCP 连接', 'External MCP connections')}</h2><p>${tr('连接外部工具服务。支持 Streamable HTTP，凭据加密保存。', 'Connect an external tool service using Streamable HTTP. Credentials are encrypted.')}</p></div><button type="button" data-close aria-label="${tr('关闭', 'Close')}">×</button></header><select data-connection aria-label="${tr('选择连接', 'Select connection')}"></select><form><label>${tr('名称', 'Name')}<input name="name" required maxlength="120"></label><label>URL<input name="url" type="url" required></label><div class="task-connection-token"><label for="${tokenHelpId}-value">Bearer Token</label><input id="${tokenHelpId}-value" name="token" type="password" autocomplete="new-password" aria-describedby="${tokenHelpId}"><small id="${tokenHelpId}" data-token-help class="task-muted"></small></div><div class="task-toolbar"><button class="button primary" type="submit">${tr('保存连接', 'Save connection')}</button><button type="button" class="text-button" data-tools>${tr('检查工具', 'Inspect tools')}</button></div></form><pre data-output role="status"></pre><button type="button" class="button secondary" data-catalog-retry hidden>${tr('重新加载连接', 'Reload connections')}</button>`;
   document.body.append(dialog);
   dialog.showModal();
-  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('close', () => {
+    dialog
+      .querySelectorAll<HTMLInputElement>('input[type=password]')
+      .forEach((input) => {
+        input.value = '';
+      });
+    dialog.remove();
+  });
   const close = () => {
     if (
-      !busy &&
-      dirty() &&
-      !window.confirm(
-        tr(
-          '关闭窗口会放弃未保存的更改，是否继续？',
-          'Discard unsaved changes and close?',
-        ),
-      )
+      saving
+        ? !window.confirm(
+            tr(
+              '保存请求仍在处理。关闭窗口不会撤销请求，结果请稍后重新打开查看。是否关闭？',
+              'The save request is still being processed. Closing does not undo it; reopen later to check the result. Close now?',
+            ),
+          )
+        : dirty() &&
+          !window.confirm(
+            tr(
+              '关闭窗口会清除当前草稿，是否继续？',
+              'Discard the current draft and close?',
+            ),
+          )
     )
       return;
     dialog.close();
@@ -2810,10 +2889,12 @@ export async function openMcpConnections() {
     url: string;
     hasToken: boolean;
   }> = [];
+  let pendingCreateId: string | undefined;
   let selectedId = '',
     baselineName = '',
     baselineUrl = '',
     busy = false,
+    saving = false,
     loading = true;
   const dirty = () =>
     field('name').value !== baselineName ||
@@ -2828,7 +2909,31 @@ export async function openMcpConnections() {
       : '';
     for (const input of form.querySelectorAll<HTMLInputElement>('input'))
       input.disabled = busy || loading;
-    retry.disabled = busy;
+    retry.disabled = busy || loading;
+    const current = items.find((item) => item.id === selectedId);
+    const changedUrl = Boolean(current && field('url').value !== baselineUrl);
+    field('token').placeholder =
+      current?.hasToken && !changedUrl
+        ? tr('留空保留现有密钥', 'Leave blank to keep the current credential')
+        : tr(
+            '可选，外部服务要求授权时填写',
+            'Optional, if the external service requires authorization',
+          );
+    dialog.querySelector<HTMLElement>('[data-token-help]')!.textContent =
+      changedUrl && current?.hasToken
+        ? tr(
+            '更改地址会清除原密钥。如新服务需要授权，请填写对应密钥。',
+            'Changing the address clears the stored credential. Enter the new service’s credential if required.',
+          )
+        : current?.hasToken
+          ? tr(
+              '已配置密钥。留空会保留当前密钥，填写新值会替换它。',
+              'A credential is configured. Leave blank to retain it, or enter a new value to replace it.',
+            )
+          : tr(
+              '密钥由外部服务提供；不需要授权的服务可留空。请参阅该服务的接入说明。',
+              'Credentials come from the external service. Leave blank if authorization is not required; consult that service’s setup instructions.',
+            );
   };
   const renderOptions = () => {
     select.innerHTML =
@@ -2842,6 +2947,7 @@ export async function openMcpConnections() {
     select.value = selectedId;
   };
   const populate = () => {
+    pendingCreateId = undefined;
     selectedId = select.value;
     const item = items.find((c) => c.id === selectedId);
     field('name').value = baselineName = item?.name ?? '';
@@ -2850,10 +2956,15 @@ export async function openMcpConnections() {
     out.textContent = '';
     lock();
   };
-  async function load() {
+  async function load(confirmedSave = false) {
     loading = true;
     lock();
-    out.textContent = tr('正在读取连接…', 'Loading connections…');
+    out.textContent = confirmedSave
+      ? tr(
+          '连接已保存，正在刷新列表…',
+          'Connection saved. Refreshing the list…',
+        )
+      : tr('正在读取连接…', 'Loading connections…');
     try {
       const value = await api<{ items: typeof items }>('/task-mcp');
       if (!dialog.isConnected) return false;
@@ -2911,57 +3022,105 @@ export async function openMcpConnections() {
       token: field('token').value,
     };
     busy = true;
+    saving = true;
     lock();
     save.textContent = tr('正在保存…', 'Saving…');
-    out.textContent = '';
+    out.textContent = tr('正在保存连接…', 'Saving connection…');
+    out.tabIndex = -1;
+    out.scrollIntoView({ block: 'nearest' });
+    out.focus({ preventScroll: true });
     void (async () => {
       let metadataSaved = false,
         credentialSaved = !snapshot.token;
       try {
-        const value = await api<{ id: string }>(
-          `/task-mcp${snapshot.id ? '/' + snapshot.id : ''}`,
-          snapshot.id ? 'PUT' : 'POST',
-          { name: snapshot.name, url: snapshot.url },
-        );
+        const id = snapshot.id || (pendingCreateId ??= createClientId());
+        const value = await api<{ id: string }>(`/task-mcp/${id}`, 'PUT', {
+          name: snapshot.name,
+          url: snapshot.url,
+        });
+        if (!value || typeof value.id !== 'string' || value.id !== id)
+          throw new Error(
+            tr(
+              '连接保存结果尚未确认。输入已保留，请先核对连接列表。',
+              'The connection save result is unconfirmed. Your input is retained; check the connection list first.',
+            ),
+          );
         metadataSaved = true;
+        pendingCreateId = undefined;
         selectedId = value.id;
         const entry = {
           id: value.id,
           name: snapshot.name,
           url: snapshot.url,
-          hasToken:
-            items.find((item) => item.id === value.id)?.hasToken ?? false,
+          hasToken: items.some(
+            (item) =>
+              item.id === value.id &&
+              item.url === snapshot.url &&
+              item.hasToken,
+          ),
         };
         items = [...items.filter((item) => item.id !== value.id), entry];
         renderOptions();
         baselineName = snapshot.name;
         baselineUrl = snapshot.url;
         if (snapshot.token) {
-          await api(`/task-mcp/${value.id}/token`, 'PUT', {
-            token: snapshot.token,
-          });
+          out.textContent = tr(
+            '连接信息已保存，正在保存密钥…',
+            'Connection details saved. Saving credential…',
+          );
+          const credential = await api<{ hasToken: boolean }>(
+            `/task-mcp/${value.id}/token`,
+            'PUT',
+            { token: snapshot.token, url: snapshot.url },
+          );
+          if (credential.hasToken !== true)
+            throw new Error('UNCONFIRMED_CREDENTIAL_RESPONSE');
           credentialSaved = true;
+          entry.hasToken = true;
+          renderOptions();
         }
+        saving = false;
         field('token').value = '';
-        if (await load())
-          out.textContent = tr('连接已保存', 'Connection saved');
+        if (!dialog.isConnected) return;
+        const loaded = await load(true);
+        if (!dialog.isConnected) return;
+        if (loaded) out.textContent = tr('连接已保存', 'Connection saved');
         else
           out.textContent = tr(
             '连接已保存，但列表暂时无法刷新。可重新加载连接。',
             'Connection saved, but the list could not refresh. Reload connections.',
           );
       } catch (failure) {
-        out.textContent =
-          metadataSaved && !credentialSaved
+        if (!dialog.isConnected) return;
+        if (!metadataSaved) retry.hidden = false;
+        const endpointChanged =
+          metadataSaved &&
+          !credentialSaved &&
+          failure instanceof Error &&
+          'code' in failure &&
+          failure.code === 'INPUT_CONFLICT';
+        out.textContent = endpointChanged
+          ? tr(
+              '连接地址已变化，密钥未保存。输入已保留，请重新读取连接并核对目标地址后再保存。',
+              'The connection address changed. The credential was not saved. Your input is retained; reload the connection and verify its address before saving.',
+            )
+          : metadataSaved && !credentialSaved
             ? tr(
-                '连接信息已保存，但密钥未保存。输入内容已保留，请重试保存。',
-                'Connection details were saved, but the credential was not. Your input is retained; retry saving.',
+                '连接信息已保存，但密钥保存结果尚未确认。输入内容已保留，请核对后再重试保存。',
+                'Connection details were saved, but the credential save result is unconfirmed. Your input is retained; check before saving again.',
               )
-            : failure instanceof Error
-              ? failure.message
-              : tr('保存失败，请重试。', 'Save failed. Retry.');
+            : failure instanceof TypeError
+              ? tr(
+                  '连接保存结果尚未确认。输入已保留，请先核对连接列表。',
+                  'The connection save result is unconfirmed. Your input is retained; check the connection list first.',
+                )
+              : failure instanceof Error
+                ? failure.message
+                : tr('保存失败，请重试。', 'Save failed. Retry.');
       } finally {
         busy = false;
+        saving = false;
+        snapshot.token = '';
         save.textContent = tr('保存连接', 'Save connection');
         lock();
       }

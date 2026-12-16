@@ -1,6 +1,6 @@
 # Auth event model
 
-`AuthHandler(ctx)` handles exactly one event per isolated Node/gVisor execution.
+`AuthHandler(ctx)` handles exactly one event per isolated Node guest execution.
 
 ## Events
 

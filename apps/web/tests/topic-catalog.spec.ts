@@ -92,7 +92,7 @@ test('catalog keeps source and filters scoped while opening source notes and med
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (url.pathname === '/api/settings') return json({ language: 'zh' });
     if (url.pathname === '/api/tasks') return json({ items: [] });
@@ -267,7 +267,7 @@ test('media catalogs keep images, video, expanded reading and continuous loading
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (url.pathname === '/api/overview')
+    if ((url.pathname === '/api/overview' || url.pathname === '/api/sources/catalog'))
       return json({ sources: [], serverTime: new Date().toISOString() });
     if (url.pathname === '/api/settings') return json({ language: 'zh' });
     if (url.pathname === '/api/tasks') return json({ items: [] });
@@ -324,6 +324,10 @@ test('media catalogs keep images, video, expanded reading and continuous loading
         ),
       });
     if (url.pathname === '/api/storage/status') return json({ volume: null });
+    if (url.pathname === '/api/applications') return json({
+      revision: 1,
+      items: ['topics','collection'].map(id=>({id,title:id,views:id==='collection'?['source.list']:['topic.directory'],state:'enabled',requires:[]})),
+    });
     expect(JSON.parse(url.searchParams.get('where')!)).toEqual({
       section: 'a',
     });

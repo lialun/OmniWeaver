@@ -1,0 +1,49 @@
+:root {
+  --reading-measure: min(70ch, 40em);
+}
+
+/* Reading width is independent of the workbench, media and navigation width. */
+:is(.reader-lead, .reader-field > div, .tc-prose, .article-html) {
+  inline-size: 100%;
+  max-inline-size: var(--reading-measure);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+:is(.reader-lead, .reader-field > div, .tc-prose, .article-html)
+  :is(img, video) {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+:is(.reader-lead, .reader-field > div, .tc-prose, .article-html) pre {
+  max-inline-size: 100%;
+  overflow: auto;
+  white-space: pre;
+}
+
+.reading-table {
+  max-inline-size: 100%;
+  overflow: auto;
+  margin-block: 1em;
+}
+.reading-table > table {
+  inline-size: 100%;
+  border-collapse: collapse;
+}
+.reading-table :is(th, td) {
+  padding: 0.5em 0.75em;
+  border: 1px solid var(--theme-border, #e4e8eb);
+  text-align: start;
+  vertical-align: top;
+}
+.reading-table caption {
+  padding-block: 0.5em;
+  text-align: start;
+  font-weight: 600;
+}
+.reading-table:focus-visible,
+pre[tabindex='0']:focus-visible {
+  outline: 2px solid var(--theme-accent, #226d56);
+  outline-offset: -2px;
+}

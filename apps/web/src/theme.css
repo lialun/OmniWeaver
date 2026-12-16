@@ -1,17 +1,17 @@
 /* Shared palettes keep text readable across regular and muted surfaces. */
 :root {
   color-scheme: light;
-  background: #f8fafb;
-  --theme-canvas: #f8fafb;
+  background: #f7f8fa;
+  --theme-canvas: #f7f8fa;
   --theme-surface: #fff;
-  --theme-surface-muted: #f0f4f5;
-  --theme-hover: #e6eeeb;
-  --theme-sidebar: #f1f5f5;
-  --theme-text: #24343e;
-  --theme-muted: #4f626f;
+  --theme-surface-muted: #f1f3f5;
+  --theme-hover: #e9edf1;
+  --theme-sidebar: #f2f4f6;
+  --theme-text: #202d36;
+  --theme-muted: #53616d;
   --theme-faint: #5b6c77;
-  --theme-border: #dce5e7;
-  --theme-border-strong: #b9cbd1;
+  --theme-border: #dfe5e9;
+  --theme-border-strong: #bac6ce;
   --theme-accent: #076d5c;
   --theme-accent-fill: #08745f;
   --theme-accent-soft: #e8f4ef;
@@ -27,15 +27,26 @@
   --theme-danger-border: #dfb1ad;
   --theme-violet: #69518d;
   --theme-violet-soft: #f0ebf8;
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --shadow-panel: 0 1px 3px #14293805;
+  --shadow-overlay: 0 24px 80px #14293824, 0 4px 16px #1429380a;
+  accent-color: var(--theme-accent);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--theme-muted);
+  opacity: 1;
 }
 :root[data-theme='dark'] {
   color-scheme: dark;
-  background: #101a22;
-  --theme-canvas: #101a22;
-  --theme-surface: #19262f;
-  --theme-surface-muted: #20313b;
-  --theme-hover: #273c45;
-  --theme-sidebar: #15222a;
+  background: #11181f;
+  --theme-canvas: #11181f;
+  --theme-surface: #1a242d;
+  --theme-surface-muted: #222f39;
+  --theme-hover: #2a3843;
+  --theme-sidebar: #161f27;
   --theme-text: #e1e9ed;
   --theme-muted: #a6b5bf;
   --theme-faint: #96a6b1;
@@ -56,4 +67,6 @@
   --theme-danger-border: #75474b;
   --theme-violet: #c3b2ef;
   --theme-violet-soft: #312d48;
+  --shadow-panel: 0 1px 3px #00000014;
+  --shadow-overlay: 0 28px 80px #00000060, 0 4px 16px #00000030;
 }

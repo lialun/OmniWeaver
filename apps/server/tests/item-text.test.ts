@@ -136,3 +136,18 @@ test('item media reads expose bounded image references and never article bodies,
     { code: 'ITEM_NOT_FOUND' },
   );
 });
+
+test('HTML-only collected content yields readable text and rejects a split character start', async () => {
+  const id='22222222-2222-4222-8222-222222222222';
+  const tools=createPlatformTools({sources:{getItem:async()=>({
+    id,sourceId:id,contentHash:'f'.repeat(64),content:'   ',contentHtml:'<p>a😀b</p><script>hidden</script>',
+  })}} as unknown as PlatformServices);
+  const text=await tools.invoke('items_read_text',{id}) as {text:string;origin:string;item:{contentChars:number}};
+  assert.equal(text.origin,'html_text');
+  assert.ok(text.text.startsWith('a😀b'));
+  assert.doesNotMatch(text.text,/hidden|<p>/);
+  assert.equal(text.item.contentChars,text.text.length);
+  await assert.rejects(tools.invoke('items_read_text',{id,offset:2,limit:2}),{code:'INVALID_ARGUMENT'});
+  const tail=await tools.invoke('items_read_text',{id,offset:1,limit:2}) as {text:string};
+  assert.equal(tail.text,'😀');
+});

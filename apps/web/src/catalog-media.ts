@@ -89,6 +89,7 @@ export function mountMedia(
           previewAsset(
             button.dataset.previewImage!,
             images.map((a) => a.assetId),
+            button,
           ),
         ),
       );

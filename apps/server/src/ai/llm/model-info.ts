@@ -1,4 +1,5 @@
 import { CollectionError } from '@omniweaver/collector-engine';
+import { limitModelResponse } from './transport.ts';
 
 /**
  * In-memory model metadata resolver backed by the OpenRouter model catalog.
@@ -11,7 +12,11 @@ import { CollectionError } from '@omniweaver/collector-engine';
  */
 
 const DEFAULT_CATALOG_URL = 'https://openrouter.ai/api/v1/models';
-const FETCH_TIMEOUT_MS = 10_000;/** Fetch at most every 24h; older data is served stale and refreshed. */
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_CATALOG_BYTES =
+  8 *
+  1024 *
+  1024; /** Fetch at most every 24h; older data is served stale and refreshed. */
 const FRESH_TTL_MS = 24 * 60 * 60 * 1000;
 /** After a failed fetch, wait 10 minutes before trying again. */
 const FAILURE_TTL_MS = 10 * 60 * 1000;
@@ -58,6 +63,8 @@ export interface ModelInfoService {
   refreshIfStale(): Promise<void>;
   /** Disclosure for settings pages. */
   status(): { fetchedAt?: number; modelCount?: number };
+  /** Host shutdown cancels and drains the current catalog refresh. */
+  close(): Promise<void>;
 }
 
 export interface ModelInfoOptions {
@@ -66,29 +73,55 @@ export interface ModelInfoOptions {
    * fetch routes through it (openrouter.ai may be unreachable directly).
    */
   proxyProvider?: () => Promise<string | undefined>;
-  fetchJson?: (url: string) => Promise<unknown>;
+  fetchJson?: (url: string, signal?: AbortSignal) => Promise<unknown>;
   now?: () => number;
 }
 
 export function createModelInfoService(
   options: ModelInfoOptions = {},
 ): ModelInfoService {
+  const lifetime = new AbortController();
   const fetchJson =
     options.fetchJson ??
     (async (url: string) => {
       const proxyUrl = await options.proxyProvider?.();
-      const response = proxyUrl
-        ? await proxyFetch(url, proxyUrl)
-        : await fetch(url, {
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-            headers: { accept: 'application/json' },
-          });
-      if (!response.ok)
-        throw new CollectionError(
-          'MODEL_INFO_UNAVAILABLE',
-          `HTTP ${response.status}`,
-        );
-      return response.json();
+      lifetime.signal.throwIfAborted();
+      const signal = AbortSignal.any([
+        lifetime.signal,
+        AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      ]);
+      const proxy = proxyUrl
+        ? await import('undici').then(
+            ({ ProxyAgent }) => new ProxyAgent(proxyUrl),
+          )
+        : undefined;
+      try {
+        const incoming = proxy
+          ? await import('undici').then(({ fetch }) =>
+              fetch(url, {
+                dispatcher: proxy,
+                signal,
+                headers: { accept: 'application/json' },
+                redirect: 'error',
+              }),
+            )
+          : await fetch(url, {
+              signal,
+              headers: { accept: 'application/json' },
+              redirect: 'error',
+            });
+        const response = limitModelResponse(incoming, MAX_CATALOG_BYTES);
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw new CollectionError(
+            'MODEL_INFO_UNAVAILABLE',
+            `HTTP ${response.status}`,
+          );
+        }
+        return await response.json();
+      } finally {
+        await proxy?.close();
+      }
     });
   const now = options.now ?? (() => Date.now());
 
@@ -100,9 +133,9 @@ export function createModelInfoService(
   } = { fetchedAt: 0, failedAt: 0, inflight: undefined };
 
   async function fetchCatalog(): Promise<void> {
-    const payload = (await fetchJson(DEFAULT_CATALOG_URL)) as
-      | { data?: OpenRouterModel[] }
-      | OpenRouterModel[];
+    const payload = (await fetchJson(DEFAULT_CATALOG_URL, lifetime.signal)) as
+      { data?: OpenRouterModel[] } | OpenRouterModel[];
+    lifetime.signal.throwIfAborted();
     const data = Array.isArray(payload) ? payload : payload?.data;
     if (!Array.isArray(data))
       throw new CollectionError('MODEL_INFO_UNAVAILABLE', 'Unexpected payload');
@@ -112,11 +145,10 @@ export function createModelInfoService(
   }
 
   async function refreshOnce(force: boolean): Promise<void> {
+    if (lifetime.signal.aborted) return;
     const age = now() - cache.fetchedAt;
     const withinTtl =
-      cache.fetchedAt > 0 &&
-      age < FRESH_TTL_MS &&
-      cache.catalog !== undefined;
+      cache.fetchedAt > 0 && age < FRESH_TTL_MS && cache.catalog !== undefined;
     const recentFailure = now() - cache.failedAt < FAILURE_TTL_MS;
     if (cache.inflight || (withinTtl && !force) || (recentFailure && !force))
       return cache.inflight ?? Promise.resolve();
@@ -134,9 +166,7 @@ export function createModelInfoService(
     return modelId.split('/').pop() ?? modelId;
   }
 
-  function matchModel(
-    model: string,
-  ): OpenRouterModel | undefined {
+  function matchModel(model: string): OpenRouterModel | undefined {
     const configured = model.trim().toLowerCase();
     if (!configured || !cache.catalog) return undefined;
     const exact = cache.catalog.find(
@@ -180,6 +210,10 @@ export function createModelInfoService(
   }
 
   return {
+    async close() {
+      lifetime.abort();
+      await cache.inflight;
+    },
     async resolve(model, options) {
       await refreshOnce(options?.force ?? false).catch(() => {});
       const entry = matchModel(model ?? '');
@@ -203,18 +237,4 @@ export function createModelInfoService(
       };
     },
   };
-}
-
-/** Optional proxy routing: openrouter.ai can be unreachable without it. */
-async function proxyFetch(
-  url: string,
-  proxyUrl: string,
-): Promise<Response> {
-  const { ProxyAgent, fetch: undiciFetch } = await import('undici');
-  const response = await undiciFetch(url, {
-    dispatcher: new ProxyAgent(proxyUrl) as never,
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: { accept: 'application/json' },
-  });
-  return response as unknown as Response;
 }

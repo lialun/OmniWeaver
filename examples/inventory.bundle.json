@@ -1,0 +1,176 @@
+{
+  "format": "omniweaver.bundle/1",
+  "key": "inventory",
+  "title": "门店库存",
+  "version": "1.0.0",
+  "tables": [
+    {
+      "id": "shop_stock",
+      "title": "商品库存",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "title": "商品编号"
+          },
+          "quantity": {
+            "type": "integer",
+            "title": "库存件数",
+            "minimum": 0,
+            "maximum": 99999999
+          }
+        },
+        "required": [
+          "sku",
+          "quantity"
+        ]
+      },
+      "publisher": "biz_set_stock"
+    }
+  ],
+  "workflows": [
+    {
+      "name": "登记库存",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "title": "商品编号"
+          },
+          "quantity": {
+            "type": "integer",
+            "title": "库存件数",
+            "minimum": 0,
+            "maximum": 99999999
+          }
+        },
+        "required": [
+          "sku",
+          "quantity"
+        ]
+      },
+      "service": {
+        "name": "biz_set_stock",
+        "version": "1.0.0",
+        "description": "将指定商品的库存设为填写的件数。重复登记会替换原数值。",
+        "target": "workspace",
+        "outputNode": "result"
+      },
+      "nodes": [
+        {
+          "id": "result",
+          "name": "登记库存",
+          "tools": [
+            "table_rows_put"
+          ],
+          "tables": [
+            {
+              "id": "shop_stock",
+              "access": "write"
+            }
+          ],
+          "code": "import type { TaskContext } from '@omniweaver/task';\nexport default async function run(ctx: TaskContext) {\n  const entry = ctx.input as {sku:string;quantity:number};\n  await ctx.tools.call('table_rows_put', {tableId:'shop_stock',key:entry.sku,value:entry});\n  return entry;\n}",
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "title": "商品编号"
+              },
+              "quantity": {
+                "type": "integer",
+                "title": "库存件数",
+                "minimum": 0,
+                "maximum": 99999999
+              }
+            },
+            "required": [
+              "sku",
+              "quantity"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "查询库存",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sku": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "title": "商品编号"
+          }
+        },
+        "required": [
+          "sku"
+        ]
+      },
+      "service": {
+        "name": "biz_get_stock",
+        "version": "1.0.0",
+        "description": "按商品编号查询当前登记的库存。只读，不改变记录。",
+        "target": "workspace",
+        "outputNode": "result"
+      },
+      "nodes": [
+        {
+          "id": "result",
+          "name": "查询库存",
+          "tools": [
+            "table_rows_get"
+          ],
+          "tables": [
+            {
+              "id": "shop_stock",
+              "access": "read"
+            }
+          ],
+          "code": "import type { TaskContext } from '@omniweaver/task';\nexport default async function run(ctx: TaskContext) {\n  const {sku} = ctx.input as {sku:string};\n  const {row} = await ctx.tools.call('table_rows_get', {tableId:'shop_stock',key:sku}) as {row:{value:{quantity:number}}|null};\n  return {sku,status:row?'已登记':'未登记',quantity:row?.value.quantity??null};\n}",
+          "outputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 60,
+                "title": "商品编号"
+              },
+              "status": {
+                "type": "string",
+                "title": "查询结果"
+              },
+              "quantity": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "title": "库存件数"
+              }
+            },
+            "required": [
+              "sku",
+              "status",
+              "quantity"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

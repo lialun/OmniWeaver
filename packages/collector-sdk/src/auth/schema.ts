@@ -10,6 +10,10 @@ const boolean = { type: 'boolean' } as const;
 const number = { type: 'number' } as const;
 
 export const authDefinitionSchema = z.toJSONSchema(driverDefinitionSchema);
+export const authRefreshSchema = z.strictObject({
+  data: z.json(),
+  notBefore: z.iso.datetime({ offset: true }),
+});
 
 export const authEventSchema = {
   oneOf: [
@@ -116,7 +120,9 @@ export const authOutputSchema = {
         },
         credentials: { type: 'object' },
         verification: { type: 'object' },
-        refresh: { type: 'object' },
+        // JSON Schema inputs are already JSON. Avoid z.json()'s root-relative
+        // recursive $defs when embedding this field inside the output union.
+        refresh: z.toJSONSchema(authRefreshSchema.extend({ data: z.unknown() })),
       },
     },
     {
@@ -126,7 +132,7 @@ export const authOutputSchema = {
         outcome: { const: 'fail' },
         code: string,
         message: string,
-        details: { type: 'object' },
+        details: { type: 'object', additionalProperties: { oneOf: [string, number, boolean] } },
       },
     },
   ],

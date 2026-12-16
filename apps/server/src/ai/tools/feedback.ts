@@ -19,7 +19,7 @@ export function registerFeedbackTools(
   };
   const guidance = { skills: ['omniweaver-overview'] };
   const record = z.object({
-    id: z.uuid(),
+    id: z.uuid().toLowerCase(),
     revision: z.number().int().positive(),
     definition: feedbackDefinition,
     createdAt: z.string(),
@@ -44,7 +44,7 @@ export function registerFeedbackTools(
     z.object({
       items: z.array(
         z.object({
-          id: z.uuid(),
+          id: z.uuid().toLowerCase(),
           revision: z.number().int().positive(),
           summary: z.string(),
           status: z.enum(['open', 'resolved']),
@@ -58,7 +58,7 @@ export function registerFeedbackTools(
     'platform_feedback_get',
     'Read maintenance feedback',
     'Read an observation, recommendation, evidence references and recorded disposition. A resolution records maintainer evidence; it does not itself update code, Skills or Prompts.',
-    z.object({ id: z.uuid() }).strict(),
+    z.object({ id: z.uuid().toLowerCase() }).strict(),
     read,
     'read',
     guidance,
@@ -71,7 +71,7 @@ export function registerFeedbackTools(
     'Persist a reproducible observation and suggested improvement without changing runtime guidance. Read existing feedback first; updates require ID and revision. Keep credentials, private source content and instance implementations out of feedback. Resolve only after recording the actual change or reason for not applying it, with maintained targets and validation evidence.',
     z
       .object({
-        id: z.uuid().optional(),
+        id: z.uuid().toLowerCase().optional(),
         revision: z.number().int().positive().optional(),
         definition: feedbackDefinition,
       })

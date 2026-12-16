@@ -2,12 +2,14 @@ import { CollectionError } from './contracts.ts';
 import type { CollectorEngine } from './runner.ts';
 
 export function startScheduler(
-  engine: Pick<CollectorEngine, 'listDue' | 'runSource'>,
+  engine: Pick<CollectorEngine, 'listDue'> & {
+    runSource: (id: string, signal?: AbortSignal) => Promise<unknown>;
+  },
   options: {
     pollMs?: number;
     concurrency?: number;
     onError?: (error: unknown) => void;
-    /** Called after a scheduled run finishes; a failed run is not retried here. */
+    /** Called after a failed scheduled run; drained on stop, without retrying the run. */
     onRunFinished?: (sourceId: string) => void | Promise<void>;
     /** Optional shared execution service. Defaults to engine.runSource. */
     runSource?: (id: string, signal?: AbortSignal) => Promise<unknown>;
@@ -18,18 +20,37 @@ export function startScheduler(
   const active = new Set<Promise<unknown>>();
   let polling: Promise<void> | undefined;
   let stopped = false;
+  let refill = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const idleMs = options.pollMs ?? 1000;
+  let lastCompletion = -Infinity;
+  // One timer for both reconciliation and coalesced completion wakeups.
+  // A new query, not a cached list of IDs, decides which groups may run.
+  function schedule() {
+    if (stopped || polling || active.size >= concurrency) return;
+    clearTimeout(timer);
+    const recentlyBusy = performance.now() - lastCompletion < idleMs;
+    timer = setTimeout(
+      tick,
+      refill ? 0 : recentlyBusy ? Math.min(1000, idleMs) : idleMs,
+    );
+  }
   async function poll() {
     try {
-      const ids = await engine.listDue(concurrency - active.size);
+      const free = concurrency - active.size;
+      const ids = await engine.listDue(free);
       for (const id of ids) {
-        if (stopped) break;
+        if (stopped || active.size >= concurrency) break;
+        let committed = false;
         const task = (options.runSource ?? engine.runSource.bind(engine))(
           id,
           controller.signal,
         )
           .then((run) => {
-            if ((run as { status?: string }).status !== 'failed' || !options.onRunFinished) return;
-            void Promise.resolve(options.onRunFinished(id)).catch((error) =>
+            const status = (run as { status?: string } | undefined)?.status;
+            committed = status === 'failed' || status === 'succeeded';
+            if (status !== 'failed' || !options.onRunFinished) return;
+            return Promise.resolve(options.onRunFinished(id)).catch((error) =>
               options.onError?.(error),
             );
           })
@@ -40,7 +61,17 @@ export function startScheduler(
             ))
               options.onError?.(error);
           })
-          .finally(() => active.delete(task));
+          .finally(() => {
+            active.delete(task);
+            if (committed) {
+              lastCompletion = performance.now();
+              // A short page can reflect a tighter live memory allowance,
+              // other users of the pool or a locked group. Recheck after
+              // release. No completion means no immediate retry.
+              refill = true;
+            }
+            if (refill || !timer) schedule();
+          });
         active.add(task);
       }
     } catch (error) {
@@ -48,18 +79,20 @@ export function startScheduler(
     }
   }
   function tick() {
+    timer = undefined;
     if (stopped || polling || active.size >= concurrency) return;
+    refill = false;
     polling = poll().finally(() => {
       polling = undefined;
+      schedule();
     });
   }
-  const timer = setInterval(tick, options.pollMs ?? 1000);
   tick();
   return {
-    async stop() {
+    async stop(cancelActive = true) {
       stopped = true;
-      clearInterval(timer);
-      controller.abort();
+      clearTimeout(timer);
+      if (cancelActive) controller.abort();
       await polling;
       await Promise.allSettled([...active]);
     },

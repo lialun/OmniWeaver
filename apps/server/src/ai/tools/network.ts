@@ -53,7 +53,7 @@ export function registerNetworkTools(
           ),
         auth: z
           .object({
-            connectionId: z.uuid(),
+            connectionId: z.uuid().toLowerCase(),
             grant: z.string().min(1).max(120),
             secretName: z.string().min(1).max(120),
           })
@@ -65,6 +65,8 @@ export function registerNetworkTools(
     'write',
     { skills: ['omniweaver-overview'] },
     async (input, ctx) => {
+      if (input.auth && options.applications?.enabled('accounts') === false)
+        throw new CollectionError('APPLICATION_DISABLED');
       if (!options.taskRequest) throw new CollectionError('HTTP_UNAVAILABLE');
       if (
         Object.keys(input.headers).some((k) =>

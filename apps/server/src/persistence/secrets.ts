@@ -132,13 +132,13 @@ export function createSecretStore(
     async set(sourceId, values) {
       const entries = Object.entries(values);
       if (!entries.length || entries.length > MAX_VALUES)
-        throw new Error('INVALID_SECRET');
+        throw new CollectionError('INVALID_SECRET');
       for (const [name, value] of entries) {
-        if (!NAME.test(name)) throw new Error('INVALID_SECRET_NAME');
+        if (!NAME.test(name)) throw new CollectionError('INVALID_SECRET_NAME');
         if (typeof value !== 'string' || !value)
-          throw new Error('INVALID_SECRET_VALUE');
+          throw new CollectionError('INVALID_SECRET_VALUE');
         if (Buffer.byteLength(value, 'utf8') > MAX_VALUE_BYTES)
-          throw new Error('SECRET_TOO_LARGE');
+          throw new CollectionError('SECRET_TOO_LARGE');
       }
       await db.transaction(async (tx) => {
         // Serialize with account binding: a source must never acquire a stale

@@ -37,7 +37,7 @@ export const feedbackDefinition = z
   );
 const input = z
   .object({
-    id: z.uuid().optional(),
+    id: z.uuid().toLowerCase().optional(),
     revision: z.number().int().positive().optional(),
     definition: feedbackDefinition,
   })
@@ -91,7 +91,7 @@ export function createFeedbackService(db: Database) {
     async get(id: string) {
       const [found] = (
         await db.query('SELECT * FROM platform_feedback WHERE id=$1', [
-          z.uuid().parse(id),
+          z.uuid().toLowerCase().parse(id),
         ])
       ).rows;
       if (!found)

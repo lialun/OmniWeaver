@@ -1,3 +1,4 @@
+import { fixturePolicy } from './helpers.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -24,6 +25,7 @@ import { createConversationStore } from '../src/persistence/conversation-store.t
 import { setup } from './helpers.ts';
 
 type Request = {
+  tools?:Array<{function:{name:string;parameters:unknown}}>;
   messages: Array<{ role: string; content?: unknown }>;
   stream?: boolean;
 };
@@ -129,6 +131,8 @@ async function fixture(
     model: 'fixture',
   });
   const shared = {
+    llmSettings: settings,
+    settings: app.settingsStore,
     ...services,
     skillsRoot: defaultSkillsRoot,
     docsRoot: '/unavailable',
@@ -139,6 +143,8 @@ async function fixture(
     settingsStore: app.settingsStore,
     conversations,
     tools,
+    applications: shared.applications,
+    promptsRoot: shared.promptsRoot,
     skillsRoot: defaultSkillsRoot,
   });
   const server = createOmniMcpServer(shared, tools);
@@ -724,4 +730,1248 @@ test('auto-compaction preserves executed results and cannot invalidate a failed-
   } finally {
     await f.close();
   }
+});
+
+test('Chat authors a model adapter through its native schema, MCP reads the same revision and edits it', async () => {
+  const definition = {
+    key: 'custom_gateway',
+    name: 'Custom',
+    code: 'export default () => ({body:{answer:42}})',
+  };
+  const f = await fixture({}, (_body, index) => {
+    if (index === 1)
+      return {
+        name: 'platform_tool_describe',
+        input: { name: 'settings_llm_adapter_change' },
+      };
+    if (index === 2)
+      return {
+        name: 'settings_llm_adapter_change',
+        input: {
+          operation: { action: 'save', expectedRevision: null, definition },
+        },
+      };
+    return '已保存适配器，尚未绑定。';
+  });
+  try {
+    const prompt = await f.client.getPrompt({
+      name: 'omniweaver:connect-model',
+      arguments: { task: '接入私有模型' },
+    });
+    assert.match(
+      JSON.stringify(prompt.messages),
+      /settings_llm_adapter_validate/,
+    );
+    await f.agent.chat({ message: '创建测试模型适配器，不切换现有连接。' });
+    const get = await f.client.callTool({
+      name: 'settings_llm_adapters',
+      arguments: { key: definition.key },
+    });
+    assert.ok(!get.isError, JSON.stringify(get.content));
+    const data = get.structuredContent as {
+      definition: { revision: string; code: string };
+    };
+    assert.equal(data.definition.code, definition.code);
+    const uri = 'omniweaver://model-adapters/' + definition.key + '/code';
+    const native = await f.client.readResource({ uri });
+    assert.equal(
+      (native.contents[0] as { text: string }).text,
+      definition.code,
+    );
+    const page = (await f.tools.invoke('platform_resources_read', { uri })) as {
+      content: string;
+    };
+    assert.equal(page.content, definition.code);
+    const change = {
+      action: 'save',
+      expectedRevision: data.definition.revision,
+      definition: { ...definition, name: 'Updated' },
+    };
+    const edited = await f.client.callTool({
+      name: 'settings_llm_adapter_change',
+      arguments: { operation: change },
+    });
+    assert.ok(!edited.isError);
+    const current = (await f.tools.invoke('settings_llm_adapters', {
+      key: definition.key,
+    })) as { definition: { name: string; revision: string } };
+    assert.equal(current.definition.name, 'Updated');
+    assert.notEqual(current.definition.revision, data.definition.revision);
+    await assert.rejects(
+      f.tools.invoke('settings_llm_adapter_change', { operation: change }),
+      { code: 'LLM_ADAPTER_CHANGED' },
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('instance methods saved through MCP become discoverable and usable by Chat without a restart', async () => {
+  const id = 'instance-digest';
+  const f = await fixture({}, (_body, index) =>
+    index === 1 ? { name: 'skills_read', input: { id } } : '已读取摘要规则。',
+  );
+  try {
+    for (const [key, content] of [
+      [id, 'INSTANCE_METHOD_FIXTURE'],
+      ['chat', 'CHAT_PREF_FIXTURE'],
+      ['repair', 'REPAIR_PREF_FIXTURE'],
+    ]) {
+      const change = await f.client.callTool({
+        name: 'settings_guidance_change',
+        arguments: {
+          operation: {
+            action: 'save',
+            definition: { id: key, description: 'Fixture method', content },
+            expectedRevision: null,
+          },
+        },
+      });
+      assert.ok(!change.isError, JSON.stringify(change.content));
+    }
+    const list = await f.tools.invoke('skills_list', {});
+    assert.match(JSON.stringify(list), /instance-digest/);
+    const prompt = await f.client.getPrompt({
+      name: 'omniweaver:instance',
+      arguments: { id, task: '核对摘要规则' },
+    });
+    assert.match(JSON.stringify(prompt.messages), /INSTANCE_METHOD_FIXTURE/);
+    const resource = await f.client.readResource({
+      uri: 'omniweaver://skills/' + id + '/SKILL.md',
+    });
+    assert.equal(
+      (resource.contents[0] as { text: string }).text,
+      'INSTANCE_METHOD_FIXTURE',
+    );
+    const context = await f.tools.invoke('context_bootstrap', {});
+    assert.match(JSON.stringify(context), /CHAT_PREF_FIXTURE/);
+    assert.doesNotMatch(JSON.stringify(context), /REPAIR_PREF_FIXTURE/);
+    await f.agent.chat({ message: '使用已保存的摘要规则。' });
+    const first = JSON.stringify(f.requests[0].messages);
+    assert.match(first, /CHAT_PREF_FIXTURE/);
+    assert.match(first, /instance-digest/);
+    assert.doesNotMatch(first, /REPAIR_PREF_FIXTURE|INSTANCE_METHOD_FIXTURE/);
+    assert.match(
+      JSON.stringify(f.requests[1].messages),
+      /INSTANCE_METHOD_FIXTURE/,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('catalog inspection, selected counts, streamed managed media and research summaries reach the same owner services', async () => {
+  const { Readable } = await import('node:stream');
+  const id = '11111111-1111-4111-8111-111111111111';
+  const assetId = 'a'.repeat(64);
+  const calls: string[] = [];
+  const registry = createPlatformTools({
+    sources: {
+      async list() {
+        throw Error('unnecessary metrics read');
+      },
+      async catalog() {
+        calls.push('catalog');
+        return [
+          {
+            id,
+            type: 'api',
+            url: 'https://fixture.invalid',
+            name: 'Example',
+            enabled: true,
+          },
+        ];
+      },
+      async metrics(ids: string[]) {
+        assert.deepEqual(ids, [id]);
+        calls.push('metrics');
+        return [{ id, itemCount: 3, recentItemCount: 2 }];
+      },
+      async uploadAsset(
+        target: string,
+        {
+          body,
+          expectedHash,
+        }: { body: AsyncIterable<Buffer>; expectedHash: string },
+      ) {
+        assert.equal(target, id);
+        assert.equal(expectedHash, assetId);
+        for await (const chunk of body)
+          assert.equal(chunk.toString(), 'fixture');
+        calls.push('upload');
+        return { assetId, contentType: 'text/plain', bytes: 7 };
+      },
+    },
+    research: {
+      async getPage(taskId: string) {
+        assert.equal(taskId, id);
+        calls.push('summary');
+        return { task: { id,revision:1 }, runs: [], candidates: [] };
+      },
+    },
+    previewAssets: {
+      async open(key: string) {
+        assert.equal(key, assetId);
+        return {
+          asset: { contentType: 'text/plain' },
+          body: Readable.from([Buffer.from('fixture')]),
+        };
+      },
+    },
+  } as unknown as PlatformServices);
+  const catalog = (await registry.invoke('sources_list', {
+    catalogOnly: true,
+  })) as { items: Array<Record<string, unknown>> };
+  assert.equal(catalog.items[0].id, id);
+  assert.ok(!('itemCount' in catalog.items[0]));
+  await registry.invoke('sources_metrics', { ids: [id] });
+  await registry.invoke('sources_attach_asset', {
+    id,
+    assetId,
+    scope: 'preview',
+  });
+  await registry.invoke('research_tasks_get', {
+    taskId: id,
+    history: 'summary',
+  });
+  assert.deepEqual(calls, ['catalog', 'metrics', 'upload', 'summary']);
+});
+
+test('compact discovery and the MCP starter locate native operations without enumerating business objects', async () => {
+  const f = await fixture({}, () => 'done');
+  try {
+    const prompt = await f.client.getPrompt({
+      name: 'omniweaver:start',
+      arguments: { task: '帮我添加新模型' },
+    });
+    assert.match(JSON.stringify(prompt), /platform_tools_find/);
+    assert.match(JSON.stringify(prompt), /帮我添加新模型/);
+    const find = await f.client.callTool({
+      name: 'platform_tools_find',
+      arguments: { query: 'model adapter', effect: 'write' },
+    });
+    const { items } = find.structuredContent as {
+      items: { name: string; effect: string }[];
+    };
+    assert.ok(
+      items.some((entry) => entry.name === 'settings_llm_adapter_change'),
+    );
+    assert.ok(items.every((entry) => entry.effect === 'write'));
+    for (const [query, first] of [
+      ['模型适配器', 'settings_llm_adapters'],
+      ['自定义工具', 'services_list'],
+      ['助手', 'services_list'],
+      ['我的应用', 'services_list'],
+      ['应用管理', 'platform_applications_list'],
+      ['检查应用更新', 'platform_applications_review'],
+      ['官方工作流','services_package_preview'],
+      ['翻译工作流','services_package_preview'],
+      ['导入应用包', 'services_package_preview'],
+      ['升级应用包', 'services_package_preview'],
+      ['安装应用包', 'services_package_install'],
+      ['暂停应用', 'services_change'],
+      ['应用记录', 'services_history'],
+      ['自动修复规则', 'settings_policy_get'],
+      ['调研规则', 'settings_policy_get'],
+      ['账号续期规则','settings_policy_get'],
+      ['外部账号','auth_sites_list'],
+      ['默认页面模板', 'settings_policy_get'],
+      ['专题模板', 'topics_page_template'],
+      ['上报重试规则','settings_policy_get'],
+      ['业务事件', 'tasks_contract'],
+      ['场景提示词', 'settings_prompt_read'],
+      ['添加页面', 'topics_save'],
+      ['模型测试', 'settings_llm_test'],
+      ['创建数据源', 'sources_create'],
+      ['修复来源', 'sources_repair'],
+      ['运行工作流', 'tasks_run'],
+      ['保存工作流', 'tasks_save'],
+      ['内存', 'platform_runtime'],
+      ['保存提示词', 'settings_guidance_change'],
+      ['settings_llm_adapter_change', 'settings_llm_adapter_change'],
+    ]) {
+      const result = await f.client.callTool({
+        name: 'platform_tools_find',
+        arguments: { query, limit: 1 },
+      });
+      assert.equal(
+        (result.structuredContent as { items: { name: string }[] }).items[0]
+          ?.name,
+        first,
+      );
+    }
+    const unmatched = await f.client.callTool({
+      name: 'platform_tools_find',
+      arguments: { query: '未知术语 内存' },
+    });
+    assert.equal((unmatched.structuredContent as { total: number }).total, 0);
+    const all = new Set(f.tools.entries().map((tool) => tool.name));
+    for (let offset: number | null = 0; offset !== null;) {
+      const page = (await f.tools.invoke('platform_tools_find', {
+        offset,
+        limit: 30,
+      })) as { items: { name: string }[]; nextOffset: number | null };
+      for (const entry of page.items) assert.ok(all.delete(entry.name));
+      offset = page.nextOffset;
+    }
+    assert.equal(all.size, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test('small model windows keep shared rules and can operate every tool through compact dispatch', async () => {
+  const f = await fixture({}, (_body, index) =>
+    index === 1 ? invoke('settings_guidance_get', {}) : 'ok',
+  );
+  try {
+    await f.settings.update({ contextTokens: 8192 });
+    const result = await f.agent.chat({ message: '查看可配置的场景' });
+    assert.equal(result.message, 'ok');
+    const first = f.requests[0] as Request & {
+      tools: Array<{ function: { name: string } }>;
+    };
+    assert.match(JSON.stringify(first.messages), /Limited model context/);
+    assert.match(JSON.stringify(first.messages), /references\/architecture.md/);
+    assert.match(
+      JSON.stringify(first.messages),
+      /references\/source-standard.md/,
+    );
+    assert.equal(first.tools.length, 6);
+    assert.ok(
+      first.tools.some((tool) => tool.function.name === 'platform_tool_call'),
+    );
+    assert.match(JSON.stringify(f.requests[1].messages), /research-guidance/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('a large task snapshot remains completely readable through MCP and versioned internal pages', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  let code = 'long task ' + '文'.repeat(48000) + 'end of code';
+  const f = await fixture(
+    {
+      tasks: {
+        get: async () => ({ task: { id, definition: { nodes: [{ code }] } } }),
+      } as unknown as PlatformServices['tasks'],
+    },
+    (_body, index) =>
+      index === 1 ? invoke('tasks_get', { taskId: id }) : 'ok',
+  );
+  try {
+    await f.agent.chat({ message: '读取完整工作流' });
+    const uri = 'omniweaver://tasks/' + id + '/full';
+    assert.ok(JSON.stringify(f.requests[1].messages).includes(uri));
+    const response = await f.client.readResource({ uri });
+    const full = (response.contents[0] as { text: string }).text;
+    assert.equal(JSON.parse(full).task.definition.nodes[0].code, code);
+    let content = '',
+      offset: number | null = 0,
+      version: string | undefined;
+    while (offset !== null) {
+      const page = (await f.tools.invoke('platform_resources_read', {
+        uri,
+        offset,
+        version,
+      })) as { version: string; content: string; nextOffset: number | null };
+      version = page.version;
+      content += page.content;
+      offset = page.nextOffset;
+    }
+    assert.equal(content, full);
+    code = 'updated';
+    await assert.rejects(
+      f.tools.invoke('platform_resources_read', { uri, version }),
+      { code: 'RESOURCE_VERSION_CHANGED' },
+    );
+    await assert.rejects(
+      f.tools.invoke('platform_resources_read', {
+        uri: 'omniweaver://tasks_delete/' + id + '/full',
+      }),
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test('a small-window Chat can probe a second gateway, publish the tested draft and bind it for MCP without replacing its own connection', async () => {
+  let hits = 0;
+  const upstream = createServer(async (req, res) => {
+    if (
+      req.method !== 'POST' ||
+      req.url !== '/v1/inference' ||
+      req.headers['x-protocol'] !== 'fixture' ||
+      req.headers['x-api-key'] !== 'local-test-key'
+    ) {
+      res.writeHead(400).end();
+      return;
+    }
+    for await (const _part of req) {
+      /* consume POST */
+    }
+    reply(res, 'reachable', ++hits, false);
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const definition = {
+    key: 'private_gateway',
+    name: 'Private',
+    keyHeader: 'x-api-key',
+    headers: { 'x-protocol': 'fixture' },
+    paths: { generate: 'inference' },
+  };
+  let profileId: string | undefined;
+  let hash: string | undefined;
+  let revision: string | undefined;
+  const f = await fixture({}, (body, index) => {
+    if (index === 1)
+      return invoke('settings_llm_test', {
+        profileId,
+        mode: 'basic',
+        adapterDraft: definition,
+      });
+    const last = body.messages.at(-1);
+    const output = typeof last?.content === 'string' ? last.content : '';
+    if (index === 2) {
+      hash = output.match(/[a-f0-9]{64}/)?.[0];
+      if (!hash) return 'no hash';
+      return invoke('settings_llm_adapter_change', {
+        operation: {
+          action: 'save',
+          definition,
+          expectedRevision: null,
+          expectedHash: hash,
+        },
+      });
+    }
+    if (index === 3) {
+      revision = output.match(
+        /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/,
+      )?.[0];
+      if (!revision) return 'no revision';
+      return invoke('settings_llm_profiles', {
+        operation: {
+          action: 'save',
+          id: profileId,
+          adapterKey: definition.key,
+          expectedAdapterRevision: revision,
+        },
+      });
+    }
+    return '已绑定';
+  });
+  try {
+    const active = (await f.settings.update({ contextTokens: 8192 }))
+      .activeProfileId;
+    profileId = (
+      await f.settings.manage({
+        action: 'save',
+        name: 'Test',
+        model: 'fixture',
+        apiKey: 'local-test-key',
+        endpoint:
+          'http://127.0.0.1:' +
+          (upstream.address() as AddressInfo).port +
+          '/v1',
+      })
+    ).savedProfileId;
+    const offline = await f.client.callTool({
+      name: 'settings_llm_adapter_validate',
+      arguments: { definition },
+    });
+    assert.equal(hits, 0);
+    const result = await f.agent.chat({
+      message: '请帮我接入第二个模型，先试连再绑定，保留日常模型。',
+    });
+    assert.equal(result.message, '已绑定');
+    assert.equal(hits, 1);
+    assert.equal((offline.structuredContent as { hash: string }).hash, hash);
+    assert.equal((await f.settings.get()).activeProfileId, active);
+    assert.equal((await f.settings.getPrivate()).modelAdapter, undefined);
+    const live = await f.client.callTool({
+      name: 'settings_llm_test',
+      arguments: { profileId, mode: 'basic' },
+    });
+    const data = live.structuredContent as {
+      adapterRevision: string;
+      adapterHash: string;
+      reply: string;
+    };
+    assert.equal(data.reply, 'reachable');
+    assert.equal(data.adapterHash, hash);
+    assert.equal(data.adapterRevision, revision);
+    assert.equal(hits, 2);
+    assert.doesNotMatch(JSON.stringify(f.requests), /local-test-key/);
+  } finally {
+    await f.close();
+    upstream.close();
+    upstream.closeAllConnections();
+  }
+});
+
+test('Chat can create, discover and issue a native typed business function in one turn', async (t) => {
+  const { createTaskStore } = await import('../src/persistence/task-store.ts');
+  const { createTaskService } = await import('../src/tasks/service.ts');
+  const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+  const { randomUUID } = await import('node:crypto');
+  const db = await setup();
+  const llm = createLlmClient();
+  const tasks = createTaskService({
+    store: createTaskStore(db.db),
+    settings: createLlmSettings(db.settingsStore, llm),
+    llm,
+    execute: fixtureExecute,
+    tools: () => {
+      throw Error('No grants');
+    },
+  });
+  t.after(async () => {
+    await tasks.close();
+    await db.db.close();
+  });
+  const requestId = randomUUID(),
+    name = 'biz_double';
+  const definition = {
+    name: 'Double',
+    inputSchema: {
+      type: 'object',
+      properties: { value: { type: 'number' } },
+      required: ['value'],
+    },
+    service: { name, description: 'Double the input', outputNode: 'result' },
+    nodes: [
+      {
+        id: 'result',
+        name: 'Double',
+        code: 'export default (ctx:{input:unknown})=>(ctx.input as {value:number}).value*2',
+        outputSchema: { type: 'number' },
+      },
+    ],
+  };
+  let native = false;
+  const f = await fixture({ tasks }, (body, index) => {
+    if (index === 1) return invoke('tasks_save', { definition });
+    if (index === 2) return { name: 'platform_tool_describe', input: { name } };
+    const release = tasks.publications()[0]?.release;
+    if (index === 3) {
+      const list = (
+        body as Request & {
+          tools: { function: { name: string; parameters: unknown } }[];
+        }
+      ).tools;
+      native = list.some(
+        (t) =>
+          t.function.name === name &&
+          JSON.stringify(t.function.parameters).includes(release),
+      );
+      if (!native) return 'missing native tool';
+      return { name, input: { release, requestId, input: { value: 21 } } };
+    }
+    return JSON.stringify(body.messages.at(-1)).includes('42')
+      ? 'verified'
+      : 'failed';
+  });
+  try {
+    const prompt = await f.client.getPrompt({
+      name: 'omniweaver:publish-service',
+      arguments: { task: 'Make a calculator' },
+    });
+    assert.match(JSON.stringify(prompt), /services_result/);
+    const batches: string[][] = [];
+    const definitions = f.tools.definitions.bind(f.tools);
+    f.tools.definitions = (names) => {
+      const resolved = definitions(names);
+      batches.push(resolved.map((item) => item.name));
+      return resolved;
+    };
+    const result = await f.agent.chat({
+      message: 'Publish and verify a calculator.',
+    });
+    assert.equal(result.message, 'verified');
+    assert.ok(native);
+    assert.ok(batches[0].includes('services_list'));
+    assert.ok(!batches[0].includes('tasks_save'));
+    assert.ok(batches.some((batch) => batch.length === 1 && batch[0] === name));
+    const read = await f.client.callTool({
+      name: 'services_result',
+      arguments: { name, taskId: tasks.publications()[0].taskId, requestId },
+    });
+    assert.equal((read.structuredContent as { output: unknown }).output, 42);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Chat edits a workflow policy, an operating method and a dashboard that an external operator can inspect and restore', async (t) => {
+  const { createPolicies } = await import('../src/policies/service.ts');
+  const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+  const { createTopicService } = await import('../src/topics/service.ts');
+  const app = await setup();
+  t.after(() => app.db.close());
+  const policies = createPolicies(
+    app.settingsStore,
+    fixtureExecute,
+    fixturePolicy,
+  );
+  const topics = createTopicService(app.db);
+  const id = 'repair-flow';
+  const owner = 'method-business-app';
+  const original = await policies.get(id);
+  const trial = {
+    id,
+    code: original.code.replace(
+      "return { action: 'verify' }",
+      "return { action: 'hold' }",
+    ),
+    sample: original.samples!.find((s) => 'stage' in s && s.stage === 'proposal'),
+  };
+  let hash: string | undefined;
+  const f = await fixture({ policies, topics }, (body, index) => {
+    if (index === 1) return invoke('settings_policy_preview', { trial });
+    if (index === 2) {
+      const content = body.messages.at(-1)?.content;
+      if (typeof content !== 'string' || !content.includes('hold'))
+        return 'missing trial';
+      hash = content.match(/[a-f0-9]{64}/)?.[0];
+      return invoke('settings_policy_change', {
+        operation: {
+          action: 'save',
+          trial,
+          expectedRevision: null,
+          expectedHash: hash,
+        },
+      });
+    }
+    if (index === 3)
+      return invoke('settings_guidance_change', {
+        operation: {
+          action: 'save',
+          expectedRevision: null,
+          definition: {
+            id: owner,
+            content: 'CHECK_THE_EXAMPLE_FIRST',
+            description: 'Operations',
+          },
+        },
+      });
+    if (index === 4)
+      return invoke('topics_page_template', { section: 'tasks' });
+    if (index === 5) {
+      const template = body.messages.at(-1)?.content;
+      if (typeof template !== 'string') return 'missing template';
+      const { name, page } = JSON.parse(template);
+      return invoke('topics_save', { definition: { name, page } });
+    }
+    return 'ready';
+  });
+  try {
+    const response = await f.agent.chat({
+      message:
+        'Pause fixes at proposal review, update the application method and install a task landing page.',
+    });
+    assert.equal(response.message, 'ready');
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const reply = await f.client.callTool({ name, arguments: args });
+      assert.ok(!reply.isError, JSON.stringify(reply.content));
+      return reply.structuredContent;
+    };
+    const flow = (await call('settings_policy_get', { id })) as {
+      revision: string;
+      hash: string;
+    };
+    assert.equal(flow.hash, hash);
+    assert.equal(
+      (
+        (await call('settings_method_read', { id: owner })) as {
+          effective: string;
+        }
+      ).effective.endsWith('CHECK_THE_EXAMPLE_FIRST'),
+      true,
+    );
+    const list = (await call('topics_list', {})) as {
+      items: { entry: string; id: string; revision: number }[];
+    };
+    assert.equal(list.items[0].entry, 'tasks');
+    const binding = list.items[0];
+    await call('topics_delete', { id: binding.id, revision: binding.revision });
+    await call('settings_policy_change', {
+      operation: { id, action: 'rollback', expectedRevision: flow.revision },
+    });
+    assert.equal((await policies.get(id)).hash, original.hash);
+    assert.deepEqual(await topics.list(), []);
+  } finally {
+    await f.close();
+  }
+});
+
+for (const bundle of [false, true])
+  test(
+    'Chat installs the first business app without the workflow editor, MCP resumes it and rejects an old Chat release after pause, bundle=' +
+      bundle,
+    async (t) => {
+      const { createTaskStore } =
+        await import('../src/persistence/task-store.ts');
+      const { createTaskService } = await import('../src/tasks/service.ts');
+      const { openApplications } =
+        await import('../src/applications/catalog.ts');
+      const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+      const { readFile } = await import('node:fs/promises');
+      const { randomUUID } = await import('node:crypto');
+      const app = await setup();
+      const applications = await openApplications(app.db, 'empty');
+      await applications.change({id:'models',action:'install',revision:1});
+      await applications.change({id:'chat',action:'install',revision:2});
+      const llm = createLlmClient();
+      const tasks = createTaskService({
+        store: createTaskStore(app.db),
+        settings: createLlmSettings(app.settingsStore, llm),
+        llm,
+        execute: fixtureExecute,
+        collectionEnabled: () => applications.enabled('collection'),
+        tools: () => {
+          throw Error('No grants');
+        },
+      });
+      t.after(async () => {
+        await tasks.close();
+        await app.db.close();
+      });
+      const payload = JSON.parse(
+        await readFile(
+          new URL(
+            bundle
+              ? '../../../examples/shop.bundle.json'
+              : '../../../examples/estimate.application.json',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      );
+      const name = (bundle ? payload.workflows[0] : payload.definition).service
+        .name;
+      const prefix = bundle ? 'services_bundle' : 'services_package';
+      const lifecycle = bundle ? 'services_bundle_change' : 'services_change';
+      const identity = bundle ? { key: payload.key } : { name };
+      let release = '', groupRelease = '';
+      const f = await fixture({ tasks, applications }, (body, index) => {
+        const content = String(body.messages.at(-1)?.content);
+        if (index === 1)
+          return invoke(prefix + '_preview', { package: payload });
+        if (index === 2) {
+          const review = content.match(/[a-f0-9]{64}/)?.[0];
+          if (!review) return 'no preview';
+          return invoke(prefix + '_install', { package: payload, review });
+        }
+        if (index === 3)
+          return content.includes('"paused":true')
+            ? 'installed'
+            : 'not installed';
+        if (index === 4)
+          return invoke(name, {
+            release,
+            input: { units: 4 },
+            requestId: randomUUID(),
+            waitMs: 5000,
+          });
+        if(index===5)return content.includes('"total":12') ? 'verified' : 'no quote';
+        if(index===6)return invoke('services_export',{kind:bundle?'bundle':'workflow',id:bundle?payload.key:name,release:groupRelease});
+        return content.includes(payload.format) && content.includes(name) ? 'exported' : 'missing export';
+      });
+      t.after(() => f.close());
+      assert.ok(
+        !f.tools.entries().some((item) => item.name === 'sources_list'),
+      );
+      assert.equal(
+        (
+          await f.agent.chat({
+            message: '检查示例报价应用包，安装后保持暂停。',
+          })
+        ).message,
+        'installed',
+      );
+      const read = async () => {
+        const lookup = await f.client.callTool({
+          name: bundle ? 'services_bundles_list' : 'services_list',
+          arguments: bundle ? identity : { name, includePaused: true },
+        });
+        type State = { release: string; paused: boolean };
+        const result = lookup.structuredContent as {
+          items: State[];
+          item: State;
+        };
+        return bundle ? result.items[0] : result.item;
+      };
+      const item = await read();
+      assert.ok(item.paused);
+      const resumed = await f.client.callTool({
+        name: lifecycle,
+        arguments: { ...identity, release: item.release, action: 'resume' },
+      });
+      assert.ok(!resumed.isError);
+      groupRelease = (await read()).release;
+      release = tasks.publications()[0].release;
+      assert.equal(
+        (await f.agent.chat({ message: '用报价应用试算四件。' })).message,
+        'verified',
+      );
+      assert.equal((await f.agent.chat({message:'核对当前应用导出的定义，不发送到外部。'})).message,'exported');
+      const pause = await f.client.callTool({
+        name: lifecycle,
+        arguments: { ...identity, release: groupRelease, action: 'pause' },
+      });
+      assert.ok(!pause.isError);
+      const stale = await f.client.callTool({
+        name: lifecycle,
+        arguments: { ...identity, release: groupRelease, action: 'withdraw' },
+      });
+      assert.ok(stale.isError);
+      assert.equal(tasks.publications(true).length, bundle ? 2 : 1);
+      assert.ok(tasks.publications(true).every((item) => item.paused));
+    },
+  );
+
+test('a connected MCP client cannot fetch stale app instructions after disabling the owner', async (t) => {
+  const { openApplications } = await import('../src/applications/catalog.ts');
+  const app = await setup();
+  const applications = await openApplications(app.db);
+  const f = await fixture({ applications }, () => 'no model expected');
+  t.after(async () => {
+    await f.close();
+    await app.db.close();
+  });
+  const skill = { uri: 'omniweaver://skills/omniweaver-repair-source' };
+  const prompt = {
+    name: 'omniweaver:repair-source',
+    arguments: { task: 'test' },
+  };
+  assert.ok((await f.client.readResource(skill)).contents.length);
+  assert.ok((await f.client.getPrompt(prompt)).messages.length);
+  await applications.change({ id: 'repair', revision: 1, action: 'disable' });
+  await assert.rejects(f.client.readResource(skill));
+  await assert.rejects(f.client.getPrompt(prompt));
+  await applications.change({ id: 'repair', revision: 2, action: 'enable' });
+  assert.ok((await f.client.getPrompt(prompt)).messages.length);
+});
+
+test('application catalog results have the same shape in MCP and Chat, with follow-up schemas after a read',async t=>{
+  const app=await setup();
+  t.after(()=>app.db.close());
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const applications=await openApplications(app.db);
+  const offered:string[][]=[];
+  const f=await fixture({applications},(body,index)=>{
+    offered.push((body.tools??[]).map(entry=>entry.function.name));
+    if(index===1)return {name:'platform_applications_list',input:{}};
+    if(index===3)return {name:'platform_applications_change',input:{revision:2,id:'collection',action:'rename',title:'运营数据',view:'source.list'}};
+    return '完成';
+  });
+  t.after(()=>f.close());
+  const list=async()=> (await f.client.callTool({name:'platform_applications_list',arguments:{}})).structuredContent;
+  assert.deepEqual(await list(),await f.tools.invoke('platform_applications_list',{}));
+  const saved=await f.client.callTool({name:'platform_applications_change',arguments:{id:'collection',view:'source.list',action:'rename',title:'本机数据',revision:1}});
+  assert.equal((saved.structuredContent as {revision:number}).revision,2);
+  const first=await f.agent.chat({message:'查询应用目录'});
+  assert.ok(offered[0].includes('platform_applications_list'));
+  assert.ok(!offered[0].includes('platform_applications_change'));
+  assert.ok(offered[1].includes('platform_applications_change'));
+  assert.ok(!offered[1].includes('platform_applications_upgrade'));
+  await f.agent.chat({conversationId:first.conversationId,message:'将数据中心入口改名为运营数据'});
+  assert.ok(offered[2].includes('platform_applications_change'));
+  const after=await list() as {revision:number;items:{id:string;customTitles:Record<string,string>}[]};
+  assert.equal(after.revision,3);
+  assert.equal(after.items.find(i=>i.id==='collection')?.customTitles['source.list'],'运营数据');
+});
+
+test('live MCP start and the Chat model receive only enabled application instructions from the installed version',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {installedPrompt}=await import('../src/applications/packages.ts');
+  const app=await setup();
+  const applications=await openApplications(app.db);
+  const f=await fixture({applications,promptsRoot:scene=>installedPrompt(app.db,scene)},()=> 'checked');
+  t.after(async()=>{await f.close();await app.db.close();});
+  const marker='Read the saved customer-specific coverage criteria.';
+  await app.db.query("UPDATE application_packages SET modules=jsonb_set(modules,'{chat-topics.md}',to_jsonb($1::text)) WHERE id='topics'",[marker]);
+  const check=async(expected:boolean)=>{
+    const start=await f.client.getPrompt({name:'omniweaver:start',arguments:{task:'列出可用操作'}});
+    assert.equal(JSON.stringify(start.messages).includes(marker),expected);
+    await f.agent.chat({message:'列出可用操作'});
+    assert.equal(JSON.stringify(f.requests.at(-1)?.messages).includes(marker),expected);
+  };
+  await check(true);
+  await applications.change({id:'topics',action:'disable',revision:1});
+  await check(false);
+  await applications.change({id:'topics',action:'enable',revision:2});
+  await check(true);
+});
+
+test('Chat re-reviews a customized official page after MCP edits it and preserves both changes on upgrade', async t => {
+  const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+  const { openApplications } = await import('../src/applications/catalog.ts');
+  const { installedPolicy, readBundled } = await import('../src/applications/packages.ts');
+  const { createApplicationUpdates } = await import('../src/applications/updates.ts');
+  const { createPolicies } = await import('../src/policies/service.ts');
+  const app = await setup();
+  t.after(() => app.db.close());
+  const applications = await openApplications(app.db);
+  const policies = createPolicies(app.settingsStore, fixtureExecute, key => installedPolicy(app.db, key));
+  const id = 'topics';
+  const key = 'topics-page';
+  const next = await readBundled(id);
+  const original = next.modules[key];
+  next.manifest.version = next.manifest.version.replace(/\d+$/, patch => String(Number(patch) + 1));
+  next.modules[key] = original.replace('<main>', '<main class="official">');
+  const updates = createApplicationUpdates(app.db, applications, app.settingsStore, policies,
+    async name => name === id ? structuredClone(next) : readBundled(name));
+  type Plan = Awaited<ReturnType<typeof updates.inspect>>;
+  let plan: Plan | undefined;
+  let stage = 'review';
+  const f = await fixture({ applications, policies, updates }, (body) => {
+    const content = body.messages.at(-1)?.content;
+    if (stage === 'review') {
+      stage = 'read';
+      return invoke('platform_applications_review', { id });
+    }
+    if (stage === 'read') {
+      stage = 'idle';
+      if (typeof content === 'string') {
+        try { plan = JSON.parse(content); } catch { return 'missing plan'; }
+      }
+      return 'reviewed';
+    }
+    if (stage === 'apply' && plan) {
+      stage = 'idle';
+      const change = plan.changes.find(item => item.key === key);
+      if (!change?.customized || !change.incoming || change.original !== original) return 'missing comparison';
+      const merged = change.incoming.replace('Workflows', change.current.includes('Orders') ? 'Orders' : 'Inventory');
+      return invoke('platform_applications_upgrade', {
+        id, revision: plan.revision, review: plan.review, merged: { [key]: merged },
+      });
+    }
+    return String(content).includes('APPLICATION_CONFLICT') ? 'conflict' : 'done';
+  });
+  t.after(() => f.close());
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const reply = await f.client.callTool({ name, arguments: args });
+    assert.ok(!reply.isError, JSON.stringify(reply.content));
+    return reply.structuredContent as Record<string, unknown>;
+  };
+  const sample = { section: 'tasks', language: 'en' };
+  async function edit(title: string) {
+    const { revision } = await call('settings_policy_get', {id:key});
+    const trial = { id:key, sample, code:original.replace('Workflows', title) };
+    const { hash } = await call('settings_policy_preview', {trial});
+    await call('settings_policy_change', {operation:{action:'save', trial, expectedRevision: revision, expectedHash:hash}});
+  }
+  await edit('Inventory');
+  const { conversationId } = await f.agent.chat({ message: 'Review the topics update. Keep the local title.' });
+  assert.ok(plan);
+  assert.ok(plan.changes.some(c => c.key === key && c.customized && c.current.includes('Inventory')));
+  const previous = plan.review;
+  await edit('Orders');
+  const apply = async () => {
+    stage = 'apply';
+    return (await f.agent.chat({ conversationId, message: 'Apply the reviewed merge.' })).message;
+  };
+  assert.equal(await apply(), 'conflict');
+  assert.equal((await call('topics_page_template', sample)).name, 'Orders');
+  assert.equal(await installedPolicy(app.db, key), original);
+  stage = 'review';
+  await f.agent.chat({ conversationId, message: 'Review again with the latest title.' });
+  assert.notEqual(plan.review, previous);
+  assert.equal(await apply(), 'done');
+  const draft = await call('topics_page_template', sample);
+  assert.equal(draft.name, 'Orders');
+  assert.match((draft.page as {html:string}).html, /class="official"/);
+  const installed = await call('platform_applications_review', {id}) as Plan;
+  assert.equal(installed.available, false);
+  assert.equal(installed.changes.find(c => c.key === key)?.original, next.modules[key]);
+});
+
+test('named Chat services pin the offered release and reuse a saved user ID without changing the MCP contract', async (t) => {
+  const { createTaskStore } = await import('../src/persistence/task-store.ts');
+  const { createTaskService } = await import('../src/tasks/service.ts');
+  const { fixtureExecute } = await import('@omniweaver/runtime/testing');
+  const { randomUUID } = await import('node:crypto');
+  const { readFile } = await import('node:fs/promises');
+  const app = await setup();
+  const llm = createLlmClient();
+  const store = createTaskStore(app.db);
+  const tasks = createTaskService({
+    store,
+    settings: createLlmSettings(app.settingsStore, llm),
+    llm,
+    execute: fixtureExecute,
+    tools: () => {
+      throw Error('No grants');
+    },
+  });
+  t.after(async () => {
+    await tasks.close();
+    await app.db.close();
+  });
+  const { definition } = JSON.parse(
+    await readFile(
+      new URL('../../../examples/estimate.application.json', import.meta.url),
+      'utf8',
+    ),
+  );
+  const name = definition.service.name;
+  const saved = await tasks.save(definition);
+  const original = tasks.publications()[0].release;
+  const results: string[] = [];
+  const requests: Request[] = [];
+  let stage = 'double';
+  let calls = 0;
+  const f = await fixture({ tasks }, (body) => {
+    requests.push(body);
+    if (stage === 'ambiguous') return 'choose a service';
+    const max = stage === 'double' ? 2 : 1;
+    if (++calls <= max) return { name, input: { input: { units: 7 } } };
+    return 'checked';
+  });
+  t.after(() => f.close());
+  const invokeTool = f.tools.call.bind(f.tools);
+  f.tools.call = async (key, input, ctx) => {
+    if (key === name && stage === 'replace') {
+      await tasks.save(
+        { ...definition, name: '已修改报价' },
+        saved.taskId,
+        saved.revision,
+      );
+    }
+    try {
+      const result = await invokeTool(key, input, ctx);
+      if (key === name) results.push((result.value as { runId: string }).runId);
+      return result;
+    } catch (error) {
+      results.push((error as { code: string }).code);
+      throw error;
+    }
+  };
+  const turnId = randomUUID();
+  const message = '请用「报价计算」试算 7 件。';
+  await f.agent.chat({ message, turnId });
+  const native = requests[0].tools?.find((t) => t.function.name === name)
+    ?.function.parameters as {
+    required: string[];
+    properties: Record<string, unknown>;
+  };
+  assert.deepEqual(native.required, ['input']);
+  assert.equal(Object.hasOwn(native.properties, 'requestId'), false);
+  assert.ok(JSON.stringify(native.properties.release).includes(original));
+  const run = await store.findRequest(saved.taskId, turnId);
+  assert.ok(run);
+  assert.equal(run.status, 'succeeded');
+  assert.deepEqual(results, [run.id, run.id]);
+  const external = (await f.client.listTools()).tools.find(
+    (tool) => tool.name === name,
+  );
+  assert.ok(external);
+  assert.ok(external.inputSchema.required?.includes('release'));
+  assert.ok(external.inputSchema.required?.includes('requestId'));
+  await assert.rejects(f.tools.invoke(name, { input: { units: 7 } }), {
+    code: 'INVALID_ARGUMENT',
+  });
+  stage = 'replace';
+  calls = 0;
+  const nextId = randomUUID();
+  await f.agent.chat({ message, turnId: nextId });
+  assert.equal(results.at(-1), 'INVALID_ARGUMENT');
+  assert.ok(!(await store.findRequest(saved.taskId, nextId)));
+  assert.notEqual(tasks.publications()[0].release, original);
+  stage = 'ambiguous';
+  const second = {
+    ...definition,
+    name: '已修改报价',
+    service: { ...definition.service, name: 'biz_estimate_two' },
+  };
+  await tasks.save(second);
+  await f.agent.chat({ message: '用已修改报价计算一次' });
+  assert.ok(
+    !requests.at(-1)?.tools?.some((t) => t.function.name.startsWith('biz_')),
+  );
+});
+
+test('installed application operations refresh live Chat, full and compact MCP without host registration',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {createApplicationUpdates}=await import('../src/applications/updates.ts');
+  const {readBundled,parseManifest}=await import('../src/applications/packages.ts');
+  const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+  const {createPolicies}=await import('../src/policies/service.ts');
+  const app=await setup();
+  t.after(()=>app.db.close());
+  const applications=await openApplications(app.db);
+  const name='topics__order_total';
+  const {createTopicService}=await import('../src/topics/service.ts');
+  const topics=createTopicService(app.db);
+  await topics.save({definition:{name:'Orders'}});
+  const support={applications,topics,operationExecutor:fixtureExecute};
+  const f=await fixture(support,(body,index)=>{
+    if(index===1)return invoke('platform_tools_find',{query:'order total'});
+    if(index===2)return JSON.stringify(body.messages).includes(name)?invoke(name,{units:7}):'missing';
+    return String(body.messages.at(-1)?.content).includes('"result":21')?'verified':'unexpected';
+  });
+  t.after(f.close);
+  const compact=createOmniMcpServer({...support,skillsRoot:defaultSkillsRoot,docsRoot:'/unavailable'} as PlatformServices,f.tools,undefined,undefined,true);
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  await compact.connect(b);
+  const client=new Client({name:'compact',version:'1'});
+  await client.connect(a);
+  t.after(async()=>{await client.close();await compact.close()});
+  const find=async()=> (await f.client.listTools()).tools.find(item=>item.name===name);
+  assert.equal(await find(),undefined);
+  const bundle=await readBundled('topics');
+  const policies=createPolicies(app.settingsStore,fixtureExecute,async id=>bundle.modules[id]);
+  const updates=createApplicationUpdates(app.db,applications,app.settingsStore,policies,async()=>structuredClone(bundle));
+  async function publish(){
+    bundle.manifest.version=bundle.manifest.version.replace(/\d+$/,x=>String(Number(x)+1));
+    const plan=await updates.inspect('topics');
+    await updates.upgrade({id:'topics',review:plan.review,revision:plan.revision});
+  }
+  const calc={name,title:'Order total',description:'Compute order total',group:'services' as const,handler:{kind:'compute' as const,input:{units:'integer' as const},code:'export default function run(ctx: import("@omniweaver/operation").Input){return Number(ctx.input.units)*3}'}};
+  for (const invalid of [{...calc,name:'settings_get'},{...calc,handler:{kind:'binding',key:'topics_delete'}},{...calc,handler:{kind:'project',key:'topics_delete'}},{...calc,name:'models__other'}])
+    assert.throws(()=>parseManifest('topics',{...bundle.manifest,operations:[invalid]}));
+  bundle.manifest.operations!.push({name:'topics__count',title:'Count topics',description:'Count visible topics',group:'topics',
+    handler:{kind:'project',key:'topics_list',code:'export default function count(ctx:import("@omniweaver/operation").Input){return (ctx.result as {items:unknown[]}).items.length}'}
+  },calc);
+  await publish();
+  assert.deepEqual(await f.tools.invoke('topics__count',{}),{result:1});
+  assert.equal((await find())?.description,calc.description);
+  assert.equal((await f.agent.chat({message:'Find order total, then calculate for seven units.'})).message,'verified');
+  assert.deepEqual((await f.client.callTool({name,arguments:{units:7}})).structuredContent,{result:21});
+  await assert.rejects(f.tools.invoke(name,{units:'seven'}),{code:'INVALID_ARGUMENT'});
+  await assert.rejects(f.tools.invoke(name,{units:7},{taskRun:{} as never}),{code:'TASK_TOOL_DENIED'});
+  calc.handler.code=calc.handler.code.replace('*3','*5');
+  calc.description='New order total';
+  const get=bundle.manifest.operations!.find(op=>op.name==='topics_list')!;
+  if(get.handler.kind!=='binding')throw Error();
+  get.handler.code='export default function list(){return {items:[]}}';
+  get.description='Filtered topic list';
+  await publish();
+  assert.equal((await find())?.description,calc.description);
+  assert.deepEqual(await f.tools.invoke('topics__count',{}),{result:0});
+  assert.deepEqual((await f.client.callTool({name:'topics_list',arguments:{}})).structuredContent,{items:[]});
+  const result=await client.callTool({name:'platform_tool_call',arguments:{name,input:{units:7}}});
+  assert.deepEqual(result.structuredContent,{result:35});
+  const restored=createPlatformTools({...support,applications:await openApplications(app.db)} as PlatformServices);
+  assert.deepEqual(await restored.invoke(name,{units:7}),{result:35});
+  await applications.change({id:'topics',revision:applications.list().revision,action:'disable'});
+  assert.equal(await find(),undefined);
+  await assert.rejects(f.tools.invoke(name,{units:7}),{code:'TOOL_NOT_FOUND'});
+  await applications.change({id:'topics',revision:applications.list().revision,action:'enable'});
+  assert.ok(await find());
+  bundle.manifest.operations!.pop();
+  await publish();
+  assert.equal(await find(),undefined);
+  await assert.rejects(f.tools.invoke(name,{units:7}),{code:'TOOL_NOT_FOUND'});
+  assert.ok((await client.callTool({name:'platform_tool_call',arguments:{name,input:{units:7}}})).isError);
+});
+
+test('Chat trials and saves a local tool, an already connected MCP client invokes, revises and resets it',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+  const app=await setup();
+  t.after(()=>app.db.close());
+  const applications=await openApplications(app.db);
+  const id='topics',name='topics__count_orders';
+  const operation={name,title:'Count orders',description:'Count deliveries',group:'topics',handler:{kind:'compute',input:{count:'integer'},code:'export default function orders(ctx:import("@omniweaver/operation").Input){return Number(ctx.input.count)*3}'}};
+  const revision=applications.list().revision;
+  const f=await fixture({applications,operationExecutor:fixtureExecute},(body,index)=>{
+    const result=String(body.messages.at(-1)?.content);
+    if(index===1)return invoke('platform_operations_get',{id,name});
+    if(index===2 && result.includes('"current":null'))return invoke('platform_operations_trial',{id,revision,operation,input:{count:4}});
+    if(index===3 && result.includes('"result":12'))return invoke('platform_operations_change',{id,revision,action:'save',operation});
+    return result.includes('"available":true')?'published':'failed';
+  });
+  t.after(f.close);
+  const find=async()=> (await f.client.listTools()).tools.find(t=>t.name===name);
+  assert.equal(await find(),undefined);
+  assert.equal((await f.agent.chat({message:'Trial the count calculation, then publish if it returns 12.'})).message,'published');
+  assert.equal((await find())?.title,operation.title);
+  assert.deepEqual((await f.client.callTool({name,arguments:{count:6}})).structuredContent,{result:18});
+  const save=async(rev:number)=>f.client.callTool({name:'platform_operations_change',arguments:{id,action:'save',revision:rev,operation}});
+  operation.title='Revised orders';
+  operation.handler.code=operation.handler.code.replace('*3','*4');
+  assert.ok((await save(revision)).isError);
+  assert.ok(!(await save(revision+1)).isError);
+  assert.equal((await find())?.title,operation.title);
+  assert.deepEqual(await f.tools.invoke(name,{count:6}),{result:24});
+  assert.ok(!(await f.client.callTool({name:'platform_operations_change',arguments:{id,name,revision:revision+2,action:'reset'}})).isError);
+  assert.equal(await find(),undefined);
+});
+
+test('Chat discovers the installed write variant, saves exactly once, and MCP reads the committed topic',async t=>{
+ const app=await setup();
+ t.after(()=>app.db.close());
+ const {openApplications}=await import('../src/applications/catalog.ts');
+ const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+ const {createTopicService}=await import('../src/topics/service.ts');
+ const applications=await openApplications(app.db);
+ const topics=createTopicService(app.db,applications);
+ const name='topics__department';
+ const f=await fixture({applications,topics,operationExecutor:fixtureExecute},(body,index)=>{
+   if(index===1)return invoke('platform_tool_describe',{name});
+   const answer=String(body.messages.at(-1)?.content);
+   if(index===2&&answer.includes('"effect":"write"'))return invoke(name,{definition:{name:'Invoices'}});
+   return answer.includes('Finance Invoices')?'saved':'unexpected';
+ });
+ t.after(f.close);
+ await applications.changeOperation({id:'topics',revision:1,action:'save',operation:{
+   name,title:'Department topic',description:'Save a finance topic',group:'topics',
+   handler:{kind:'variant',key:'topics_save',code:"export default ({input}:import('@omniweaver/operation').Input)=>({name:'Finance '+input.name})"}
+ }});
+ const response=await f.agent.chat({message:'Create the Invoices department topic after checking its tool.'});
+ assert.equal(response.message,'saved');
+ const view=await f.client.callTool({name:'topics_list',arguments:{}});
+ assert.deepEqual((view.structuredContent as {items:{name:string}[]}).items.map(t=>t.name),['Finance Invoices']);
+});
+
+test('Chat discovers a newly installed standalone package and returns the same loss as MCP',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {fixtureExecute}=await import('@omniweaver/runtime/testing');
+  const {createTaskStore}=await import('../src/persistence/task-store.ts');
+  const {createTaskService}=await import('../src/tasks/service.ts');
+  const {createTableService}=await import('../src/tables/service.ts');
+  const {createTopicService}=await import('../src/topics/service.ts');
+  const {createMarketplace}=await import('../src/marketplace/service.ts');
+  const {db,settingsStore}=await setup();
+  const applications=await openApplications(db);
+  const llm=createLlmClient();
+  const tasks=createTaskService({store:createTaskStore(db),settings:createLlmSettings(settingsStore,llm),
+    llm,execute:fixtureExecute,tools:()=>{throw Error('No grants')}});
+  t.after(async()=>{await tasks.close();await db.close()});
+  const marketplace=createMarketplace({db,settingsStore,applications,tasks,tables:createTableService(db),topics:createTopicService(db,applications)});
+  const name='app__order_margin__calculate',input={revenue:0,cost:250};
+  const f=await fixture({applications,marketplace,operationExecutor:fixtureExecute},(body,index)=>{
+    if(index===1)return invoke('platform_tools_find',{query:'订单毛利'});
+    if(index===2)return JSON.stringify(body.messages).includes(name)?invoke(name,input):'missing';
+    return String(body.messages.at(-1)?.content).includes('"result":-250')?'loss verified':'wrong';
+  });
+  t.after(f.close);
+  assert.ok(!(await f.client.listTools()).tools.some(tool=>tool.name===name));
+  const target={name:'order-margin'};
+  await marketplace.install({target,review:(await marketplace.preview(target)).review});
+  assert.equal((await f.agent.chat({message:'计算订单毛利，收入零分，成本250分。'})).message,'loss verified');
+  assert.deepEqual((await f.client.callTool({name,arguments:input})).structuredContent,{result:-250});
+});
+
+test('MCP withdraws model adapter templates and rejects remembered code URIs when models are absent',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {readTextResource}=await import('../src/ai/resources.ts');
+  const {db}=await setup();
+  t.after(()=>db.close());
+  const applications=await openApplications(db,'empty');
+  const f=await fixture({applications},()=> 'unused');
+  t.after(f.close);
+  const templates=async()=> (await f.client.listResourceTemplates()).resourceTemplates.map(x=>x.uriTemplate);
+  const uri='omniweaver://model-adapters/{id}/code';
+  assert.ok(!(await templates()).includes(uri));
+  const read=()=>readTextResource({applications} as PlatformServices,uri.replace('{id}','fixture'));
+  await assert.rejects(read,{code:'TOOL_NOT_FOUND'});
+  await applications.change({id:'models',action:'install',revision:applications.list().revision});
+  assert.ok((await templates()).includes(uri));
+  await applications.change({id:'models',action:'disable',revision:applications.list().revision});
+  assert.ok(!(await templates()).includes(uri));
+  await assert.rejects(read,{code:'TOOL_NOT_FOUND'});
 });

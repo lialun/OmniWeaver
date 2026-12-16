@@ -2,7 +2,11 @@
   "name": "@omniweaver/server",
   "private": true,
   "version": "0.0.0",
+  "license": "MIT",
   "type": "module",
+  "exports": {
+    "./page-template": "./src/topics/page-template.ts"
+  },
   "scripts": {
     "dev": "node --env-file-if-exists=../../.env --watch src/main.ts",
     "start": "node --env-file-if-exists=../../.env src/main.ts"
@@ -17,6 +21,8 @@
     "@omniweaver/collector-sdk": "0.0.0",
     "@omniweaver/runtime": "0.0.0",
     "ai": "7.0.159",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
     "cheerio": "^1.2.0",
     "cron-parser": "5.10.7",
     "jose": "^6.1.2",

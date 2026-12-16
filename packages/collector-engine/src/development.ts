@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defaultLimits } from '@omniweaver/runtime/contracts';
+import { defaultLimits, compilerLimits } from '@omniweaver/runtime/contracts';
 import {
   collectorDeclarations,
   MAX_MEDIA_ASSET_BYTES,
@@ -19,9 +19,14 @@ export function collectorContract() {
       ...defaultLimits,
       timeoutMs: 120_000,
       sourceMaxBytes: 64 * 1024,
+      compiler: compilerLimits,
       typeImports: ['@omniweaver/collector-sdk'],
       moduleImports: true,
-      backend: 'node-gvisor',
+      backend: process.env.OMNI_EXECUTION_MODE==='standard'?'node-process':'node-gvisor',
+      ...(process.env.OMNI_EXECUTION_MODE==='standard' && {
+        workspaceLimits: {regularFilesOnly:true,entries:8192,depth:64,checkpoint:'on process termination after cleanup'},
+        isolation: 'Separate unprivileged executor container per lane, one fresh child at a time. Only for a single trust domain.',
+      }),
       workspace: '/work/{sourceId}',
       dependencies:
         'npm; isolated install; retained lockfile; no package approval',

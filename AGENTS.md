@@ -19,6 +19,11 @@ If either directory is missing or empty, do the following **before any other wor
 - Changing runtime, SDK, engine, business service, MCP contract or Web code is framework development. Start with the development Skill; read specialized auth/platform-SDK development guidance when applicable.
 - Repository development agents can use both categories. Internal/external platform agents receive operator Skills and cannot edit framework files.
 
+## Development decisions
+
+- Follow the [four-layer target architecture](docs/platform-architecture.md). Applications define business outcomes. Dynamic modules implement behavior. Platform services own extension contracts, binding and authorization. The kernel provides domain-independent execution and persistence.
+- For review, report evidence, user impact and the smallest remedy. For design, compare keeping the current behavior, removing complexity, changing the current owner and adding an abstraction. For implementation, verify the requested outcome and the adjacent path most likely to regress. Follow the requested scope.
+
 ## Architecture and paths
 
 | Location                                      | Responsibility                                                                                   |
@@ -77,7 +82,7 @@ When development or platform operation reveals a reproducible defect or reusable
 
 ## Verify and finish
 
-Use Node.js 24.12+. Install `npm ci --ignore-scripts`, then sync Skills as above. Required checks:
+Use Node.js 24.12+. Install `npm ci --ignore-scripts`, then sync Skills as above. The default test suite includes Chromium integration cases, so install its browser before `npm test`: `npx playwright install chromium` (Linux CI: `npx playwright install --with-deps chromium`). Required checks:
 
 ```sh
 npm run check
@@ -87,6 +92,6 @@ npm run build
 
 AI-specific iteration: `npm run test:ai`. Web changes: `npm run test:web`. Docker changes: `docker compose --profile app config --quiet` with a nonempty API_TOKEN.
 
-Tests use local fixtures and embedded PostgreSQL. Real model, external client, browser and site-login validation are separate smoke checks; never claim a fixture proves real login or model quality. Record what was actually tested and any blocked validation.
+Tests use local fixtures and embedded PostgreSQL, with real Chromium and local HTTP/MCP client integration in the default suite. Real model quality, external sites and site-login validation require separate smoke checks; never claim a fixture proves real login or model quality. Record what was actually tested and any blocked validation.
 
 Keep checks, tool contracts, Skills and user documentation synchronized in the same change. Do not require every small change to touch every document. Keep required runtime instructions out of disposable design notes. Remove dead files and stale references after a migration.

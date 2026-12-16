@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import type { Database } from '../persistence/database.ts';
+import {
+  withoutAssetReferences,
+  type PreserveAssetReferences,
+} from '../persistence/asset-references.ts';
 import type { TaskRun } from './contracts.ts';
 import type { JsonValue } from '@omniweaver/runtime';
 
@@ -12,7 +16,7 @@ export const datasetName = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 export const dataKey = z.string().min(1).max(taskDataLimits.keyChars);
 export const dataQuery = z
   .object({
-    taskId: z.uuid(),
+    taskId: z.uuid().toLowerCase(),
     dataset: datasetName.optional(),
     query: z.string().trim().max(300).default(''),
     where: z.record(z.string(), z.json()).default({}),
@@ -44,7 +48,10 @@ const record = (r: Record<string, unknown>) => ({
   nodeId: String(r.node_id),
   updatedAt: new Date(r.updated_at as Date | string).toISOString(),
 });
-export function createTaskDataStore(db: Database) {
+export function createTaskDataStore(
+  db: Database,
+  preserveReferences: PreserveAssetReferences = withoutAssetReferences,
+) {
   return {
     async get(taskId: string, dataset: string, key: string) {
       const r = (
@@ -95,20 +102,22 @@ export function createTaskDataStore(db: Database) {
       entry: z.output<typeof dataEntry>,
     ) {
       const r = (
-        await db.query(
-          `INSERT INTO processing_data(task_id,dataset,key,title,value,search_text,run_id,node_id)
+        await preserveReferences(entry.value, () =>
+          db.query(
+            `INSERT INTO processing_data(task_id,dataset,key,title,value,search_text,run_id,node_id)
         VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8) ON CONFLICT(task_id,dataset,key) DO UPDATE SET
         title=excluded.title,value=excluded.value,search_text=excluded.search_text,run_id=excluded.run_id,node_id=excluded.node_id,updated_at=clock_timestamp() RETURNING *`,
-          [
-            run.taskId,
-            dataset,
-            key,
-            entry.title,
-            JSON.stringify(entry.value),
-            entry.text,
-            run.id,
-            nodeId,
-          ],
+            [
+              run.taskId,
+              dataset,
+              key,
+              entry.title,
+              JSON.stringify(entry.value),
+              entry.text,
+              run.id,
+              nodeId,
+            ],
+          ),
         )
       ).rows[0];
       return record(r);

@@ -55,6 +55,98 @@ export default async function(ctx: TaskContext): Promise<Json> {
   return { count: ids.length };
 }`;
 
+for (const scenario of ['bound', 'binding', 'deleting'] as const)
+  test(`translation ${scenario} protects its task from deletion`, async () => {
+    const app = await setup();
+    const store = createTaskStore(app.db);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    const translations = createArticleTranslations({
+      db: app.db,
+      settings: app.settingsStore,
+      modelReady: async () => true,
+      getTask: async (id) => {
+        const task = await store.get(id);
+        if (hold) {
+          entered.resolve();
+          await release.promise;
+        }
+        return task;
+      },
+    });
+    const llm: LlmClient = {
+      chat: async () => ({ model: 'fixture', content: 'Unused' }),
+    };
+    const tasks = createTaskService({
+      store,
+      llm,
+      settings: createLlmSettings(app.settingsStore, llm),
+      tools: () => createPlatformTools({} as PlatformServices),
+      guardDeletion: translations.guardTaskDeletion,
+    });
+    let binding: Promise<unknown> | undefined;
+    let removal: Promise<unknown> | undefined;
+    try {
+      const { taskId } = await tasks.save({
+        name: 'Translation binding fixture',
+        enabled: true,
+        onCollection: { sourceIds: [], contentKinds: ['document'] },
+        nodes: [
+          {
+            id: 'translate',
+            name: 'Translate',
+            code,
+            tools: [translationInputTool, translationSaveTool],
+          },
+        ],
+      });
+      if (scenario === 'deleting') {
+        const remove = store.delete;
+        store.delete = async (id, revision) => {
+          entered.resolve();
+          await release.promise;
+          return remove(id, revision);
+        };
+        removal = tasks.delete(taskId, 1);
+        await entered.promise;
+        await assert.rejects(
+          translations.configure({ enabled: true, taskId }),
+          { code: 'RESOURCE_BUSY' },
+        );
+        release.resolve();
+        await removal;
+        assert.equal((await translations.getSettings()).taskId, null);
+        assert.equal(await store.get(taskId), undefined);
+        return;
+      }
+      if (scenario === 'bound') {
+        await translations.configure({ enabled: false, taskId });
+        await assert.rejects(tasks.delete(taskId, 1), {
+          code: 'TASK_WORKFLOW_IN_USE',
+        });
+      } else {
+        hold = true;
+        binding = translations.configure({ enabled: true, taskId });
+        await entered.promise;
+        await assert.rejects(tasks.delete(taskId, 1), { code: 'RESOURCE_BUSY' });
+        release.resolve();
+        await binding;
+        assert.equal((await translations.getSettings()).taskId, taskId);
+      }
+      assert.ok(await store.get(taskId));
+      await translations.configure({ enabled: false, taskId: null });
+      await tasks.delete(taskId, 1);
+      assert.equal(await store.get(taskId), undefined);
+    } finally {
+      release.resolve();
+      await binding;
+      await removal;
+      await tasks.close();
+      await app.db.close();
+    }
+  });
+
 test('translation excerpts preserve full articles and disclose bounded Unicode-safe truncation', () => {
   const original = {
     title: 'Title',
@@ -402,6 +494,157 @@ export default async function(ctx:TaskContext):Promise<Json>{
       { state: 'unavailable' },
     );
 
+    const refreshContext = {
+      taskRun: {
+        id: completed.id,
+        taskId,
+        itemIds: [article.id],
+        manualSelection: true,
+      },
+    };
+    assert.deepEqual(
+      await tools.invoke(translationInputTool, { itemId: article.id }, refreshContext),
+      { state: 'unavailable' },
+      'ordinary tool reads still reuse the successful reading copy',
+    );
+    const refreshInput = await tools.invoke(
+      translationInputTool,
+      { itemId: article.id, replaceCompleted: true },
+      refreshContext,
+    ) as { state: string };
+    assert.equal(
+      refreshInput.state,
+      'ready',
+      'explicit refresh may read a completed same-version translation input',
+    );
+    for (const [key, text] of [
+      ['title', '公交新增线路'],
+      ['first', '完整的第一段'],
+      ['second', '完整的第二段'],
+    ]) {
+      await db.query(
+        `INSERT INTO processing_data(task_id,dataset,key,title,value,run_id,node_id)
+            VALUES($1,'translation_segments',$2,$2,$3::jsonb,$4,'fixture')`,
+        [taskId, key, JSON.stringify({ text }), completed.id],
+      );
+    }
+    const segmented = await articleTranslations.save(
+      {
+        itemId: article.id,
+        contentHash: article.contentHash,
+        language: 'zh',
+        status: 'translated',
+        replaceCompleted: true,
+        parts: {
+          title: [{ dataset: 'translation_segments', key: 'title' }],
+          content: [
+            { dataset: 'translation_segments', key: 'first' },
+            { dataset: 'translation_segments', key: 'second' },
+          ],
+        },
+      },
+      { id: completed.id, taskId, itemIds: [article.id], manualSelection: true },
+    );
+    assert.equal(segmented.saved, true);
+    assert.equal(
+      (await articleTranslations.attach([article]))[0].translation?.content,
+      '完整的第一段\n完整的第二段',
+    );
+    await assert.rejects(
+      articleTranslations.save(
+        {
+          itemId: article.id,
+          contentHash: article.contentHash,
+          language: 'zh',
+          status: 'translated',
+          replaceCompleted: true,
+          parts: { content: [{ dataset: 'translation_segments', key: 'missing' }] },
+        },
+        { id: completed.id, taskId, itemIds: [article.id], manualSelection: true },
+      ),
+      { code: 'INVALID_ARGUMENT' },
+    );
+
+    await db.query(
+      `INSERT INTO processing_data(task_id,dataset,key,title,value,run_id,node_id)
+          VALUES($1,'translation_segments','unicode','unicode',$2::jsonb,$3,'fixture')`,
+      [taskId, JSON.stringify({ text: '😀'.repeat(4000) }), completed.id],
+    );
+    const query = db.query;
+    let transferred = -1;
+    db.query = async (sql, params) => {
+      const result = await query(sql, params);
+      if (sql.includes('WITH requested AS MATERIALIZED'))
+        transferred = result.rows.reduce(
+          (total, row) =>
+            total + (typeof row.text === 'string' ? row.text.length : 0),
+          0,
+        );
+      return result;
+    };
+    try {
+      await assert.rejects(
+        articleTranslations.save(
+          {
+            itemId: article.id,
+            contentHash: article.contentHash,
+            language: 'zh',
+            status: 'translated',
+            replaceCompleted: true,
+            parts: {
+              content: Array.from({ length: 256 }, () => ({
+                dataset: 'translation_segments',
+                key: 'unicode',
+              })),
+            },
+          },
+          {
+            id: completed.id,
+            taskId,
+            itemIds: [article.id],
+            manualSelection: true,
+          },
+        ),
+        { code: 'INVALID_ARGUMENT' },
+      );
+      assert.equal(
+        transferred,
+        0,
+        'over-limit referenced text stays in PostgreSQL',
+      );
+      transferred = -1;
+      assert.equal(
+        (
+          await articleTranslations.save(
+            {
+              itemId: article.id,
+              contentHash: '0'.repeat(64),
+              language: 'zh',
+              status: 'translated',
+              replaceCompleted: true,
+              parts: {
+                content: [{ dataset: 'translation_segments', key: 'unicode' }],
+              },
+            },
+            {
+              id: completed.id,
+              taskId,
+              itemIds: [article.id],
+              manualSelection: true,
+            },
+          )
+        ).saved,
+        false,
+      );
+      assert.equal(
+        transferred,
+        -1,
+        'stale source input is rejected before expanding references',
+      );
+    } finally {
+      db.query = query;
+    }
+
     await collect(english);
     await collect({
       ...english,
@@ -607,6 +850,17 @@ export default async function(ctx:TaskContext):Promise<Json>{
       assert.ok(excerptInput.includedCharacters <= 50);
       assert.ok(excerptInput.text.title);
     }
+    const scopeForExcerpt={taskRun:{taskId,id:randomUUID(),itemIds:[imported.id],manualSelection:true}};
+    const bodyFirst=await tools.invoke(translationInputTool,{
+      itemId:imported.id,maxCharacters:16,fieldOrder:['content','title','summary']
+    },scopeForExcerpt) as {state:string;text:{title:string;content:string};truncated:boolean};
+    assert.equal(bodyFirst.state,'ready');
+    assert.equal(bodyFirst.text.title,'');
+    assert.ok(bodyFirst.text.content.startsWith('The city'));
+    assert.equal(bodyFirst.truncated,true);
+    await assert.rejects(tools.invoke(translationInputTool,{
+      itemId:imported.id,maxCharacters:16,fieldOrder:['content','title','title']
+    },scopeForExcerpt),{code:'INVALID_ARGUMENT'});
     await tickAndSettle(false);
     for (const scope of [
       { sourceIds: [randomUUID()] },
@@ -720,9 +974,16 @@ export default async function(ctx:TaskContext):Promise<Json>{
       name: 'Fixture article handoff',
       onCollection: { batchSize: 3, contentKinds: ['document', 'message'] },
     });
-    await articleTranslations.configure({ enabled: true, taskId: combined.taskId });
+    await articleTranslations.configure({
+      enabled: true,
+      taskId: combined.taskId,
+    });
     const current = { ...english, externalId: 'article-with-revisions' };
-    await collect(current, { ...english, externalId: 'im', contentKind: 'message' });
+    await collect(current, {
+      ...english,
+      externalId: 'im',
+      contentKind: 'message',
+    });
     async function settleArticleRun() {
       const previous = (await tasks.get(combined.taskId)).runs[0]?.id;
       await tasks.tick();
@@ -739,19 +1000,165 @@ export default async function(ctx:TaskContext):Promise<Json>{
     await settleArticleRun();
     const originalVersion = await byExternal(current.externalId);
     const message = await byExternal('im');
-    assert.equal(await articleTranslations.status(originalVersion.id, originalVersion.contentHash), 'translated');
-    assert.equal(await articleTranslations.status(message.id, message.contentHash), 'not_applicable');
+    assert.equal(
+      await articleTranslations.status(
+        originalVersion.id,
+        originalVersion.contentHash,
+      ),
+      'translated',
+    );
+    assert.equal(
+      await articleTranslations.status(message.id, message.contentHash),
+      'not_applicable',
+    );
     assert.equal(calls.length, 10);
-    await collect({ ...current, title: 'City adds a third public transport route' });
+    await collect({
+      ...current,
+      title: 'City adds a third public transport route',
+    });
     await settleArticleRun();
     const updatedVersion = await byExternal(current.externalId);
     assert.equal(updatedVersion.id, originalVersion.id);
     assert.notEqual(updatedVersion.contentHash, originalVersion.contentHash);
-    assert.equal(await articleTranslations.status(originalVersion.id, originalVersion.contentHash), 'stale');
-    assert.equal(await articleTranslations.status(updatedVersion.id, updatedVersion.contentHash), 'translated');
+    assert.equal(
+      await articleTranslations.status(
+        originalVersion.id,
+        originalVersion.contentHash,
+      ),
+      'stale',
+    );
+    assert.equal(
+      await articleTranslations.status(
+        updatedVersion.id,
+        updatedVersion.contentHash,
+      ),
+      'translated',
+    );
     assert.equal(calls.length, 11);
   } finally {
     await tasks.close();
     await db.close();
   }
+});
+
+test('official translation workflow installs paused, translates a new article, skips duplicate language and remains editable',async t=>{
+  const {openApplications}=await import('../src/applications/catalog.ts');
+  const {db,store,engine,settingsStore}=await setup();
+  const applications=await openApplications(db);
+  const taskStore=createTaskStore(db);
+  const calls:string[]=[];
+  const llm:LlmClient={chat:async request=>{
+    assert.ok(!request.tools?.length);
+    calls.push(JSON.stringify(request.messages));
+    assert.match(calls.at(-1)!,/标题和正文都要翻译/);
+    if(calls.length===2)return {model:'fixture',content:JSON.stringify({title:english.title,content:'新的公共交通线路。'})};
+    return {model:'fixture',content:JSON.stringify({title:'全新公交线路',content:'本市将增设两条公交线路并延长另一条线路。'})};
+  }};
+  const settings=createLlmSettings(settingsStore,llm);
+  await settingsStore.set(platformLanguageKey,'zh');
+  await settings.update({enabled:true,backgroundEnabled:true,model:'fixture',endpoint:'https://model.example/v1'});
+  const translations=createArticleTranslations({db,settings:settingsStore,getTask:taskStore.get,modelReady:async()=>true});
+  const services={applications,articleTranslations:translations,settings:settingsStore,llmSettings:settings} as PlatformServices;
+  const tools=createPlatformTools(services);
+  const tasks=createTaskService({
+    applicationWorkflow:applications.workflow,
+    store:taskStore,llm,settings,tools:()=>tools,execute:fixtureExecute,
+    canSchedule:translations.canSchedule,collectionGate:translations.collectionGate,
+    unavailableTools:()=>['task_article_translation_input','task_article_translation_save'].filter(name=>!applications.workflowToolAvailable(name)),
+  });
+  services.tasks=tasks;
+  t.after(async()=>{await tasks.close();await db.close()});
+  const ref={application:'translation'};
+  const plan=await tools.invoke('services_package_preview',{package:ref}) as {review:string;name:string;version:string};
+  assert.equal(plan.name,'biz_translate_article');
+  assert.equal((await tasks.list()).length,0);
+  const installed=await tools.invoke('services_package_install',{package:ref,review:plan.review}) as {release:string;taskId:string;name:string};
+  assert.equal((await tasks.get(installed.taskId)).task.definition.enabled,false);
+  assert.equal(tasks.publications().length,0);
+  assert.deepEqual(await translations.getSettings(),{enabled:false,taskId:null});
+  assert.equal(calls.length,0);
+  const {name,taskId}=installed;
+  await assert.rejects(tasks.reviewPackage({package:ref}),{code:'TASK_SERVICE_CONFLICT'});
+  const resumed=await tasks.changePublication({name,release:installed.release,action:'resume'});
+  await tasks.changePublication({name,release:taskId+':'+resumed.revision,action:'enable_trigger'});
+  const source=await engine.saveSource({name:'Fixture news',type:'rss',url:'https://example.com/feed',code:rssTemplate});
+  const beforeRun=await store.startRun(source);
+  await store.complete(beforeRun.id,source.id,[{...english,externalId:'before-activation'}],[]);
+  const before=(await store.listItems(source.id,1,0))[0];
+  await tools.invoke('settings_translation_set',{enabled:true,taskId});
+  const activated=await translations.collectionGate((await tasks.get(taskId)).task);
+  assert.ok(activated?.since);
+  const prior=await translations.input(before.id,{id:randomUUID(),taskId,itemIds:[before.id],manualSelection:true});
+  assert.equal(prior.state,'unavailable');
+  const process=async(item:CollectedItem,expectedStatus="succeeded")=>{
+    const prior=(await tasks.get(taskId)).runs[0]?.id;
+    const run=await store.startRun(source);
+    await store.complete(run.id,source.id,[item],[]);
+    const latestSource=(await store.listItems(source.id,20,0)).find(s=>s.externalId===item.externalId)!;
+    const gate=await translations.collectionGate((await tasks.get(taskId)).task);
+    const delta=Date.parse(latestSource.firstSeenAt)-Date.parse(gate?.since??'');
+    assert.ok(delta>=0,'NEW_ARTICLE_BEFORE_ACTIVATION_MS '+delta);
+    await tasks.tick();
+    for(let index=0;index<250;index++){
+      const latest=(await tasks.get(taskId)).runs[0];
+      if(latest&&latest.id!==prior&&latest.status!=='running'){
+        assert.equal(latest.status,expectedStatus,String(latest.errorCode));
+        return (await store.listItems(source.id,20,0)).find(s=>s.externalId===item.externalId)!;
+      }
+      await setTimeout(20);
+    }
+    throw Error('TRANSLATION_NOT_FINISHED');
+  };
+  const article=await process(english);
+  assert.equal(await translations.status(article.id,article.contentHash),'translated');
+  const [attached]=await translations.attach([article]);
+  assert.equal(attached.translation?.title,'全新公交线路');
+  assert.equal(article.title,english.title);
+  const skipped=await process({externalId:'zh',title:'城市公交线路调整',content:'公交公司将从下星期开始增开两条线路，为市民提供更加便捷的交通服务。'});
+  assert.equal(await translations.status(skipped.id,skipped.contentHash),'skipped');
+  assert.equal(calls.length,1);
+  const copied=await process({...english,externalId:'copied-title'},'failed');
+  assert.equal(await translations.status(copied.id,copied.contentHash),'failed');
+  assert.equal((await translations.attach([copied]))[0].translation,undefined);
+  const current=(await tasks.get(taskId)).task;
+  const edited=await tasks.save({...current.definition,name:'本机翻译'},taskId,current.revision);
+  assert.equal(edited.task.definition.name,'本机翻译');
+  const {createApplicationUpdates}=await import('../src/applications/updates.ts');
+  const {readBundled,installedPolicy}=await import('../src/applications/packages.ts');
+  const {createPolicies}=await import('../src/policies/service.ts');
+  const policies=createPolicies(settingsStore,fixtureExecute,id=>installedPolicy(db,id));
+  const release=await readBundled('translation');
+  release.manifest.version=release.manifest.version.replace(/\d+$/,patch=>String(Number(patch)+1));
+  const next=JSON.parse(release.modules['workflow.json']);
+  next.definition.description='New official workflow';
+  release.modules['workflow.json']=JSON.stringify(next);
+  const updates=createApplicationUpdates(db,applications,settingsStore,policies,async()=>release);
+  await assert.rejects(updates.inspect('translation'),{code:'APPLICATION_VERSION_REUSED'});
+  release.manifest.workflow!.version=next.definition.service.version='1.2.0';
+  release.modules['workflow.json']=JSON.stringify(next);
+  const inspection=await updates.inspect('translation');
+  const approval={id:'translation',review:inspection.review,revision:inspection.revision};
+  const valid=release.modules['workflow.json'];
+  next.definition.nodes[0].code='broken !';
+  release.modules['workflow.json']=JSON.stringify(next);
+  await assert.rejects(updates.upgrade(approval),{code:'APPLICATION_CONFLICT'});
+  const broken=await updates.inspect('translation');
+  await assert.rejects(updates.upgrade({...approval,review:broken.review}),{code:'APPLICATION_INCOMPATIBLE'});
+  release.modules['workflow.json']=valid;
+  await updates.upgrade(approval);
+  assert.equal((await tasks.get(taskId)).task.revision,edited.revision);
+  const upgrade=await tasks.reviewPackage({package:ref});
+  assert.equal(upgrade.update?.customized,true);
+  assert.equal(upgrade.incoming.description,'New official workflow');
+  assert.equal(upgrade.update?.current.name,'本机翻译');
+  await assert.rejects(tasks.installPackage({package:ref,review:upgrade.review,expectedRelease:upgrade.update!.expectedRelease}),{code:'APPLICATION_MERGE_REQUIRED'});
+  const merged={...upgrade.incoming,name:'本机翻译'};
+  const reviewed=await tasks.reviewPackage({package:ref,merged});
+  const applied=await tasks.installPackage({package:ref,merged,review:reviewed.review,expectedRelease:reviewed.update!.expectedRelease});
+  assert.equal(applied.taskId,taskId);
+  assert.equal((await tasks.get(taskId)).task.definition.enabled,true);
+  assert.deepEqual(await translations.getSettings(),{enabled:true,taskId});
+  await applications.change({id:'translation',action:'disable',revision:2});
+  await assert.rejects(tasks.reviewPackage({package:ref}),{code:'APPLICATION_DISABLED'});
+  assert.equal((await tasks.get(taskId)).task.definition.name,'本机翻译');
 });

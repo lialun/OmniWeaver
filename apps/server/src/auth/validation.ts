@@ -12,7 +12,7 @@ export {
 import { jsonSchema } from '@omniweaver/collector-sdk/contracts';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { compile } from '@omniweaver/runtime';
+import { textPrefix, compile } from '@omniweaver/runtime';
 import type { PreparedCode } from '@omniweaver/runtime';
 import {
   authComputationEntryCheck,
@@ -26,6 +26,31 @@ import type {
   OAuthProfile,
 } from '@omniweaver/collector-sdk/auth';
 import { CollectionError } from '@omniweaver/collector-engine';
+
+export const authSessionLimits = {
+  handles: 2048,
+  sealedBytes: 16 * 1024 * 1024,
+  hostCalls: 3000,
+  activeLogins: 4,
+  startRequests: 128,
+  qrTextCharacters: 4096,
+} as const;
+export const authLoginRequestFields = {
+  requestId: z
+    .uuid()
+    .toLowerCase()
+    .describe(
+      'Client-generated identity for one login intent; retain it when the creation acknowledgement is unknown.',
+    )
+    .optional(),
+  retry: z
+    .boolean()
+    .describe(
+      'Recover only this recorded request; never start another authorization when the request is unavailable. Requires requestId.',
+    )
+    .optional(),
+};
+export const authEventOutputBytes = 256 * 1024;
 
 const id = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const RESERVED_OAUTH_PARAMETERS = new Set([
@@ -224,7 +249,7 @@ export async function compileDriver(input: {
     if (error instanceof Error && error.message.startsWith('TYPE_ERROR'))
       throw new CollectionError(
         'AUTH_DRIVER_INVALID',
-        error.message.slice(0, 4000),
+        textPrefix(error.message, 4000),
       );
     if (error instanceof Error && error.message === 'SOURCE_LIMIT')
       throw new CollectionError('AUTH_DRIVER_INVALID', 'code too large');
@@ -245,7 +270,7 @@ export async function compileDriver(input: {
       if (error instanceof Error && error.message.startsWith('TYPE_ERROR'))
         throw new CollectionError(
           'AUTH_DRIVER_INVALID',
-          `computation ${name}: ${error.message.slice(0, 3000)}`,
+          `computation ${name}: ${textPrefix(error.message, 3000)}`,
         );
       if (error instanceof Error && error.message === 'SOURCE_LIMIT')
         throw new CollectionError(

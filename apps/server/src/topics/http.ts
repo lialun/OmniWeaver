@@ -29,11 +29,33 @@ export async function topicHttp({
     );
   if (!match && !feed) return false;
   if (!topics) throw new CollectionError('TOPICS_UNAVAILABLE');
+  if (url.pathname === '/api/topics/directory' && req.method === 'GET') {
+    const section = url.searchParams.get('section');
+    const offset = Number(url.searchParams.get('offset') ?? 0);
+    const limit = Number(url.searchParams.get('limit') ?? 20);
+    try {
+      send(
+        res,
+        200,
+        await topics.directory({
+          section,
+          offset,
+          limit,
+          query: url.searchParams.get('query') ?? '',
+        }),
+      );
+    } catch (error) {
+      if (error instanceof z.ZodError)
+        throw new CollectionError('INVALID_ARGUMENT');
+      throw error;
+    }
+    return true;
+  }
   if (feed) {
     if (req.method !== 'GET') send(res, 405, { error: 'METHOD_NOT_ALLOWED' });
     else {
       if (!tables) throw new CollectionError('TABLES_UNAVAILABLE');
-      const id = z.uuid().safeParse(feed[1]);
+      const id = z.uuid().toLowerCase().safeParse(feed[1]);
       if (!id.success) throw new CollectionError('INVALID_ARGUMENT');
       const endpoint = new URL('/', url);
       const host = req.headers.host;
@@ -55,14 +77,17 @@ export async function topicHttp({
   }
   const [, id] = match!;
   if (req.method === 'GET' && id) {
-    const parsed = z.uuid().safeParse(id);
+    const parsed = z.uuid().toLowerCase().safeParse(id);
     if (!parsed.success) throw new CollectionError('INVALID_ARGUMENT');
     send(res, 200, { topic: await topics.get(parsed.data) });
   } else if (req.method === 'GET') {
     send(res, 200, { items: await topics.list() });
   } else if (req.method === 'DELETE' && id) {
     const parsed = z
-      .object({ id: z.uuid(), revision: z.coerce.number().int().positive() })
+      .object({
+        id: z.uuid().toLowerCase(),
+        revision: z.coerce.number().int().positive(),
+      })
       .safeParse({ id, revision: url.searchParams.get('revision') });
     if (!parsed.success) throw new CollectionError('INVALID_ARGUMENT');
     send(res, 200, await topics.delete(parsed.data.id, parsed.data.revision));

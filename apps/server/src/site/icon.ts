@@ -178,6 +178,17 @@ export function createSiteIcons(
 ) {
   const failures = new Map<string, number>();
   const pending = new Map<string, Promise<SiteIcon | undefined>>();
+  const lifetime = new AbortController();
+  // Icon discovery is optional enrichment. Retain only one small reference
+  // per URL, never a run, source definition, response or waiting caller.
+  const scheduled = new Map<string, { url: string; useProxy: boolean }>();
+  function startAvailable() {
+    while (!lifetime.signal.aborted && pending.size < 4 && scheduled.size) {
+      const [url, source] = scheduled.entries().next().value!;
+      scheduled.delete(url);
+      void collect(source).catch(() => {});
+    }
+  }
   function remember(key: string, icon?: SiteIcon) {
     if (icon) failures.delete(key);
     else {
@@ -205,6 +216,7 @@ export function createSiteIcons(
     url: string;
     useProxy: boolean;
   }): Promise<SiteIcon | undefined> {
+    if (lifetime.signal.aborted) return undefined;
     const key = createHash('sha256').update(source.url).digest('hex');
     if ((failures.get(key) ?? 0) > Date.now()) return undefined;
     if (pending.has(key)) return pending.get(key);
@@ -218,8 +230,12 @@ export function createSiteIcons(
         const path = join(directory, `${key}.icon`);
         const saved = await readIcon(source);
         if (saved) return saved;
+        if (lifetime.signal.aborted) return undefined;
         const request = await requestFor(source.useProxy);
-        const signal = AbortSignal.timeout(20_000);
+        const signal = AbortSignal.any([
+          lifetime.signal,
+          AbortSignal.timeout(20_000),
+        ]);
         let requests = 0;
         const get = (url: string, binary = false) => {
           if (++requests > 24 || signal.aborted) throw new Error('ICON_LIMIT');
@@ -353,7 +369,23 @@ export function createSiteIcons(
       return await task;
     } finally {
       pending.delete(key);
+      startAvailable();
     }
   }
-  return { get: readIcon, collect };
+  return {
+    get: readIcon,
+    collect,
+    schedule({url,useProxy}:{url:string;useProxy:boolean}) {
+      if(lifetime.signal.aborted)return;
+      // Saturation is temporary. An unadmitted URL remains eligible next run.
+      if(scheduled.size>=1024&&!scheduled.has(url))return;
+      scheduled.set(url,{url,useProxy});
+      startAvailable();
+    },
+    async close() {
+      scheduled.clear();
+      lifetime.abort();
+      await Promise.allSettled([...pending.values()]);
+    },
+  };
 }

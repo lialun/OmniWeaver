@@ -50,7 +50,11 @@ export async function topicRss(
       if (['http:', 'https:'].includes(candidate.protocol) && !candidate.username && !candidate.password)
         link = candidate.href;
     }
-    const stamp = Date.parse(text(row[date ?? '']));
+    const dateText = text(row[date ?? '']).trim();
+    // RSS requires a clock and zone; a calendar date supplies neither.
+    const stamp = /^\d{4}-\d{2}-\d{2}$/.test(dateText)
+      ? NaN
+      : Date.parse(dateText);
     return [`<item><title>${xml(name)}</title><description>${xml(text(row[description ?? '']))}</description>
 <link>${xml(link)}</link><guid isPermaLink="false">${xml(topic.id + '/' + view.id + '/' + item)}</guid>
 ${Number.isFinite(stamp) ? `<pubDate>${new Date(stamp).toUTCString()}</pubDate>` : ''}</item>`];

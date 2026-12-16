@@ -1,6 +1,7 @@
 import { mountMedia, mountVideo, type MediaAttachment } from './catalog-media';
 import { createClientId } from './client-id';
 import { textPreview } from './text-preview';
+import { distinctReadingFields } from './reading-fields';
 import { activeLanguage } from './i18n';
 import {
   api,
@@ -210,6 +211,8 @@ function catalogInfo(view: View, signal: AbortSignal): Promise<Info[]> {
 
 export class TopicCatalog implements TopicReadingSurface {
   private readonly lifetime = new AbortController();
+  private mediaOpener?: HTMLElement;
+  private mediaNativeReturn: Element | null = null;
   private recordRequest?: AbortController;
   private mediaObserver?: IntersectionObserver;
   private moreObserver?: IntersectionObserver;
@@ -258,6 +261,12 @@ export class TopicCatalog implements TopicReadingSurface {
     });
     this.dialog.addEventListener('close', () => {
       if (this.dialog.open) return;
+      const returnFocus = this.mediaOpener;
+      const ownsFocus = document.activeElement === document.body ||
+        document.activeElement === this.mediaNativeReturn ||
+        this.dialog.contains(document.activeElement);
+      this.mediaOpener = undefined;
+      this.mediaNativeReturn = null;
       this.dialogRequest?.abort();
       if (this.dialog.classList.contains('tc-media-dialog')) {
         this.recordRequest?.abort();
@@ -266,6 +275,8 @@ export class TopicCatalog implements TopicReadingSurface {
       this.dialog.querySelectorAll('video').forEach((video) => video.pause());
       this.dialog.classList.remove('tc-media-dialog');
       this.dialog.replaceChildren();
+      if (ownsFocus && returnFocus?.isConnected && returnFocus.checkVisibility())
+        returnFocus.focus();
     });
     root.addEventListener(
       'submit',
@@ -330,7 +341,7 @@ export class TopicCatalog implements TopicReadingSurface {
           void this.openMediaRecord(view, key);
         }
         if (button.dataset.record && view.reader?.catalog?.layout === 'media') {
-          void this.openMediaRecord(view, button.dataset.record);
+          void this.openMediaRecord(view, button.dataset.record, button);
           return;
         }
         if (button.dataset.record) {
@@ -742,8 +753,12 @@ export class TopicCatalog implements TopicReadingSurface {
     }
   }
 
-  private async openMediaRecord(view: View, key: string) {
-    if (!this.dialog.open) this.listPosition = window.scrollY;
+  private async openMediaRecord(view: View, key: string, opener?: HTMLElement) {
+    if (!this.dialog.open) {
+      this.listPosition = window.scrollY;
+      this.mediaOpener = opener;
+      this.mediaNativeReturn = document.activeElement;
+    }
     this.root.querySelectorAll('video').forEach((video) => video.pause());
     const { body } = this.openDialog(view.title);
     this.dialog.classList.add('tc-media-dialog');
@@ -1041,8 +1056,12 @@ export class TopicCatalog implements TopicReadingSurface {
       const availableText = textFields.filter((field) =>
         raw(row.value[field.key]).trim(),
       );
-      const parts = availableText.filter(
-        (field) => !this.sameText(raw(row.value[field.key]), title),
+      const parts = distinctReadingFields(
+        availableText.filter(
+          (field) => !this.sameText(raw(row.value[field.key]), title),
+        ),
+        row.value,
+        view.reader?.summary,
       );
       const details = fields.filter(
         (field) =>
@@ -1077,13 +1096,31 @@ export class TopicCatalog implements TopicReadingSurface {
       )
         ? this.state.get('section')
         : primary?.key;
-      const text = (field: Field) => {
+      const text = (field: Field, headingId?: string) => {
         const value = row.value[field.key];
-        const content =
+        let content =
           overlay && field.format === 'prose'
             ? readingParagraphs(value)
             : formatCell(value, field.format);
-        return `<div class="tc-prose${field.format === 'markdown' ? ' is-markdown' : ''}">${content}</div>`;
+        let heading = headingId
+          ? `<h2 id="${headingId}" tabindex="-1">${esc(field.label)}</h2>`
+          : '';
+        if (headingId && field.format === 'markdown') {
+          const template = document.createElement('template');
+          template.innerHTML = content;
+          const first = template.content.firstElementChild;
+          if (
+            first instanceof HTMLElement &&
+            first.matches('h1, h2, h3, h4, h5, h6') &&
+            this.sameText(first.textContent ?? '', field.label)
+          ) {
+            first.id = headingId;
+            first.tabIndex = -1;
+            content = template.innerHTML;
+            heading = '';
+          }
+        }
+        return `${heading}<div class="tc-prose${field.format === 'markdown' ? ' is-markdown' : ''}">${content}</div>`;
       };
       const date = view.reader?.date;
       const statusField = fields.find((field) => field.format === 'badge');
@@ -1094,8 +1131,9 @@ export class TopicCatalog implements TopicReadingSurface {
       const runAction = canRun
         ? `<button type="button" data-run-action>${esc(action.label)}</button>`
         : '';
-      const actionStatus =
-        '<span class="tc-action-status" role="status"></span>';
+      const actionStatus = runAction
+        ? '<span class="tc-action-status" role="status"></span>'
+        : '';
       const facts = details.filter(
         (field) =>
           !overlay ||
@@ -1129,7 +1167,7 @@ export class TopicCatalog implements TopicReadingSurface {
           <div class="tc-reading-scroll" role="region" aria-label="${tr('正文', 'Reading text')}" tabindex="0">
             <header class="tc-reading-heading">
               <h1 tabindex="-1">${esc(title)}</h1>
-              <div class="tc-record-context">${byline ? `<span>${esc(byline)}</span>` : ''}${dateLabel}${originalLink}</div>
+              ${byline || dateLabel || originalLink ? `<div class="tc-record-context">${byline ? `<span>${esc(byline)}</span>` : ''}${dateLabel}${originalLink}</div>` : ''}
             </header>
             ${ordered.length > 1 ? `<nav class="tc-reading-nav" aria-label="${tr('跳转到正文段落', 'Jump to section')}">${ordered.map((field, index) => `<button type="button" data-section-jump="${index}">${esc(field.label)}</button>`).join('')}</nav>` : ''}
             <div class="tc-reading-copy">
@@ -1140,8 +1178,7 @@ export class TopicCatalog implements TopicReadingSurface {
                     field,
                     index,
                   ) => `<section class="tc-reading-section${field === summary ? ' is-summary' : ''}">
-                <h2 id="tc-reading-section-${index}" tabindex="-1">${esc(field.label)}</h2>
-                ${text(field)}
+                ${text(field, 'tc-reading-section-' + index)}
               </section>`,
                 )
                 .join('')}
@@ -1164,12 +1201,12 @@ export class TopicCatalog implements TopicReadingSurface {
           });
       } else {
         body.innerHTML = `<header class="tc-record-heading"><h1 tabindex="-1">${esc(title)}</h1>
-          <div class="tc-record-context">${dateLabel}${statusLabel}</div></header>
+          ${dateLabel || statusLabel ? `<div class="tc-record-context">${dateLabel}${statusLabel}</div>` : ''}</header>
           <div class="tc-record-layout"><div class="tc-article-body">
-          <div class="tc-record-actions">${originalLink}${runAction}${actionStatus}</div>
+          ${originalLink || runAction ? `<div class="tc-record-actions">${originalLink}${runAction}${actionStatus}</div>` : ''}
           ${noText}
-          ${parts.length ? `<nav class="tc-text-tabs" role="tablist" aria-label="${tr('正文内容', 'Content sections')}">${parts.map((field, index) => `<button type="button" role="tab" id="tc-text-tab-${index}" aria-controls="tc-text-panel-${index}" aria-selected="${field.key === section}" tabindex="${field.key === section ? '0' : '-1'}" data-text-field="${esc(field.key)}">${esc(field.label)}</button>`).join('')}</nav>` : ''}
-          ${parts.map((field, index) => `<section class="tc-section" role="tabpanel" aria-labelledby="tc-text-tab-${index}" id="tc-text-panel-${index}" ${field.key === section ? '' : 'hidden'}>${text(field)}</section>`).join('')}
+          ${parts.length > 1 ? `<nav class="tc-text-tabs" role="tablist" aria-label="${tr('正文内容', 'Content sections')}">${parts.map((field, index) => `<button type="button" role="tab" id="tc-text-tab-${index}" aria-controls="tc-text-panel-${index}" aria-selected="${field.key === section}" tabindex="${field.key === section ? '0' : '-1'}" data-text-field="${esc(field.key)}">${esc(field.label)}</button>`).join('')}</nav>` : ''}
+          ${parts.map((field, index) => `<section class="tc-section" ${parts.length > 1 ? `role="tabpanel" aria-labelledby="tc-text-tab-${index}"` : 'aria-labelledby="tc-text-section-0"'} id="tc-text-panel-${index}" ${field.key === section ? '' : 'hidden'}>${text(field, parts.length === 1 ? 'tc-text-section-0' : undefined)}</section>`).join('')}
           ${recordFacts}
           </div>${hasMediaReference ? `<aside class="tc-media-column"><div data-media aria-live="polite"></div></aside>` : ''}</div>`;
       }
@@ -1280,6 +1317,9 @@ export class TopicCatalog implements TopicReadingSurface {
     const remember = () => {
       if (signal.aborted || compact !== layout.matches || !this.dialog.open)
         return;
+      // WebKit can apply the new CSS before updating matchMedia and dispatching
+      // its change event. Do not overwrite the old owner's reading anchor then.
+      if (compact !== (getComputedStyle(reading).overflowY === 'visible')) return;
       const bounds = owner().getBoundingClientRect();
       const nav = reading
         .querySelector('.tc-reading-nav')
@@ -1392,6 +1432,7 @@ export class TopicCatalog implements TopicReadingSurface {
             visible(active);
           const reading =
             !hadFocus &&
+            !document.querySelector('dialog[open]') &&
             article &&
             (focused
               ? active
@@ -1422,6 +1463,7 @@ export class TopicCatalog implements TopicReadingSurface {
                 !saved.node.isConnected ||
                 !saved.node.checkVisibility() ||
                 saved.hash !== location.hash ||
+                document.querySelector('dialog[open]') ||
                 saved.viewport !== `${innerWidth}:${innerHeight}` ||
                 document.activeElement !== active
               )
@@ -1530,7 +1572,8 @@ export class TopicCatalog implements TopicReadingSurface {
         );
         if (run.status === 'running') continue;
         const complete = run.status === 'succeeded';
-        await this.openRecord(
+        const record = message.closest<HTMLElement>('.tc-record-page');
+        const refreshing = this.openRecord(
           view,
           key,
           false,
@@ -1538,8 +1581,26 @@ export class TopicCatalog implements TopicReadingSurface {
             ? this.dialog.querySelector<HTMLElement>('.tc-record-page')!
             : undefined,
         );
-        const status =
-          this.root.querySelector<HTMLElement>('.tc-action-status');
+        const refreshRequest = this.recordRequest;
+        await refreshing;
+        if (
+          refreshRequest !== this.recordRequest ||
+          refreshRequest?.signal.aborted ||
+          !record?.isConnected
+        )
+          return;
+        let status = record.querySelector<HTMLElement>('.tc-action-status');
+        if (!status) {
+          const copy = record.querySelector(
+            '.tc-article-body, .tc-reading-copy',
+          );
+          if (copy) {
+            status = document.createElement('p');
+            status.className = 'tc-action-status';
+            status.setAttribute('role', 'status');
+            copy.prepend(status);
+          }
+        }
         if (status)
           status.textContent = complete
             ? tr('已完成。', 'Completed.')

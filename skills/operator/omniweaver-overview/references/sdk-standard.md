@@ -22,17 +22,25 @@ Use source code and the simplest verified host capabilities for the following ca
 - One-off tasks or temporary verification needs.
 - Cases already covered by host capabilities: RSS/Atom goes straight to `ctx.rss.read`; a simple public API can use `ctx.http.request`. Avoid wrappers that add no shared protocol semantics.
 
+## Share a complete collector
+
+When multiple sources use exactly the same collection method and differ only in public configuration or URL, export a named `collect(ctx: CollectorContext)` from their shared adapter. Read each source's URL and configuration from its own context. Keep credentials and scheduling on each source. Check `platform_adapters_validate({key, code, asCollector:true})` for the collector entry signature and read every page of consumers. A successful compile does not prove upstream behavior.
+
+Save the adapter using the reviewed code, expectedReview and the previously read expectedUpdatedAt for updates. Use the returned collectorCode from validation as the whole source entry for sources_preview. Preview each representative configuration, check identities and fields, then create or update the sources through their own reviewed operations. A change specific to one source belongs in that source. Recheck consumer pages if the review changes.
+
 ## Interface design
 
 - Export ordinary named functions, never a default export: `channelMessages(ctx, { channelId, ... })`, `searchEntries(ctx, { query, window })`. Naming semantics: function name = platform object/action, first parameter is always `ctx`. Verify that consumer named imports match real exports; standalone adapter compilation and a source with type-suppression comments do not prove that the composed entry is callable.
 - Explicit parameters: pagination, limits and toggles are passed through `options` with defaults; no global state reads, no caller-specific hidden behavior.
 - Return `CollectedItem[]`, or submit completed polling items through `ctx.items.commit(item)` and return `null`. Identity and field semantics follow source-standard.md; platform-specific information goes into `extra`.
 - Resolve an account's or channel's official display name in the shared protocol when the upstream provides it. Document the output field that carries the name. Keep the display name separate from the stable handle or ID and the post's own title so new consumers can derive the right registration name from a real preview.
-- Shared adapters may import guest Node/npm packages under the same Node/gVisor isolation as source code. Never import host project internals or use plaintext host credentials. Prefer the `ctx` capabilities for managed authentication and host-validated IO. Declare versions in source dependencies; literal npm imports can be resolved automatically. Network, filesystem, browser and output remain host-limited.
+- Shared adapters may import guest Node/npm packages under the same Node executor isolation as source code. Never import host project internals or use plaintext host credentials. Prefer the `ctx` capabilities for managed authentication and host-validated IO. Declare versions in source dependencies; literal npm imports can be resolved automatically. Network, filesystem, browser and output remain host-limited.
 - Credentials go through `credential: { name }` using a declared credential name; the adapter itself never reads plaintext.
 - An adapter may declare `authRequirement: { driverKey }` to guide source authoring. This carries no driver code or account choice; each source explicitly selects its own matching connection. Different adapter functions may share one connection.
 - Failures are classified per error-codes.md; the adapter never swallows errors, never hides structural failure behind `catch` returning `[]`, and never writes upstream error text or Cookies into logs.
 - After any adapter change, verify with the real sources referencing it; successful compilation does not mean site compatibility.
+
+Publishing checks all saved consumers. For an incompatible interface change, first add a compatible intermediate export or a new adapter key, migrate each consumer through its normal validated save, then retire the unused contract. Do not bypass consumer checks or discard retained sources to force publication. Compilation protects declared interfaces; field meanings, item identity and real-site behavior still require the source verification above.
 
 ## Migrating to an adapter
 
