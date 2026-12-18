@@ -197,7 +197,7 @@ export interface ActionDescriptor {
 export interface WebhookResponse {
   status?: number;
   headers?: Record<string, string>;
-  body?: Json | string;
+  body?: Json | string | Uint8Array;
 }
 
 export interface SkillDescriptor {

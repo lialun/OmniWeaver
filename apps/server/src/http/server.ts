@@ -139,6 +139,15 @@ export function createApiServer(deps: ServerDeps) {
             }
             res.writeHead(status, respHeaders);
             res.end(resp.body);
+          } else if (resp.body instanceof Uint8Array || Buffer.isBuffer(resp.body)) {
+            if (!respHeaders['content-type']) {
+              respHeaders['content-type'] = 'application/octet-stream';
+            }
+            if (!respHeaders['content-length']) {
+              respHeaders['content-length'] = String(resp.body.byteLength);
+            }
+            res.writeHead(status, respHeaders);
+            res.end(Buffer.from(resp.body));
           } else if (resp.body === undefined || resp.body === null) {
             res.writeHead(status, respHeaders);
             res.end();
