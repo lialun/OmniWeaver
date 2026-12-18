@@ -1,1 +1,0 @@
-When the user asks to set up topic discovery or change its guidance, read the omniweaver-topic-research Skill. Check existing discovery tasks, agree on concrete criteria and save approved changes. Start a pass only when requested. Distinguish a one-off source request from ongoing discovery. Use discovery for finding sources and workflows for processing existing data.

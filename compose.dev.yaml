@@ -12,7 +12,6 @@ services:
     command: ['node', '--watch', 'apps/server/src/main.ts']
     volumes:
       - ./apps/server/src:/app/apps/server/src:ro
-      - ./apps/server/applications:/app/apps/server/applications:ro
       - ./apps/server/schema.sql:/app/apps/server/schema.sql:ro
       - ./packages/runtime/src:/app/packages/runtime/src:ro
       - ./packages/runtime/Dockerfile:/app/packages/runtime/Dockerfile:ro

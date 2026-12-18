@@ -1,1 +1,0 @@
-When another system pushes data to this instance, inspect existing report endpoints and read the ingestion method before creating one. Use synthetic events to check parsing and routing. Distinguish accepting a request from successful delivery. Never include an endpoint secret in chat.

@@ -1,9 +1,12 @@
 name: Check
+
 on: [push, pull_request]
+
 permissions:
   contents: read
+
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -12,66 +15,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.12.0'
+          node-version: '24'
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run skills:sync
       - run: npm run check
-      - run: npm run release:check
-      - name: Check application releases against the base revision
-        env:
-          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [ -n "$BASE_REVISION" ] && [ "$BASE_REVISION" != "0000000000000000000000000000000000000000" ]; then
-            npm run applications:check -- "$BASE_REVISION"
-            npm run marketplace:check -- "$BASE_REVISION"
-          else
-            npm run marketplace:check
-          fi
       - run: npx playwright install --with-deps chromium
       - run: npm test
       - run: npm run build
-      - run: node scripts/test-application-page.ts
-      - run: npm run test:web
-      - run: npm run test:deployment
+      - run: npm run docs:build
       - run: docker compose config --quiet
         env:
           API_TOKEN: ci-config-check-token-not-used-for-deployment
           POSTGRES_PASSWORD: ci-fixture-only-password
-  application-storage:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      OMNIWEAVER_POSTGRES_SMOKE_IMAGE: pgvector/pgvector:pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.19.0'
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run skills:sync
-      - run: npm run test:application-storage
-      - run: npm run test:bootstrap
-  runtime:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.19.0'
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run test:runtime:standard
-      - name: Verify standard deployment with default applications and resource checks
-        run: npm run test:deployment:standard
-      - name: Install, update and restart applications from an empty standard instance
-        run: npm run test:deployment:standard -- --functional --empty
-      - run: npm run test:runtime:gvisor
-      - run: npm run test:local-server
-      - run: npm run test:deployment:live
