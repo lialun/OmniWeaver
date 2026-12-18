@@ -22,7 +22,7 @@ export function createSettingsStore(
     }
     await session.query(
       `INSERT INTO app_settings(key,value,updated_at)
-       VALUES ($1,$2,clock_timestamp())
+       VALUES ($1,to_jsonb($2::text),clock_timestamp())
        ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value,updated_at=EXCLUDED.updated_at`,
       [key, box.encrypt(value)],
     );

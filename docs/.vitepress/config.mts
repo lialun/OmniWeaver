@@ -33,9 +33,9 @@ export default defineConfig({
         items: [
           { text: '能力全景与职责边界', link: '/base/overview' },
           { text: '原生 PostgreSQL 数据治理', link: '/base/database' },
-          { text: '统一模块与隔离沙箱', link: '/base/modules-and-sandbox' },
+          { text: '统一模块、Actions 与 Skills', link: '/base/modules-and-sandbox' },
           { text: '内存事件总线与触发器', link: '/base/events-and-triggers' },
-          { text: '安全连接器与凭据保险箱', link: '/base/connectors-and-security' },
+          { text: '凭据保险箱与运行安全', link: '/base/connectors-and-security' },
           { text: '前端极简壳层与自由画布', link: '/base/ui-shell' },
         ],
       },
@@ -43,13 +43,17 @@ export default defineConfig({
         text: '系统应用（System Apps）',
         items: [
           { text: '系统应用目录与规范', link: '/apps/' },
+          { text: 'AI 智能体（agent）', link: '/apps/agent' },
+          { text: '浏览器引擎（browser）', link: '/apps/browser' },
+          { text: '站点账号框架（accounts）', link: '/apps/accounts' },
+          { text: '数据采集（ingest）', link: '/apps/ingest' },
           { text: '系统应用文档模板', link: '/apps/template' },
         ],
       },
       {
         text: '接口参考与运维',
         items: [
-          { text: 'MCP 工具参考（22 个）', link: '/reference/mcp-tools' },
+          { text: 'MCP 工具参考（26 个）', link: '/reference/mcp-tools' },
           { text: 'HTTP API 与 Webhook', link: '/reference/http-api' },
           { text: '自托管部署与安全模型', link: '/operations/deployment' },
         ],

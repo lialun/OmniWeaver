@@ -1,4 +1,4 @@
-# Single-host deployment. See docs/deployment.md before exposing the workbench.
+# Single-host non-privileged deployment.
 x-logging: &logging
   driver: json-file
   options:
@@ -30,68 +30,28 @@ services:
       context: .
       args:
         NODE_IMAGE: ${NODE_IMAGE:-node:24.19.0-bookworm-slim}
-        OMNI_APPLICATION_COMMIT: ${OMNI_APPLICATION_COMMIT:-}
-        OBSCURA_VERSION: ${OBSCURA_VERSION:-v0.2.5}
-        INSTALL_OBSCURA: ${INSTALL_OBSCURA:-true}
-        INSTALL_CHROME: ${INSTALL_CHROME:-true}
+        INSTALL_CHROME: ${INSTALL_CHROME:-false}
     logging: *logging
     restart: unless-stopped
     init: true
-    # Only the trusted host gets these privileges; guest jobs use runsc with cap-drop=ALL.
-    privileged: true
-    cgroup: private
-    stop_grace_period: 30s
     environment:
       DATABASE_URL: postgresql://omniweaver:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/omniweaver
       API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
       SECRETS_KEY: ${SECRETS_KEY:-}
       PROXY_URL: ${PROXY_URL:-}
+      BROWSER_ALLOW_PRIVATE_NETWORK: ${BROWSER_ALLOW_PRIVATE_NETWORK:-false}
       HOST: 0.0.0.0
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
-      LLM_INPUT_PRICE_PER_MILLION: ${LLM_INPUT_PRICE_PER_MILLION:-}
-      LLM_OUTPUT_PRICE_PER_MILLION: ${LLM_OUTPUT_PRICE_PER_MILLION:-}
-      LLM_CACHE_READ_PRICE_PER_MILLION: ${LLM_CACHE_READ_PRICE_PER_MILLION:-}
-      LLM_CACHE_WRITE_PRICE_PER_MILLION: ${LLM_CACHE_WRITE_PRICE_PER_MILLION:-}
-      LOCAL_EMBEDDING: ${LOCAL_EMBEDDING:-false}
-      ASSETS_DIR: /app/data/assets
-      BROWSER_PROVIDER: ${BROWSER_PROVIDER:-obscura}
-      BROWSER_EXECUTABLE: ${BROWSER_EXECUTABLE:-/usr/local/bin/obscura}
-      BROWSER_CDP_URL: ${BROWSER_CDP_URL:-}
-      BROWSER_EGRESS_URL: ${BROWSER_EGRESS_URL:-}
-      BROWSER_CDP_TOKEN: ${BROWSER_CDP_TOKEN:-}
-      BROWSER_STEALTH: ${BROWSER_STEALTH:-true}
-      BROWSER_IDLE_MS: ${BROWSER_IDLE_MS:-0}
-      APPLICATION_PRESET: ${APPLICATION_PRESET:-default}
-      LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-false}
-      NETWORK_DNS: ${NETWORK_DNS:-system}
-      NETWORK_DOH_URL: ${NETWORK_DOH_URL:-}
-      NETWORK_DOH_BOOTSTRAP: ${NETWORK_DOH_BOOTSTRAP:-}
-      RUNTIME_IMAGE: ${RUNTIME_IMAGE:-omniweaver-executor:node24}
-    networks: [default, embedding]
+      PORT: 3000
     ports:
       - '127.0.0.1:${API_PORT:-3000}:3000'
-    volumes:
-      - ./data/assets:/app/data/assets
-      - ./data/icons:/app/data/icons
-      - ./data/browser:/app/data/browser
-      - runtime:/app/data/runtime
-      - executor-docker:/var/lib/docker
     healthcheck:
-      test:
-        - CMD
-        - node
-        - -e
-        - "(async()=>{const urls=['http://127.0.0.1:'+(process.env.PORT||3000)+'/health'];if(process.env.LOCAL_EMBEDDING==='true')urls.push('http://embedding:8080/health');for(const url of urls){const r=await fetch(url,{signal:AbortSignal.timeout(4000)});if(!r.ok)throw Error('unhealthy')}})().catch(()=>process.exit(1))"
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 6
-      start_period: 600s
     depends_on:
       db:
         condition: service_healthy
-      embedding:
-        condition: service_healthy
-        required: false
 
   web:
     build:
@@ -108,88 +68,3 @@ services:
     depends_on:
       server:
         condition: service_healthy
-
-  # Downloads once into a dedicated cache; checksum failure prevents model startup.
-  embedding-model:
-    profiles: [embedding]
-    image: curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40
-    user: '0:0'
-    logging: *logging
-    entrypoint: [sh, /bootstrap/embedding-model.sh]
-    volumes:
-      - embedding-models:/models
-      - ./scripts/embedding-model.sh:/bootstrap/embedding-model.sh:ro
-
-  embedding:
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959
-    profiles: [embedding]
-    logging: *logging
-    depends_on:
-      embedding-model:
-        condition: service_completed_successfully
-    entrypoint:
-      - /bin/sh
-      - -ec
-      - |
-        actual=$$(sha256sum /models/model.gguf)
-        [ "$${actual%% *}" = '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039' ]
-        exec /app/llama-server "$$@"
-      - local-embedding
-    restart: unless-stopped
-    cpus: 0.5
-    mem_limit: 256m
-    memswap_limit: 256m
-    networks:
-      - embedding
-    volumes:
-      - embedding-models:/models:ro
-    command:
-      - --host
-      - 0.0.0.0
-      - --model
-      - /models/model.gguf
-      - --alias
-      - bge-small-zh-v1.5-q8-0
-      - --embedding
-      - --pooling
-      - cls
-      - --n-gpu-layers
-      - '0'
-      - --threads
-      - '1'
-      - --threads-batch
-      - '1'
-      - --threads-http
-      - '1'
-      - --parallel
-      - '1'
-      - --ctx-size
-      - '384'
-      - --batch-size
-      - '384'
-      - --ubatch-size
-      - '384'
-      - --no-repack
-      - --fit
-      - 'off'
-      - --no-cache-prompt
-      - --cache-ram
-      - '0'
-      - --no-webui
-      - --verbosity
-      - '2'
-    healthcheck:
-      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8080/health']
-      interval: 5s
-      timeout: 4s
-      retries: 12
-      start_period: 15s
-
-networks:
-  embedding:
-    internal: true
-
-volumes:
-  embedding-models:
-  runtime:
-  executor-docker:

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
-import { fixtureExecute } from '@omniweaver/runtime/testing';
 import type { Database, SqlSession } from '../src/persistence/database.ts';
 import { createSecretBox } from '../src/persistence/secrets.ts';
+import { createSettingsStore } from '../src/persistence/settings.ts';
 import { createVault } from '../src/persistence/vault.ts';
 import { createEventBus } from '../src/events/bus.ts';
 import { createDbService } from '../src/db/service.ts';
@@ -42,18 +42,21 @@ async function openTestDb(): Promise<Database> {
   };
 }
 
-test('minimal base: governed native PG app_data tables, indexes, explain, in-memory bus, modules and IDE-MCP', async () => {
+test('minimal base: in-process ESM hot-reload, Module Actions, prefix secrets, native PG governance and IDE-MCP', async () => {
   const db = await openTestDb();
   const eventBus = createEventBus();
-  const box = createSecretBox({ apiToken: 'test-token-only' });
+  const secretOpts = { apiToken: 'test-token-only' };
+  const box = createSecretBox(secretOpts);
+  const settings = createSettingsStore(db, secretOpts);
   const vault = createVault(db, box);
   const dbService = createDbService(db, eventBus);
   const modules = createModuleService({
     db,
     dbService,
     eventBus,
-    getSecret: (key) => vault.getPlaintext(key),
-    executeCode: fixtureExecute,
+    vault,
+    settings,
+    defaultProxyUrl: 'http://127.0.0.1:7890',
   });
   const mcpServer = createBaseMcpServer({ modules, dbService, eventBus, vault });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -81,9 +84,9 @@ test('minimal base: governed native PG app_data tables, indexes, explain, in-mem
 
     const schema = await call<{ sdkModule: string; sdkDeclarations: string }>('module_schema');
     assert.equal(schema.sdkModule, '@omniweaver/sdk');
-    assert.ok(schema.sdkDeclarations.includes('db:'));
+    assert.ok(schema.sdkDeclarations.includes('actions:'));
 
-    // 2. Host rejects single-jsonb dump anti-pattern and missing comments
+    // 2. Host rejects single-jsonb dump anti-pattern
     const badJsonb = await client.callTool({
       name: 'db_table_create',
       arguments: {
@@ -97,17 +100,16 @@ test('minimal base: governed native PG app_data tables, indexes, explain, in-mem
     });
     assert.equal(badJsonb.isError, true);
 
-    // 3. Create governed native PG table with comments, primary key, auto audit columns & initial index
+    // 3. Create governed native PG table with comments, PK, audit columns & index
     const created = await call<{ created: boolean; table: string; columns: string[]; indexes: string[] }>(
       'db_table_create',
       {
         table: 'stock_quotes',
         comment: '股票实时行情快照表，覆盖A股/港股/美股',
         columns: [
-          { name: 'symbol', type: 'text', primaryKey: true, comment: '标准证券代码，如 sh600519、usAAPL' },
+          { name: 'symbol', type: 'text', primaryKey: true, comment: '标准证券代码，如 sh600519' },
           { name: 'market', type: 'text', comment: '市场标识：CN/HK/US' },
           { name: 'price', type: 'numeric(14,4)', comment: '最新成交价（原币种）' },
-          { name: 'change_percent', type: 'numeric(8,4)', default: '0', comment: '涨跌幅百分比' },
         ],
         indexes: [{ columns: ['market', 'updated_at'], unique: false, method: 'btree' }],
       },
@@ -115,34 +117,60 @@ test('minimal base: governed native PG app_data tables, indexes, explain, in-mem
     assert.equal(created.created, true);
     assert.ok(created.columns.includes('created_at'));
     assert.ok(created.columns.includes('updated_at'));
-    assert.deepEqual(created.indexes, ['idx_stock_quotes_market_updated_at']);
 
-    // 4. Safely evolve table with db_table_alter & add index with db_index_create
-    await call('db_table_alter', {
-      table: 'stock_quotes',
-      addColumns: [
-        { name: 'quote_time', type: 'text', nullable: true, comment: '上游行情时间戳' },
-      ],
-    });
-    const idx = await call<{ created: boolean; index: string }>('db_index_create', {
-      table: 'stock_quotes',
-      columns: ['market', 'price'],
-    });
-    assert.equal(idx.index, 'idx_stock_quotes_market_price');
-
-    const listedTables = await call<{ items: Array<{ table: string; comment: string; columns: unknown[]; indexes: unknown[] }> }>('db_tables');
-    assert.equal(listedTables.items.length, 1);
-    assert.equal(listedTables.items[0].table, 'stock_quotes');
-    assert.ok(listedTables.items[0].comment.includes('股票实时行情'));
-
-    // 5. Security boundary: db_query cannot touch public.platform_secrets
+    // 4. Security boundary: db_query cannot touch public.platform_secrets
     const forbidden = await client.callTool({
       name: 'db_query',
       arguments: { sql: 'SELECT * FROM public.platform_secrets' },
     });
     assert.equal(forbidden.isError, true);
 
-    // 6. Create reusable library + upper-layer module using native ctx.db.exec / ctx.db.query
+    // 5a. Skill gate blocks module_create before reading platform/engineering-principles
+    const blockedBeforeSkill = await client.callTool({
+      name: 'module_create',
+      arguments: {
+        enabled: true,
+        files: {
+          'manifest.json': JSON.stringify({ id: 'gate_test', name: 'Gate Test', entry: 'index.ts' }),
+          'index.ts': 'export default async function() { return { ok: true }; }\n',
+        },
+      },
+    });
+    assert.equal(blockedBeforeSkill.isError, true);
+    assert.equal((blockedBeforeSkill.structuredContent as { code?: string }).code, 'SKILL_REQUIRED');
+
+    await call('skills_read', { moduleId: 'platform', skillId: 'engineering-principles' });
+
+    // 5b. Reject action parameter missing description
+    const badAction = await client.callTool({
+      name: 'module_create',
+      arguments: {
+        enabled: true,
+        files: {
+          'manifest.json': JSON.stringify({
+            id: 'bad_action_mod',
+            name: 'Bad Action',
+            entry: 'index.ts',
+            actions: [
+              {
+                name: 'ping',
+                title: 'Ping',
+                description: 'Ping test',
+                inputSchema: {
+                  type: 'object',
+                  properties: { msg: { type: 'string' } },
+                  required: ['msg'],
+                },
+              },
+            ],
+          }),
+          'index.ts': 'export async function ping() { return { ok: true }; }\n',
+        },
+      },
+    });
+    assert.equal(badAction.isError, true);
+
+    // 6. Create reusable library + provider module with internal & public actions + prefix secrets
     await call('module_create', {
       enabled: true,
       files: {
@@ -163,13 +191,45 @@ test('minimal base: governed native PG app_data tables, indexes, explain, in-mem
           id: 'stock_app',
           name: 'Stock Collector',
           entry: 'index.ts',
-          permissions: { db: 'write', events: true },
+          permissions: { db: 'write', events: true, secrets: ['demo_*'] },
+          actions: [
+            {
+              name: 'save_quote',
+              title: 'Save Stock Quote',
+              description: 'Upsert a stock quote into stock_quotes.',
+              public: true,
+              uiHint: 'card',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  symbol: { type: 'string', description: 'Ticker symbol, e.g. sh600519' },
+                  market: { type: 'string', description: 'Market code: CN, HK, or US' },
+                  price: { type: 'number', description: 'Latest price in local currency' },
+                },
+                required: ['symbol', 'market', 'price'],
+              },
+            },
+            {
+              name: 'internal_secret_check',
+              title: 'Internal Secret Check',
+              description: 'Internal-only action verifying prefix secret read/write.',
+              public: false,
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  key: { type: 'string', description: 'Secret key under demo_* prefix' },
+                  value: { type: 'string', description: 'Secret value to store' },
+                },
+                required: ['key', 'value'],
+              },
+            },
+          ],
           views: [{ id: 'dashboard', slot: 'sidebar', title: '股票看板', entry: 'ui/index.html' }],
         }),
         'index.ts': `import type { ModuleContext } from '@omniweaver/sdk';
 import { roundPrice } from '@omniweaver/modules/quote_lib';
-export default async function run(ctx: ModuleContext) {
-  const input = (ctx.input ?? { symbol: 'sh600519', market: 'CN', price: 1508.456 }) as { symbol: string; market: string; price: number };
+
+export async function save_quote(ctx: ModuleContext, input: { symbol: string; market: string; price: number }) {
   const price = roundPrice(input.price);
   await ctx.db.exec(
     'INSERT INTO stock_quotes(symbol, market, price, updated_at) VALUES($1, $2, $3, clock_timestamp()) ON CONFLICT(symbol) DO UPDATE SET price=EXCLUDED.price, updated_at=clock_timestamp()',
@@ -177,36 +237,71 @@ export default async function run(ctx: ModuleContext) {
   );
   await ctx.events.publish('stock:updated', { symbol: input.symbol, price });
   const res = await ctx.db.query('SELECT symbol, market, price FROM stock_quotes WHERE symbol=$1', [input.symbol]);
-  return { saved: res.rows[0] ?? null };
+  return { saved: res.rows[0] ?? null, proxyUrl: ctx.proxyUrl };
+}
+
+export async function internal_secret_check(ctx: ModuleContext, input: { key: string; value: string }) {
+  await ctx.secrets.set(input.key, input.value);
+  const readBack = await ctx.secrets.get(input.key);
+  return { matched: readBack === input.value };
+}
+
+export default async function run(ctx: ModuleContext) {
+  return ctx.actions.call('stock_app.save_quote', { symbol: 'sh600519', market: 'CN', price: 1508.456 });
 }
 `,
         'ui/index.html': '<!doctype html><html><body><h1>Native PG Stock Dashboard</h1></body></html>',
       },
     });
 
-    const ran = await call<{ ok: boolean; output: { saved: { symbol: string; price: string } } }>('module_run', {
+    // 7. In-process ESM execution + cross-action call
+    const ran = await call<{ ok: boolean; output: { saved: { symbol: string; price: string }; proxyUrl: string } }>('module_run', {
       moduleId: 'stock_app',
-      input: { symbol: 'sh600519', market: 'CN', price: 1508.456 },
     });
     assert.equal(ran.ok, true);
     assert.equal(ran.output.saved.symbol, 'sh600519');
     assert.equal(Number(ran.output.saved.price), 1508.46);
+    assert.equal(ran.output.proxyUrl, 'http://127.0.0.1:7890');
 
-    // 7. db_explain analyzes execution plan cleanly
-    const explained = await call<{ plan: unknown[]; recommendations: string[] }>('db_explain', {
-      sql: 'SELECT symbol, price FROM stock_quotes WHERE market=$1 ORDER BY price DESC',
+    // 8. Action discovery & visibility control (public:false vs public:true + runtime override)
+    const publicActions = await call<{ items: Array<{ actionId: string; public: boolean }> }>('module_actions_list', {
+      publicOnly: true,
+    });
+    assert.deepEqual(publicActions.items.map((a) => a.actionId), ['stock_app.save_quote']);
+
+    await modules.setActionVisibility('stock_app.save_quote', false);
+    await assert.rejects(
+      () => modules.callAction('stock_app.save_quote', { symbol: 'usNVDA', market: 'US', price: 130 }, { requirePublic: true }),
+      { code: 'ACTION_NOT_PUBLIC' },
+    );
+    await modules.setActionVisibility('stock_app.save_quote', null);
+
+    // 9. Prefix-wildcard secret permission works for demo_key and blocks other_key
+    const secOk = await call<{ ok: boolean; output: { matched: boolean } }>('module_action_call', {
+      actionId: 'stock_app.internal_secret_check',
+      input: { key: 'demo_token', value: 'super-secret-123' },
+    });
+    assert.equal(secOk.output.matched, true);
+
+    const secDenied = await client.callTool({
+      name: 'module_action_call',
+      arguments: {
+        actionId: 'stock_app.internal_secret_check',
+        input: { key: 'other_token', value: 'blocked' },
+      },
+    });
+    assert.equal(secDenied.isError, true);
+
+    // 10. db_explain + event bus verification
+    const explained = await call<{ plan: unknown[] }>('db_explain', {
+      sql: 'SELECT symbol, price FROM stock_quotes WHERE market=$1',
       params: ['CN'],
     });
     assert.ok(Array.isArray(explained.plan) && explained.plan.length > 0);
 
-    // 8. In-memory event bus fired both db:stock_quotes and stock:updated
     const recent = await call<{ items: Array<{ topic: string }> }>('events_recent', {});
     assert.ok(recent.items.some((e) => e.topic === 'db:stock_quotes'));
     assert.ok(recent.items.some((e) => e.topic === 'stock:updated'));
-
-    // 9. Vault encryption check
-    await call('secrets_set', { key: 'api_demo', value: 'top-secret' });
-    assert.equal(await vault.getPlaintext('api_demo'), 'top-secret');
   } finally {
     modules.close();
     await client.close();

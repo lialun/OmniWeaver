@@ -1,19 +1,21 @@
 import { z } from 'zod';
-import { CompilationError, type JsonValue } from '@omniweaver/runtime';
 import type { Database } from '../persistence/database.ts';
 import type { EventBus } from '../events/bus.ts';
 import type { DbService } from '../db/service.ts';
-import type { HttpRequester } from '@omniweaver/collector-sdk/host';
+import type { SettingsStore } from '../persistence/settings.ts';
 import {
   moduleIdSchema,
   moduleManifestSchema,
   modulePathSchema,
   moduleSdkDeclarations,
+  type ActionDescriptor,
+  type JsonValue,
   type ModuleManifest,
+  type SkillDescriptor,
 } from './contracts.ts';
 import {
   createModuleRuntime,
-  type SecretLookup,
+  type SecretApi,
   type StoredModule,
 } from './runtime.ts';
 
@@ -78,7 +80,6 @@ export const moduleRunInput = z
     moduleId: moduleIdSchema,
     entry: modulePathSchema.optional(),
     input: z.json().optional(),
-    timeoutMs: z.number().int().min(1000).max(60_000).default(30_000),
   })
   .strict();
 
@@ -89,6 +90,8 @@ export const moduleToggleInput = z
     expectedRevision: z.number().int().positive().optional(),
   })
   .strict();
+
+const VISIBILITY_SETTINGS_KEY = 'action_visibility_overrides';
 
 function parseManifest(files: Record<string, string>): ModuleManifest {
   const raw = files['manifest.json'];
@@ -117,6 +120,11 @@ function parseManifest(files: Record<string, string>): ModuleManifest {
       throw new ModuleError('MODULE_FILE_MISSING', `视图 ${view.id} 指向的文件不存在: ${view.entry}`);
     }
   }
+  for (const skill of manifest.skills ?? []) {
+    if (typeof files[skill.file] !== 'string') {
+      throw new ModuleError('MODULE_FILE_MISSING', `Skill ${skill.id} 指向的文件不存在: ${skill.file}`);
+    }
+  }
   return manifest;
 }
 
@@ -139,9 +147,9 @@ export function createModuleService(options: {
   db: Database;
   dbService: DbService;
   eventBus: EventBus;
-  http?: HttpRequester;
-  getSecret?: SecretLookup;
-  executeCode?: Parameters<typeof createModuleRuntime>[0]['executeCode'];
+  vault?: SecretApi;
+  settings?: SettingsStore;
+  defaultProxyUrl?: string;
 }) {
   const { db, eventBus } = options;
 
@@ -152,13 +160,206 @@ export function createModuleService(options: {
     return res.rows[0] ? rowToStoredModule(res.rows[0]) : undefined;
   }
 
+  async function readVisibilityOverrides(): Promise<Record<string, boolean>> {
+    const raw = await options.settings?.get(VISIBILITY_SETTINGS_KEY);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, boolean>;
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+    return {};
+  }
+
+  async function listActions(filter?: {
+    moduleId?: string;
+    publicOnly?: boolean;
+    query?: string;
+    includeDisabled?: boolean;
+  }): Promise<ActionDescriptor[]> {
+    const { rows } = await db.query(
+      filter?.includeDisabled
+        ? 'SELECT * FROM platform_modules ORDER BY id'
+        : 'SELECT * FROM platform_modules WHERE enabled=true ORDER BY id',
+    );
+    const overrides = await readVisibilityOverrides();
+    const needle = filter?.query?.trim().toLowerCase();
+    const result: ActionDescriptor[] = [];
+
+    for (const row of rows) {
+      let mod: StoredModule;
+      try {
+        mod = rowToStoredModule(row);
+      } catch {
+        continue;
+      }
+      if (filter?.moduleId && mod.id !== filter.moduleId) continue;
+      for (const act of mod.manifest.actions ?? []) {
+        const actionId = `${mod.id}.${act.name}`;
+        const effectivePublic =
+          typeof overrides[actionId] === 'boolean' ? overrides[actionId] : act.public;
+        if (filter?.publicOnly && !effectivePublic) continue;
+        if (
+          needle &&
+          !`${actionId} ${mod.name} ${act.title} ${act.description}`.toLowerCase().includes(needle)
+        ) {
+          continue;
+        }
+        result.push({
+          actionId,
+          moduleId: mod.id,
+          moduleName: mod.name,
+          name: act.name,
+          title: act.title,
+          description: act.description,
+          public: effectivePublic,
+          defaultPublic: act.public,
+          ...(act.uiHint ? { uiHint: act.uiHint } : {}),
+          ...(act.requiresSkills?.length ? { requiresSkills: act.requiresSkills } : {}),
+          inputSchema: act.inputSchema,
+          ...(act.outputSchema ? { outputSchema: act.outputSchema } : {}),
+        });
+      }
+    }
+    return result;
+  }
+
+  async function setActionVisibility(actionId: string, isPublic: boolean | null) {
+    if (!options.settings) {
+      throw new ModuleError('SETTINGS_UNAVAILABLE', 'Settings store is unavailable.');
+    }
+    const overrides = await readVisibilityOverrides();
+    if (isPublic === null) {
+      delete overrides[actionId];
+    } else {
+      overrides[actionId] = isPublic;
+    }
+    await options.settings.set(VISIBILITY_SETTINGS_KEY, JSON.stringify(overrides));
+    return { actionId, override: isPublic };
+  }
+
+  async function getProxyUrl(): Promise<string | null> {
+    const saved = (await options.settings?.get('proxy_url'))?.trim();
+    if (saved) return saved;
+    const fallback = options.defaultProxyUrl?.trim();
+    return fallback || null;
+  }
+
+  async function invokeActionInternal(
+    actionId: string,
+    input: JsonValue,
+    depth: number,
+    requirePublic = false,
+  ): Promise<JsonValue> {
+    const dot = actionId.indexOf('.');
+    if (dot <= 0 || dot === actionId.length - 1) {
+      throw new ModuleError('ACTION_ID_INVALID', `无效的 actionId: ${actionId}（格式应为 moduleId.actionName）`);
+    }
+    const moduleId = actionId.slice(0, dot);
+    const actionName = actionId.slice(dot + 1);
+    const mod = await loadModule(moduleId);
+    if (!mod || !mod.enabled) {
+      throw new ModuleError('MODULE_NOT_FOUND', `模块未启用或不存在: ${moduleId}`);
+    }
+    const action = mod.manifest.actions?.find((a) => a.name === actionName);
+    if (!action) {
+      throw new ModuleError('ACTION_NOT_FOUND', `模块 ${moduleId} 未声明方法: ${actionName}`);
+    }
+    if (requirePublic) {
+      const overrides = await readVisibilityOverrides();
+      const effectivePublic =
+        typeof overrides[actionId] === 'boolean' ? overrides[actionId] : action.public;
+      if (!effectivePublic) {
+        throw new ModuleError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
+      }
+    }
+    const res = await runtime.runAction(mod, action, input, depth);
+    return res.output;
+  }
+
+  const BUILTIN_PLATFORM_SKILLS: Array<SkillDescriptor & { content: string }> = [
+    {
+      uri: 'skill://platform/engineering-principles',
+      moduleId: 'platform',
+      moduleName: 'OmniWeaver 平台底座',
+      skillId: 'engineering-principles',
+      title: '平台核心开发红线（零兼容代码 · 模块边界 · 契约质量）',
+      whenToUse: '在平台上创建或修改任何模块、系统应用、数据表或接口之前必读。',
+      content: `# OmniWeaver 平台开发核心红线
+
+1. **零兼容代码，一步到位**：绝不编写任何向后兼容垫片、老接口适配层、过渡分支或废弃别名；重构或迁移时直接干净重写到新原生契约。
+2. **系统应用零业务硬编码**：系统应用（如 \`ingest\`、\`accounts\`）只提供通用框架与扩展契约；具体站点登录驱动（\`auth_driver_*\`）、共享协议适配器（\`adapter_*\`）必须是独立模块。
+3. **数据存储强治理**：所有业务表建在 \`app_data\` Schema 下，强制 \`snake_case\`、表/列注释、显式主键，并在建表后使用 \`db_explain\` 验证索引。
+4. **Actions 强契约**：\`manifest.json\` 中每个 \`action\` 的 \`inputSchema.properties\` 每个字段必须写清 \`description\` 和 \`required\`；默认 \`public: false\`（仅对内），确认需要暴露给 AI/MCP 时才设 \`public: true\`。
+5. **动态代码统一走底座**：需要在业务表中存放并执行动态 TypeScript 代码时，统一调用 \`ctx.runtime.check(code)\` 校验和 \`ctx.runtime.run(code, input)\` 热执行，绝不私造编译器。
+`,
+    },
+  ];
+
+  async function listSkills(filter?: { moduleId?: string; query?: string }): Promise<SkillDescriptor[]> {
+    const needle = filter?.query?.trim().toLowerCase();
+    const out: SkillDescriptor[] = [];
+    for (const s of BUILTIN_PLATFORM_SKILLS) {
+      if (filter?.moduleId && filter.moduleId !== 'platform') continue;
+      if (needle && !`${s.uri} ${s.title} ${s.whenToUse}`.toLowerCase().includes(needle)) continue;
+      out.push({
+        uri: s.uri,
+        moduleId: s.moduleId,
+        moduleName: s.moduleName,
+        skillId: s.skillId,
+        title: s.title,
+        whenToUse: s.whenToUse,
+      });
+    }
+    const { rows } = await db.query('SELECT * FROM platform_modules WHERE enabled=true ORDER BY id');
+    for (const row of rows) {
+      let mod: StoredModule;
+      try { mod = rowToStoredModule(row); } catch { continue; }
+      if (filter?.moduleId && mod.id !== filter.moduleId) continue;
+      for (const sk of mod.manifest.skills ?? []) {
+        const uri = `skill://${mod.id}/${sk.id}`;
+        if (needle && !`${uri} ${mod.name} ${sk.title} ${sk.whenToUse}`.toLowerCase().includes(needle)) continue;
+        out.push({
+          uri,
+          moduleId: mod.id,
+          moduleName: mod.name,
+          skillId: sk.id,
+          title: sk.title,
+          whenToUse: sk.whenToUse,
+        });
+      }
+    }
+    return out;
+  }
+
+  async function readSkill(moduleId: string, skillId: string) {
+    if (moduleId === 'platform') {
+      const found = BUILTIN_PLATFORM_SKILLS.find((s) => s.skillId === skillId);
+      if (!found) throw new ModuleError('SKILL_NOT_FOUND', `内置 Skill 不存在: platform/${skillId}`);
+      return { uri: found.uri, title: found.title, content: found.content };
+    }
+    const mod = await loadModule(moduleId);
+    if (!mod || !mod.enabled) throw new ModuleError('MODULE_NOT_FOUND', `模块未启用或不存在: ${moduleId}`);
+    const sk = mod.manifest.skills?.find((s) => s.id === skillId);
+    if (!sk) throw new ModuleError('SKILL_NOT_FOUND', `模块 ${moduleId} 未声明 Skill: ${skillId}`);
+    const content = mod.files[sk.file];
+    if (typeof content !== 'string') throw new ModuleError('MODULE_FILE_NOT_FOUND', `Skill 文件不存在: ${sk.file}`);
+    return { uri: `skill://${mod.id}/${sk.id}`, title: sk.title, content };
+  }
+
   const runtime = createModuleRuntime({
     loadModule,
     dbService: options.dbService,
     eventBus,
-    http: options.http,
-    getSecret: options.getSecret,
-    executeCode: options.executeCode,
+    vault: options.vault,
+    getProxyUrl,
+    callAction: (actionId, input, depth) => invokeActionInternal(actionId, input, depth, false),
+    listActions: (filter) => listActions(filter),
+    listSkills: (filter) => listSkills(filter),
+    readSkill: (moduleId, skillId) => readSkill(moduleId, skillId),
   });
 
   // Live in-memory triggers (cron timers + event bus subscriptions)
@@ -229,10 +430,7 @@ export function createModuleService(options: {
     }
   }
 
-  async function validateCandidate(
-    files: Record<string, string>,
-    signal?: AbortSignal,
-  ) {
+  async function validateCandidate(files: Record<string, string>) {
     const manifest = parseManifest(files);
     const candidate: StoredModule = {
       id: manifest.id,
@@ -251,6 +449,9 @@ export function createModuleService(options: {
     } else if (files['index.ts'] !== undefined) {
       entryFiles.add('index.ts');
     }
+    for (const a of manifest.actions ?? []) {
+      if (a.entry) entryFiles.add(a.entry);
+    }
     for (const c of manifest.triggers?.cron ?? []) {
       if (c.entry) entryFiles.add(c.entry);
     }
@@ -263,15 +464,15 @@ export function createModuleService(options: {
     for (const file of entryFiles) {
       if (!file.endsWith('.ts')) continue;
       try {
-        await runtime.compileModuleFile(candidate, file, manifest.library, signal);
+        const tsErrors = await runtime.diagnoseModuleFile(candidate, file);
+        for (const msg of tsErrors) {
+          diagnostics.push({ severity: 'error', file, message: msg });
+        }
       } catch (error) {
         diagnostics.push({
           severity: 'error',
           file,
-          message:
-            error instanceof CompilationError || error instanceof Error
-              ? error.message
-              : String(error),
+          message: error instanceof Error ? error.message : String(error),
         });
       }
     }
@@ -280,6 +481,37 @@ export function createModuleService(options: {
 
   return {
     syncTriggers,
+    listActions,
+    setActionVisibility,
+    listSkills,
+    readSkill,
+    async callAction(
+      actionId: string,
+      input: JsonValue = {},
+      callOpts?: { requirePublic?: boolean },
+    ) {
+      const dot = actionId.indexOf('.');
+      if (dot <= 0 || dot === actionId.length - 1) {
+        throw new ModuleError('ACTION_ID_INVALID', `无效的 actionId: ${actionId}`);
+      }
+      const moduleId = actionId.slice(0, dot);
+      const actionName = actionId.slice(dot + 1);
+      const mod = await loadModule(moduleId);
+      if (!mod) throw new ModuleError('MODULE_NOT_FOUND', `模块不存在: ${moduleId}`);
+      const action = mod.manifest.actions?.find((a) => a.name === actionName);
+      if (!action) {
+        throw new ModuleError('ACTION_NOT_FOUND', `模块 ${moduleId} 未声明方法: ${actionName}`);
+      }
+      if (callOpts?.requirePublic) {
+        const overrides = await readVisibilityOverrides();
+        const effectivePublic =
+          typeof overrides[actionId] === 'boolean' ? overrides[actionId] : action.public;
+        if (!effectivePublic) {
+          throw new ModuleError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
+        }
+      }
+      return runtime.runAction(mod, action, input, 0);
+    },
     close() {
       while (cleanups.length) cleanups.pop()?.();
     },
@@ -289,15 +521,21 @@ export function createModuleService(options: {
         sdkModule: '@omniweaver/sdk',
         sdkDeclarations: moduleSdkDeclarations,
         crossModuleImport: '@omniweaver/modules/<moduleId> (or @omniweaver/modules/<moduleId>/<file.ts>)',
+        runtimeModel:
+          'In-process ESM plugin hot-reload (Node 24). Modules use native fetch() directly and read optional ctx.proxyUrl when proxying.',
+        actionsRules:
+          'Declare actions in manifest.json with clear description on every inputSchema property and explicit required[]. Export matching named functions from entry. Default public:false (internal-only); set public:true to expose to agent/MCP.',
         uiBridge: {
           description:
             'HTML/JS files under ui/ run in a sandboxed iframe with window.omni injected by the platform shell.',
           methods: [
             'omni.db.query(sql, params?, limit?)',
             'omni.db.exec(sql, params?)',
+            'omni.action(actionId, input?)',
             'omni.call(moduleId, input?, entry?)',
             'omni.events.publish(topic, payload)',
             'omni.events.recent(topicPrefix?, limit?)',
+            'omni.events.subscribe(topicPrefix, onEvent)',
           ],
         },
         examples: {
@@ -321,14 +559,29 @@ export function createModuleService(options: {
                 id: 'hello_app',
                 name: 'Hello App',
                 entry: 'index.ts',
-                permissions: { http: true, events: true, db: 'read' },
+                permissions: { events: true, db: 'read', secrets: ['hello_*'] },
+                actions: [
+                  {
+                    name: 'greet',
+                    title: 'Greet user',
+                    description: 'Return a friendly greeting.',
+                    public: true,
+                    inputSchema: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string', description: 'Person name to greet' },
+                      },
+                      required: ['name'],
+                    },
+                  },
+                ],
                 views: [{ id: 'main', slot: 'sidebar', title: 'Hello', entry: 'ui/index.html' }],
               },
               null,
               2,
             ),
             'index.ts':
-              "import type { ModuleContext } from '@omniweaver/sdk';\nexport default async function run(ctx: ModuleContext) {\n  return { ok: true, input: ctx.input };\n}\n",
+              "import type { ModuleContext } from '@omniweaver/sdk';\nexport async function greet(ctx: ModuleContext, input: { name: string }) {\n  return { message: `Hello, ${input.name}!`, moduleId: ctx.moduleId };\n}\nexport default async function run(ctx: ModuleContext) {\n  return { ok: true, input: ctx.input };\n}\n",
             'ui/index.html': '<!doctype html><html><body><h1>Hello OmniWeaver</h1></body></html>\n',
           },
         },
@@ -357,6 +610,7 @@ export function createModuleService(options: {
           enabled: m.enabled,
           revision: m.revision,
           library: m.manifest.library,
+          actionsCount: m.manifest.actions?.length ?? 0,
           views: m.manifest.views ?? [],
           files: Object.keys(m.files).sort(),
           updatedAt: m.updatedAt,
@@ -370,9 +624,9 @@ export function createModuleService(options: {
       return mod;
     },
 
-    async create(rawInput: unknown, signal?: AbortSignal) {
+    async create(rawInput: unknown) {
       const { files, enabled, mode } = moduleCreateInput.parse(rawInput);
-      const { manifest, diagnostics } = await validateCandidate(files, signal);
+      const { manifest, diagnostics } = await validateCandidate(files);
       if (diagnostics.length) {
         throw new ModuleError(
           'MODULE_CHECK_FAILED',
@@ -447,7 +701,7 @@ export function createModuleService(options: {
       };
     },
 
-    async writeFile(rawInput: unknown, signal?: AbortSignal) {
+    async writeFile(rawInput: unknown) {
       const { moduleId, path, content, expectedRevision, mode } =
         moduleFileWriteInput.parse(rawInput);
       const mod = await loadModule(moduleId);
@@ -459,7 +713,7 @@ export function createModuleService(options: {
         );
       }
       const nextFiles = { ...mod.files, [path]: content };
-      const { manifest, diagnostics } = await validateCandidate(nextFiles, signal);
+      const { manifest, diagnostics } = await validateCandidate(nextFiles);
       if (manifest.id !== mod.id) {
         throw new ModuleError('MANIFEST_INVALID', 'manifest.json 中的 id 不能修改。');
       }
@@ -555,11 +809,11 @@ export function createModuleService(options: {
       };
     },
 
-    async check(rawInput: unknown, signal?: AbortSignal) {
+    async check(rawInput: unknown) {
       const { moduleId } = moduleCheckInput.parse(rawInput);
       const mod = await loadModule(moduleId);
       if (!mod) throw new ModuleError('MODULE_NOT_FOUND', `模块不存在: ${moduleId}`);
-      const { diagnostics } = await validateCandidate(mod.files, signal);
+      const { diagnostics } = await validateCandidate(mod.files);
       return {
         ok: diagnostics.length === 0,
         moduleId: mod.id,
@@ -568,12 +822,12 @@ export function createModuleService(options: {
       };
     },
 
-    async run(rawInput: unknown, signal?: AbortSignal) {
-      const { moduleId, entry, input, timeoutMs } = moduleRunInput.parse(rawInput);
+    async run(rawInput: unknown) {
+      const { moduleId, entry, input } = moduleRunInput.parse(rawInput);
       const mod = await loadModule(moduleId);
       if (!mod) throw new ModuleError('MODULE_NOT_FOUND', `模块不存在: ${moduleId}`);
       if (mod.manifest.library && !entry) {
-        const checked = await validateCandidate(mod.files, signal);
+        const checked = await validateCandidate(mod.files);
         return {
           ok: checked.diagnostics.length === 0,
           moduleId: mod.id,
@@ -584,12 +838,10 @@ export function createModuleService(options: {
       return runtime.runModule(mod, {
         entry,
         input: (input as JsonValue) ?? null,
-        timeoutMs,
-        signal,
       });
     },
 
-    async handleWebhook(moduleId: string, hookId: string, payload: JsonValue, signal?: AbortSignal) {
+    async handleWebhook(moduleId: string, hookId: string, payload: JsonValue) {
       const mod = await loadModule(moduleId);
       if (!mod || !mod.enabled) {
         throw new ModuleError('MODULE_NOT_FOUND', '模块未启用或不存在。');
@@ -601,7 +853,6 @@ export function createModuleService(options: {
       return runtime.runModule(mod, {
         entry: hook.entry,
         input: payload,
-        signal,
       });
     },
   };

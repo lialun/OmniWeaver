@@ -28,7 +28,7 @@ export function createVault(db: Database, box: SecretBox) {
 
     async set(key: string, value: string): Promise<{ key: string; updatedAt: string }> {
       secretKey.parse(key);
-      z.string().min(1).max(8192).parse(value);
+      z.string().min(1).max(262144).parse(value);
       const ciphertext = box.encrypt(value);
       const { rows } = await db.query(
         `INSERT INTO platform_secrets(key, ciphertext, updated_at)

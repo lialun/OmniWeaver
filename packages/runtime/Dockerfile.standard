@@ -1,6 +1,0 @@
-ARG NODE_IMAGE=node:24.19.0-bookworm-slim
-FROM ${NODE_IMAGE}
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ ca-certificates git \
-    && rm -rf /var/lib/apt/lists/*
-COPY src/process-executor.mjs src/guest-runner.mjs src/execution-memory.mjs src/process-tree.mjs /opt/
-ENTRYPOINT ["node","/opt/process-executor.mjs"]

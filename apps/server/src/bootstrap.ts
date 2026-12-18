@@ -1,8 +1,3 @@
-import {
-  createDohResolver,
-  createHttpBroker,
-  parseProxyUrl,
-} from '@omniweaver/collector-sdk/host';
 import { connectPostgres } from './persistence/postgres.ts';
 import { createSecretBox } from './persistence/secrets.ts';
 import { createSettingsStore } from './persistence/settings.ts';
@@ -53,27 +48,13 @@ export async function bootstrap(
     const eventBus = createEventBus();
     const dbService = createDbService(db, eventBus);
 
-    const resolve =
-      process.env.NETWORK_DNS === 'doh' && process.env.NETWORK_DOH_URL && process.env.NETWORK_DOH_BOOTSTRAP
-        ? createDohResolver({
-            url: process.env.NETWORK_DOH_URL,
-            bootstrapAddress: process.env.NETWORK_DOH_BOOTSTRAP.trim(),
-          })
-        : undefined;
-    const http = createHttpBroker(
-      {},
-      {
-        ...(resolve ? { resolve } : {}),
-        ...(config.proxyUrl ? { proxy: parseProxyUrl(config.proxyUrl).toString() } : {}),
-      },
-    );
-
     const modules = createModuleService({
       db,
       dbService,
       eventBus,
-      http,
-      getSecret: (key) => vault.getPlaintext(key),
+      vault,
+      settings,
+      defaultProxyUrl: config.proxyUrl,
     });
 
     await modules.syncTriggers();

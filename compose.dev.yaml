@@ -3,19 +3,14 @@ services:
     environment:
       DATABASE_URL: ${DEV_DATABASE_URL:?Use npm run dev:server}
       PORT: ${PORT:-3000}
-      BROWSER_HEADLESS: ${BROWSER_HEADLESS:-true}
+      BROWSER_ALLOW_PRIVATE_NETWORK: ${BROWSER_ALLOW_PRIVATE_NETWORK:-false}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:5173}
     ports: !override
       - '127.0.0.1:${PORT:-3000}:${PORT:-3000}'
     extra_hosts:
       - host.docker.internal:host-gateway
-    command: ['node', '--watch', 'apps/server/src/main.ts']
+    command: ['node', 'apps/server/src/main.ts']
     volumes:
       - ./apps/server/src:/app/apps/server/src:ro
       - ./apps/server/schema.sql:/app/apps/server/schema.sql:ro
-      - ./packages/runtime/src:/app/packages/runtime/src:ro
-      - ./packages/runtime/Dockerfile:/app/packages/runtime/Dockerfile:ro
-      - ./packages/collector-sdk/src:/app/packages/collector-sdk/src:ro
-      - ./packages/collector-engine/src:/app/packages/collector-engine/src:ro
-      - ./skills:/app/skills:ro
       - ./docs:/app/docs:ro

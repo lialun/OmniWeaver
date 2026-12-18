@@ -7,10 +7,16 @@ export type ApiClient = <T = unknown>(
 const BRIDGE_SCRIPT = `<script>
 (function () {
   var pending = new Map();
+  var subs = new Map();
   var seq = 0;
   window.addEventListener('message', function (ev) {
     var msg = ev.data;
-    if (!msg || msg.type !== 'omni:response' || !pending.has(msg.id)) return;
+    if (!msg) return;
+    if (msg.type === 'omni:event' && subs.has(msg.subId)) {
+      try { subs.get(msg.subId)(msg.event); } catch (e) { console.error(e); }
+      return;
+    }
+    if (msg.type !== 'omni:response' || !pending.has(msg.id)) return;
     var entry = pending.get(msg.id);
     pending.delete(msg.id);
     if (msg.error) entry.reject(new Error(msg.error));
@@ -28,12 +34,24 @@ const BRIDGE_SCRIPT = `<script>
       query: function (sql, params, limit) { return rpc('db.query', { sql: sql, params: params || [], limit: limit || 100 }); },
       exec: function (sql, params) { return rpc('db.exec', { sql: sql, params: params || [] }); },
     },
+    action: function (actionId, input) {
+      return rpc('action.call', { actionId: actionId, input: input === undefined ? {} : input });
+    },
     call: function (moduleId, input, entry) {
       return rpc('module.call', { moduleId: moduleId, input: input, entry: entry });
     },
     events: {
       publish: function (topic, payload) { return rpc('events.publish', { topic: topic, payload: payload }); },
       recent: function (topicPrefix, limit) { return rpc('events.recent', { topicPrefix: topicPrefix, limit: limit }); },
+      subscribe: function (topicPrefix, onEvent) {
+        var subId = ++seq;
+        subs.set(subId, onEvent);
+        window.parent.postMessage({ type: 'omni:subscribe', subId: subId, prefix: topicPrefix || '*' }, '*');
+        return function () {
+          subs.delete(subId);
+          window.parent.postMessage({ type: 'omni:unsubscribe', subId: subId }, '*');
+        };
+      },
     },
   };
 })();
@@ -84,15 +102,70 @@ export async function mountModuleCanvas(
   iframe.setAttribute('title', `${moduleId}:${entry}`);
   iframe.srcdoc = injectBridge(fileRes.content);
 
+  const activeStreams = new Map<number, AbortController>();
+
   const onMessage = async (ev: MessageEvent) => {
     if (ev.source !== iframe.contentWindow) return;
     const msg = ev.data as {
       type?: string;
       id?: number;
+      subId?: number;
+      prefix?: string;
       method?: string;
       params?: Record<string, unknown>;
     };
-    if (!msg || msg.type !== 'omni:request' || typeof msg.id !== 'number') return;
+    if (!msg) return;
+
+    if (msg.type === 'omni:subscribe' && typeof msg.subId === 'number') {
+      const subId = msg.subId;
+      const ac = new AbortController();
+      activeStreams.set(subId, ac);
+      const qs = new URLSearchParams({ prefix: String(msg.prefix ?? '*') });
+      void (async () => {
+        try {
+          const token = localStorage.getItem('omniweaver_token') || '';
+          const resp = await fetch(`/api/events/stream?${qs.toString()}`, {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+            signal: ac.signal,
+          });
+          if (!resp.ok || !resp.body) return;
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let idx: number;
+            while ((idx = buf.indexOf('\n\n')) !== -1) {
+              const block = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              for (const line of block.split('\n')) {
+                if (line.startsWith('data: ')) {
+                  try {
+                    const event = JSON.parse(line.slice(6));
+                    iframe.contentWindow?.postMessage({ type: 'omni:event', subId, event }, '*');
+                  } catch {
+                    // ignore parse error
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // stream aborted or closed
+        }
+      })();
+      return;
+    }
+
+    if (msg.type === 'omni:unsubscribe' && typeof msg.subId === 'number') {
+      activeStreams.get(msg.subId)?.abort();
+      activeStreams.delete(msg.subId);
+      return;
+    }
+
+    if (msg.type !== 'omni:request' || typeof msg.id !== 'number') return;
 
     const reply = (payload: { result?: unknown; error?: string }) => {
       iframe.contentWindow?.postMessage(
@@ -104,6 +177,20 @@ export async function mountModuleCanvas(
     try {
       const p = msg.params ?? {};
       switch (msg.method) {
+        case 'action.call': {
+          const actionId = String(p.actionId ?? '');
+          const dot = actionId.indexOf('.');
+          if (dot <= 0) throw new Error(`Invalid actionId: ${actionId}`);
+          const targetMod = actionId.slice(0, dot);
+          const targetAct = actionId.slice(dot + 1);
+          const result = await api(
+            `/actions/${encodeURIComponent(targetMod)}/${encodeURIComponent(targetAct)}`,
+            'POST',
+            { input: p.input ?? {} },
+          );
+          reply({ result });
+          break;
+        }
         case 'db.query': {
           const result = await api('/db/query', 'POST', {
             sql: String(p.sql ?? ''),
@@ -162,6 +249,8 @@ export async function mountModuleCanvas(
   container.replaceChildren(iframe);
 
   return () => {
+    for (const ac of activeStreams.values()) ac.abort();
+    activeStreams.clear();
     window.removeEventListener('message', onMessage);
     iframe.remove();
   };

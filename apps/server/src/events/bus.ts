@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { JsonValue } from '@omniweaver/runtime';
+import type { JsonValue } from '../modules/contracts.ts';
 
 export type BusEvent = {
   id: string;

@@ -34,7 +34,7 @@ if (!env.DATABASE_URL || !env.API_TOKEN || env.API_TOKEN.length < 24) {
     if (['127.0.0.1', 'localhost', '[::1]'].includes(database.hostname))
       database.hostname = 'host.docker.internal';
     console.log(
-      'Starting the local Linux/gVisor backend through Docker; source changes reload automatically.',
+      'Starting OmniWeaver non-privileged Docker backend...',
     );
     const child = spawn(
       'docker',
