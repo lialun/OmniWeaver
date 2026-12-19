@@ -24,6 +24,13 @@ server {
   root /usr/share/nginx/html;
   index index.html;
 
+  location /hooks/ {
+    proxy_pass http://server:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_buffering off;
+  }
   location /report/ {
     client_max_body_size 256k;
     proxy_pass http://server:3000;

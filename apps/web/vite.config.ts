@@ -72,6 +72,10 @@ export default defineConfig(({ mode, command }) => {
     ]),
   ];
   const proxy = {
+    '/hooks': {
+      target: `http://127.0.0.1:${env.PORT || '3000'}`,
+      changeOrigin: false,
+    },
     '/report': {
       target: `http://127.0.0.1:${env.PORT || '3000'}`,
       changeOrigin: false,

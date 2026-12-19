@@ -71,7 +71,8 @@ const THEME_STYLE = `<style>
 </style>`;
 
 function injectBridge(html: string): string {
-  const headPayload = THEME_STYLE + BRIDGE_SCRIPT;
+  const baseTag = `<base href="${window.location.origin}/">`;
+  const headPayload = baseTag + THEME_STYLE + BRIDGE_SCRIPT;
   if (/<head[^>]*>/i.test(html)) {
     return html.replace(/<head[^>]*>/i, (m) => m + '\n' + headPayload);
   }
