@@ -1,7 +1,6 @@
 import { defineConfig, loadEnv } from 'vite';
 import type { Plugin, Connect } from 'vite';
 import { fileURLToPath } from 'node:url';
-import { isIP } from 'node:net';
 
 // Dev/preview only: credentials stay in the proxy, never in client JS.
 function localApiGuard(hostnames: string[]): Plugin {
@@ -13,22 +12,11 @@ function localApiGuard(hostnames: string[]): Plugin {
         return;
       }
       const host = (req.headers.host ?? '').toLowerCase();
-      const asset =
-        req.method === 'GET' &&
-        /^\/api\/(?:assets\/(?:[a-f0-9]{64}|temporary\/[0-9a-f-]{36})|sources\/[0-9a-f-]{36}\/icon|auth\/sites\/[a-z0-9][a-z0-9_-]{0,127}\/icon)$/.test(
-          req.url.split('?')[0],
-        );
-      const callback =
-        ['GET', 'POST'].includes(req.method ?? '') &&
-        /^\/api\/auth\/callback\/(?:oauth2\/[a-z0-9][a-z0-9_-]{0,127}\/[a-z0-9][a-z0-9_-]{0,127}|custom\/[a-z0-9][a-z0-9_-]{0,127}\/[a-z0-9][a-z0-9_.-]{0,127})$/.test(
-          req.url.split('?')[0],
-        );
       if (
         !hosts.has(host) ||
-        (!callback &&
-          ((req.headers.origin && req.headers.origin !== `http://${host}`) ||
-            req.headers['sec-fetch-site'] === 'cross-site' ||
-            (!asset && req.headers['x-omniweaver-ui'] !== '1')))
+        (req.headers.origin && req.headers.origin !== `http://${host}`) ||
+        req.headers['sec-fetch-site'] === 'cross-site' ||
+        req.headers['x-omniweaver-ui'] !== '1'
       ) {
         res.statusCode = 403;
         res.end('Forbidden');
@@ -47,7 +35,8 @@ function localApiGuard(hostnames: string[]): Plugin {
     },
   };
 }
-export default defineConfig(({ mode, command }) => {
+
+export default defineConfig(({ mode }) => {
   const env = loadEnv(
     mode,
     fileURLToPath(new URL('../../', import.meta.url)),
@@ -76,9 +65,14 @@ export default defineConfig(({ mode, command }) => {
       target: `http://127.0.0.1:${env.PORT || '3000'}`,
       changeOrigin: false,
     },
-    '/report': {
+    '/p': {
       target: `http://127.0.0.1:${env.PORT || '3000'}`,
       changeOrigin: false,
+    },
+    '/files': {
+      target: `http://127.0.0.1:${env.PORT || '3000'}`,
+      changeOrigin: false,
+      headers: { authorization: `Bearer ${env.API_TOKEN || ''}` },
     },
     '/api': {
       target: `http://127.0.0.1:${env.PORT || '3000'}`,
@@ -90,27 +84,6 @@ export default defineConfig(({ mode, command }) => {
     build: {
       // Failed JS module preloads survive reload in WebKit; keep imports retryable.
       modulePreload: false,
-      ...(process.env.OMNIWEAVER_WEB_TEST_PORT
-        ? {
-            outDir: fileURLToPath(
-              new URL(
-                `../../node_modules/.cache/omniweaver-web-${Number(process.env.OMNIWEAVER_WEB_TEST_PORT)}`,
-                import.meta.url,
-              ),
-            ),
-            emptyOutDir: true,
-          }
-        : {}),
-    },
-    // Advertise only the configured report listener, never the local management origin or secrets.
-    define: {
-      'import.meta.env.REPORT_INGRESS_ORIGIN': JSON.stringify(
-        command === 'serve' &&
-          isIP(env.REPORT_PROXY_HOST ?? '') &&
-          !['0.0.0.0', '::'].includes(env.REPORT_PROXY_HOST)
-          ? `http://${env.REPORT_PROXY_HOST.includes(':') ? '[' + env.REPORT_PROXY_HOST + ']' : env.REPORT_PROXY_HOST}:${env.REPORT_PROXY_PORT || 3001}`
-          : '',
-      ),
     },
     plugins: [localApiGuard(hostnames)],
     server: { host, allowedHosts, port: 5173, strictPort: true, proxy },

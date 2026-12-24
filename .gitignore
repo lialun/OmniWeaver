@@ -12,12 +12,12 @@ dist
 dist-ssr
 *.local
 
-# Generated skill entry points (run `npm run skills:sync`); never commit
+# Generated skill mirrors (run `npm run skills:sync`); never commit
 .claude/skills/
 .agents/skills/
 .codex/skills/
 
-# Editor directories and files
+# Editor & OS directories
 .vscode/*
 !.vscode/extensions.json
 .idea
@@ -28,34 +28,20 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Environment & test artifacts
 .env
 .env.*
 !.env.example
-.data/
 coverage/
 test-results/
 playwright-report/
 
-# Runtime data: keep directory placeholders only
+# Runtime database, local embedding weights, and isolated files
 /data/*
 !/data/.gitkeep
-!/data/assets/
-/data/assets/*
-!/data/assets/.gitkeep
-!/data/browser/
-/data/browser/*
-!/data/browser/.gitkeep
-!/data/icons/
-/data/icons/*
-!/data/icons/.gitkeep
 
-# Workspace-relative server runs also write cookies and caches here.
-/apps/server/data/
-
-# Local audit exports and review state
-/work/**/*.json
-
-# Generated Python bytecode (including Skill helper imports)
+# Generated Python bytecode
 __pycache__/
 *.py[cod]
 

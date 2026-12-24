@@ -1,74 +1,46 @@
-# 内存事件总线与触发器
+# 8 字段标准事件总线、连接池式并发与触发器
 
-为了保持底座极致简单、零外部队列依赖，OmniWeaver 采用**单进程内存 Pub/Sub 事件总线**搭配 **Cron 定时**与 **HTTP Webhook** 三种标准触发原语，串联起所有“数据写入 → 数据流动 → 下游响应”链路。
+OmniWeaver 采用**单进程内存 8 字段标准信封 Pub/Sub 总线 + 按订阅者独立的连接池式高并发与内存缓冲池**，在零外部消息队列（无需 Kafka/Redis、无需数据库表轮询排队）的前提下实现高吞吐、全链路可追踪与自动依赖推导。
 
-## 一、内存 Pub/Sub 事件总线（`apps/server/src/events/bus.ts`）
+## 一、8 字段标准事件信封（`apps/server/src/events/bus.ts`）
 
-- **发布（`publish`）**：支持携带任意 JSON `payload` 与来源标识 `source`，生成唯一 `id` 与 ISO `timestamp`，并在内存中保留最近 200 条历史事件供 `events_recent` 调试。
-- **订阅（`subscribe`）**：支持精确匹配（如 `stock:updated`）、前缀通配符（如 `db:*`、`stock:*`）与全局通配符（`*`）。
-- **异步隔离**：单个订阅方抛出异常会被隔离记录日志，不影响发布方和其他订阅方。
+全平台废除 `db:xxx` 等非标主题，所有事件统一采用**外层 7 个框架固定必填头 + 内层唯一自由业务字段 `data`** 的两层 JSON 结构：
 
-### 底座内置标准事件主题
-
-| 主题格式 | 触发时机 | Payload 结构 |
-| --- | --- | --- |
-| `db:<table>` | `db_exec` 向 `app_data.<table>` 成功执行写操作后 | `{ table, operation, returned }` |
-| `db:schema_changed` | `db_table_create` / `db_table_alter` / `db_index_create` 成功后 | `{ action, table, index? }` |
-| `module:changed` | 模块创建、修改、启用/停用或删除后 | `{ moduleId, action, path?, revision? }` |
-| `<domain>:<event>` | 上层模块通过 `ctx.events.publish` 或前端通过 `omni.events.publish` 发布 | 自定义 JSON |
-
-::: tip 重启与补跑策略
-内存事件总线**不在进程重启时重放历史内存事件**。如果某个下游模块（例如翻译、聚合）需要保证服务重启后不漏处理，推荐在 Cron 定时入口中直接按业务表的 `updated_at` 或状态列扫描补跑——这样既零运维负担，又具备天然幂等性。
-:::
-
-## 二、三种模块触发器（`manifest.triggers`）
-
-只有处于**已启用（`enabled: true`）**状态的模块，其触发器才会被激活；停用或删除模块时，底座自动清理所有定时器与事件监听。
-
-### 1. 事件订阅触发器（`triggers.events`）
-
-```json
-"triggers": {
-  "events": [
-    { "id": "on_quote_saved", "topic": "db:stock_quotes", "entry": "on_quote.ts" }
-  ]
-}
-```
-
-触发时，`ctx.input` 自动注入：
 ```json
 {
-  "trigger": "event",
-  "eventId": "uuid",
-  "topic": "db:stock_quotes",
-  "payload": { "table": "stock_quotes", "operation": "insert", "returned": 1 },
-  "timestamp": "2026-12-18T08:00:00.000Z"
+  "id": "019beb42-7c90-7000-8000-1a2b3c4d5e6f",
+  "time": "2026-12-23T08:00:00.000Z",
+  "type": "ingest.item.ready",
+  "app": "ingest",
+  "record": "ingest:source:feishu_group_9",
+  "origin": "ingest:source:feishu_group_9",
+  "trace": ["trace:019beb42-7c90-7000-8000-1a2b3c4d5e6f", "ingest:source:feishu_group_9"],
+  "data": {
+    "itemId": "...",
+    "title": "...",
+    "contentText": "...",
+    "attachments": [{ "relPath": "sources/feishu_group_9/2026-12-23/a1b2c3d4_85c652c0a4b7.jpg", "url": "/files/apps/ingest/sources/feishu_group_9/2026-12-23/a1b2c3d4_85c652c0a4b7.jpg", "contentType": "image/jpeg", "bytes": 48210 }]
+  }
 }
 ```
 
-### 2. 定时调度触发器（`triggers.cron`）
+- **外层固定头强制防伪**：由微内核按发送主体身份强制注入（应用 `<A>` 只能发布 `<A>.*` 事件）；`id`（UUIDv7）作为贯穿 `ingest_runs → pipeline_runs → agent_usage → notify_deliveries` 的全链路 `trace_id`；跨多级工作流转发时 `origin` 原样保留最初源头，`trace` 自动追加跳数并拦截自重入死循环（上限 16 跳）。
+- **内层唯一自由字段 `data`**：由发布方自主定义结构；订阅器直接支持对 `data.*` 任意嵌套路径执行 `$eq / $ne / $in / $any / $all / $exists / $gt / $gte / $lt / $lte` 逐条条件过滤。
+- **Pub/Sub 依赖提取规则**：
+  - 匹配外层固定身份头（`type / app / record / origin`）→ 自动生成依赖边写入 `public.platform_edges`；
+  - 匹配 `data.*` 业务字段（如 `data.category: "AI"`、`data.tags: { "$any": ["Qwen3"] }`）→ 仅作运行态动态过滤，不与具体数据源建死边。
 
-```json
-"triggers": {
-  "cron": [
-    { "id": "sync_quotes", "intervalSeconds": 300, "entry": "index.ts", "input": { "market": "CN" } }
-  ]
-}
-```
+## 二、类连接池的每订阅者高并发与有界内存缓冲池
 
-- 最小间隔 `10` 秒，最大 `30` 天；
-- 内置**单触发器防重入锁**：如果上一次定时执行尚未结束，下一次 tick 会自动跳过，避免并发堆积。
+参考数据库连接池/线程池模型，总线为每个订阅者（每条启用的工作流、每个应用事件触发器）分配独立的内存执行通道（`SubscriberLane`）：
 
-### 3. 入站 HTTP Webhook 触发器（`triggers.webhooks`）
+1. **高并发槽位 + 有界 FIFO 内存缓冲池**：默认 `concurrency: 32` + `bufferSize: 4096`（支持按工作流或触发器单独调优）。活跃任务 `< concurrency` 时立即异步并发执行；槽位满时进入该订阅者专属内存 FIFO 缓冲池，槽位一释放立即续接下一条。
+2. **不做微批聚合、不落库排队**：保持「1 条事件 → 1 次独立执行」的清晰线性模型，不在 `pipeline_runs` 中写 `queued` 排队状态（消除 3 倍数据库写放大），慢订阅者绝不拖慢前端 SSE 或其他快速工作流。
+3. **水位保护与优雅排空**：单通道缓冲池超上限时触发溢出告警保护内存；热重载或停机时拒绝新入队并等待在途槽位收尾（`drain`）。
 
-```json
-"triggers": {
-  "webhooks": [
-    { "id": "push", "entry": "webhook.ts", "auth": "token" }
-  ]
-}
-```
+## 三、四类应用触发器（`manifest.triggers`）
 
-- 自动映射为 `POST /hooks/<moduleId>/<hookId>`；
-- `auth` 默认 `"token"`（要求 `Authorization: Bearer <API_TOKEN>`），局域网受信任推送可显式设为 `"none"`；
-- `ctx.input` 接收 `{ method, query, body }`，入口函数返回值直接作为 HTTP JSON 响应体。
+1. **`triggers.events`**：声明 `filter`（`EventSubscriptionFilter`）、`concurrency`（默认 `32`）与 `bufferSize`（默认 `4096`），触发时 `ctx.input` 注入 `{ trigger: "event", event: EventEnvelope }`。
+2. **`triggers.cron`**：最小间隔 `10` 秒，内置单触发器防重入锁。
+3. **`triggers.webhooks`**：映射为 `/hooks/<appId>/<hookId>`（默认 `auth: "token"`）。
+4. **`triggers.daemons`**：注入 `ctx.signal`（`AbortSignal`）常驻监督长连接或动态订阅池（如 `ingest:stream_supervisor` 与 `pipeline:bus_supervisor`），热重载或卸载时自动触发 `abort` 零泄漏回收。

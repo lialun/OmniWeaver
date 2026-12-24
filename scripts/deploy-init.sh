@@ -3,15 +3,9 @@
 set -eu
 umask 077
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-overlay=
-case "${1:-}" in
-  --small) overlay=compose.small.yaml; shift ;;
-  --2g) overlay=compose.2g.yaml; shift ;;
-  --4g) overlay=compose.4g.yaml; shift ;;
-esac
 target=${1:-.env}
 if [ "$#" -gt 1 ] || [ "${target#--}" != "$target" ]; then
-  echo 'Usage: sh scripts/deploy-init.sh [--small|--2g|--4g] [new-env-path]' >&2
+  echo 'Usage: sh scripts/deploy-init.sh [new-env-path]' >&2
   exit 1
 fi
 if [ -e "$target" ] || [ -L "$target" ]; then
@@ -23,11 +17,9 @@ OW_INIT_TOKEN=$(openssl rand -hex 32)
 OW_INIT_KEY=$(openssl rand -hex 32)
 OW_INIT_PASSWORD=$(openssl rand -hex 32)
 export OW_INIT_TOKEN OW_INIT_KEY OW_INIT_PASSWORD
-# noclobber also protects a file created after the initial check.
 (set -C; : > "$target") || exit 1
 trap 'rm -f -- "$target"' HUP INT TERM
-if ! awk -v overlay="$overlay" '
-  /^COMPOSE_FILE=/ && overlay != "" { print $0 ":" overlay; next }
+if ! awk '
   /^API_TOKEN=/ { print "API_TOKEN=" ENVIRON["OW_INIT_TOKEN"]; next }
   /^POSTGRES_PASSWORD=/ { print "POSTGRES_PASSWORD=" ENVIRON["OW_INIT_PASSWORD"]; next }
   /^# SECRETS_KEY=/ { print "SECRETS_KEY=" ENVIRON["OW_INIT_KEY"]; next }

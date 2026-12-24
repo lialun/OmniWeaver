@@ -2,19 +2,19 @@
 
 **AI 时代，数据驱动的个人定制应用工作台。**
 
-OmniWeaver 提供一个极薄、近乎不可变的稳定底座，上层全部功能由可复用模块与应用动态构建。**基于平台提供的 MCP 能力，AI 即可完成上层所有功能的开发与持续自迭代**，无需人工修改底座或重新部署服务——你只需要表达想法，其余交由 AI 与底座协同完成。
+OmniWeaver 提供一个**零业务逻辑的微内核（Microkernel）底座**，上层全部功能均由简洁统一的两层模型（**应用 `Application` → 配置记录 `Configuration Record`**）动态构建。无论是底层能力引擎、纯无状态公共库、纯 Skill 扩展包、专题聚合应用还是默认用户自建容器「自定义应用」，在平台中都是平权的一等**应用（App）**。**基于平台提供的双通道 MCP（`/mcp` 研发网关 + `/api/mcp` 业务网关），AI 即可完成上层所有应用、流水线、数据仓库、推送渠道与独立专题站点的开发与持续自迭代**，无需人工修改底座或重新部署服务。
 
 ## 核心特性
 
-- **基于 MCP 完成上层全部开发**：提供完整的 MCP 开发能力，无论是官方系统应用还是个人专属应用，均由 AI 通过 MCP 一站式完成设计、实现、验证与热生效。
-- **AI + 底座兜底的数据存储**：AI 的建模设计能力与底座内置的数据存储能力相结合，自动满足数据持久化与查询需求，用户完全无需操心底层存储细节。
-- **统一模块与可复用应用生态**：所有功能均为统一模块并支持打包发布为应用，人人可发布、人人可复用，并在隔离沙箱中安全运行。
-- **数据驱动的自动流转**：内置事件总线与定时/回调触发机制，让数据采集、加工与展示自动衔接运转。
-- **极简壳层 + 右侧 100% 自由画布**：壳层提供侧边栏与设置页插槽，右侧整片独立沙箱画布交由 AI 按需自由定制任意交互界面。
+- **双通道 MCP + `SkillGate` 门禁驱动全栈自演化**：同时提供 `/mcp` 研发端点与 `/api/mcp` 公开业务端点，内置工程与开发规范门禁（`SkillGate`）及配置记录全行历史快照回滚，AI 一站式完成设计、实现、验证与热生效。
+- **对象能力虚拟 `import` 与 `apt` 级依赖 DAG**：前后端同构支持 `@omniweaver/apps/<id>` 与 `@omniweaver/records/<app>/<type>/<key>` 虚拟导入——一次 `import` 同时完成函数/句柄绑定、运行时 `platform_edges` 依赖图自动更新与最小能力授权；应用没有停用态，仅保留安装与基于反向依赖校验的两步卸载。
+- **声明式单表归属隔离 + 只读表浏览 + `datasets` 动态数据仓库**：应用数据表由 `manifest.tables` 声明式演进并强制 `TABLE_NOT_OWNED` 跨应用读写拦截；应用详情内置表与 Skill 查看，点开任意数据表即可进入 Navicat 风格的只读数据表浏览器；业务与专题动态数据统一由 `datasets`（`ds_<key>` + `extra jsonb`）托管，支持 `EXPLAIN` 索引校验与流式导出。
+- **8 字段标准信封事件总线与高并发流水线**：内置 `{ id, time, type, app, record, origin, trace, data }` 标准事件总线，每个订阅者/工作流拥有独立连接池并发通道（默认 `32` 并发 + `4096` FIFO 内存缓冲，零落库排队），衔接单次 LLM 多任务富化（`op_enrich`）与跨语言多向量自动校准聚类（`op_cluster`）。
+- **属主物理文件隔离与 `/p/:appId/:pageId` 独立专题站点**：每个应用拥有独立的真实 OS 物理文件目录树 `data/files/apps/<appId>/`（零 `.json` 旁路元数据），支持签名 `FileGrant` 独立物理复制与 `/files/apps/<appId>/*` HTTP 206 流式读取；`pages` 页面既可在语义分组工作台内浏览，也可通过 `/p/:appId/:pageId` 作为零平台外壳的独立站点直接访问。
 
 ## 快速开始（Docker Compose）
 
-OmniWeaver 默认包含 3 个容器组件：**`db`**（PostgreSQL 17）、**`server`**（后端 API、`/mcp` 与隔离沙箱）、**`web`**（极简前端工作台）。
+OmniWeaver 默认包含 3 个核心容器组件及 1 个可选本地跨语言向量组件：**`db`**（PostgreSQL 17 + `pgvector`）、**`server`**（微内核 API、`/mcp` + `/api/mcp` 与进程内 ESM 热重载运行时）、**`web`**（极简响应式前端工作台），以及可选的 **`embedding`**（本地 `Qwen3-Embedding-0.6B` 多语言向量服务，也可不部署并在设置中改绑任意外部云端 Embedding API）。
 
 ```sh
 # 1. 初始化 .env（自动生成随机数据库密码与 API_TOKEN）
@@ -24,7 +24,7 @@ sh scripts/deploy-init.sh
 docker compose up -d
 ```
 
-启动后访问 `http://127.0.0.1:8080` 打开工作台，MCP 端点为 `http://127.0.0.1:3000/mcp`（需修改数据路径、低内存限制或接入外部 PostgreSQL，见 [快速上手](docs/guide/getting-started.md)）。
+启动后访问 `http://127.0.0.1:8080` 打开工作台，研发 MCP 端点为 `http://127.0.0.1:3000/mcp`，业务 MCP 网关为 `http://127.0.0.1:3000/api/mcp`（需修改数据路径、低内存免部署本地向量容器或接入外部 PostgreSQL，见 [快速上手](docs/guide/getting-started.md) 与 [自托管部署与向量模型选配](docs/operations/deployment.md)）。
 
 ## 文档体系（VitePress）
 
@@ -37,21 +37,23 @@ npm run docs:build   # 构建静态文档站（输出到 docs/.vitepress/dist）
 
 - [快速上手](docs/guide/getting-started.md)
 - [整体架构与设计哲学](docs/guide/architecture.md)
-- [平台基建：能力全景与职责边界](docs/base/overview.md)
-- [平台基建：原生 PostgreSQL 数据治理](docs/base/database.md)
-- [平台基建：统一模块与隔离沙箱](docs/base/modules-and-sandbox.md)
-- [平台基建：内存事件总线与触发器](docs/base/events-and-triggers.md)
-- [平台基建：安全连接器与凭据保险箱](docs/base/connectors-and-security.md)
-- [平台基建：前端极简壳层与自由画布](docs/base/ui-shell.md)
-- [系统应用目录与规范](docs/apps/index.md)
-- [MCP 工具参考（22 个）](docs/reference/mcp-tools.md)
-- [HTTP API 与 Webhook](docs/reference/http-api.md)
-- [自托管部署与安全模型](docs/operations/deployment.md)
+- [微内核全景与职责边界](docs/base/overview.md)
+- [原生 PostgreSQL 数据治理](docs/base/database.md)
+- [虚拟 import、应用与配置记录](docs/base/apps-and-sandbox.md)
+- [8 字段事件总线、并发池与触发器](docs/base/events-and-triggers.md)
+- [对象能力、文件隔离与上架审核](docs/base/connectors-and-security.md)
+- [前端外壳、扩展点与独立站点](docs/base/ui-shell.md)
+- [内置系统应用目录与工程规范](docs/apps/index.md)
+- [自动自愈与持续信源发现](docs/apps/repair-and-discover.md)
+- [结构化数据仓库、推送与独立页面](docs/apps/datasets-notify-pages.md)
+- [MCP 工具参考（研发网关 + 业务网关）](docs/reference/mcp-tools.md)
+- [HTTP API、流式文件与独立页](docs/reference/http-api.md)
+- [自托管部署与向量模型选配](docs/operations/deployment.md)
 
 ## 验证与开发命令
 
 ```sh
-npm run check   # TypeScript 类型检查 + 模块边界检查
+npm run check   # TypeScript 类型检查 + 边界检查
 npm test        # 沙箱与底座集成测试
 npm run build   # 全量检查 + 前端壳层构建
 ```

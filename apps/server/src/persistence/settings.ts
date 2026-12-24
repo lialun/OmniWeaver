@@ -53,27 +53,3 @@ export function createSettingsStore(
   };
 }
 
-export const platformLanguages = ['zh', 'en'] as const;
-export type PlatformLanguage = (typeof platformLanguages)[number];
-/** Key stored in app_settings; absence means the user never chose explicitly. */
-export const platformLanguageKey = 'ui_language';
-export const defaultPlatformLanguage: PlatformLanguage = 'zh';
-
-export interface PlatformLanguageState {
-  language: PlatformLanguage;
-  /**
-   * True once the operator picked a language on the frontend or confirmed one
-   * in chat. When false, agents mirror the user's language instead of asking.
-   */
-  explicit: boolean;
-}
-
-export async function getPlatformLanguage(
-  store: SettingsStore,
-): Promise<PlatformLanguageState> {
-  const stored = await store.get(platformLanguageKey);
-  return platformLanguages.includes(stored as PlatformLanguage)
-    ? { language: stored as PlatformLanguage, explicit: true }
-    : { language: defaultPlatformLanguage, explicit: false };
-}
-

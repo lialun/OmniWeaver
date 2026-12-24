@@ -49,6 +49,7 @@ if (!env.DATABASE_URL || !env.API_TOKEN || env.API_TOKEN.length < 24) {
         'up',
         ...(args.includes('--build') ? ['--build'] : []),
         '--no-deps',
+        'embedding',
         'server',
       ],
       {

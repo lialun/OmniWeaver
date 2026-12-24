@@ -1,4 +1,0 @@
-interface:
-  display_name: "OmniWeaver 数据源扩充"
-  short_description: "通过平台工具添加轮询或外部上报数据源，验证动态代码与实际采集结果"
-  default_prompt: "Use $omniweaver-add-source to add or update a polling or external-report source: inspect its current state, author database dynamic code, validate the result, save and verify actual collection."

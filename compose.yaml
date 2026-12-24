@@ -25,6 +25,59 @@ services:
       timeout: 5s
       retries: 10
 
+  embedding:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959
+    logging: *logging
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 1280m
+    memswap_limit: 1280m
+    volumes:
+      - ./data/embedding:/models:ro
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8080'
+      - --model
+      - /models/Qwen3-Embedding-0.6B-Q8_0.gguf
+      - --alias
+      - qwen3-embedding-0.6b-q8-0
+      - --embedding
+      - --pooling
+      - last
+      - --n-gpu-layers
+      - '0'
+      - --threads
+      - '2'
+      - --threads-batch
+      - '2'
+      - --threads-http
+      - '1'
+      - --parallel
+      - '1'
+      - --ctx-size
+      - '4096'
+      - --batch-size
+      - '2048'
+      - --ubatch-size
+      - '2048'
+      - --no-repack
+      - --fit
+      - 'off'
+      - --no-cache-prompt
+      - --cache-ram
+      - '0'
+      - --no-webui
+      - --verbosity
+      - '2'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:8080/health']
+      interval: 10s
+      timeout: 4s
+      retries: 10
+      start_period: 20s
+
   server:
     build:
       context: .
@@ -39,15 +92,15 @@ services:
       API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
       SECRETS_KEY: ${SECRETS_KEY:-}
       PROXY_URL: ${PROXY_URL:-}
-      BROWSER_ALLOW_PRIVATE_NETWORK: ${BROWSER_ALLOW_PRIVATE_NETWORK:-false}
+      LOCAL_EMBEDDING_URL: ${LOCAL_EMBEDDING_URL:-http://embedding:8080}
       HOST: 0.0.0.0
       PORT: 3000
     ports:
       - '127.0.0.1:${API_PORT:-3000}:3000'
     volumes:
-      - ./data/assets:/app/data/assets
+      - ./data/files:/app/data/files
     healthcheck:
-      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 6

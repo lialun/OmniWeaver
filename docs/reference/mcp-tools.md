@@ -1,56 +1,68 @@
-# MCP 工具参考（26 个）
+# MCP 工具参考（研发网关 `/mcp` + 业务网关 `/api/mcp`）
 
-OmniWeaver 提供两套互补的 MCP 入口：
+OmniWeaver 在底座直接提供两套职责正交的 Streamable HTTP MCP 网关：
 
-- **平台底座 IDE-MCP（`/mcp`，26 个正交原子工具）**：面向平台研发、建表、模块编写与调试；
-- **业务能力 MCP（`/hooks/agent/mcp`，3 个渐进式入口：`discover`、`read_skill`、`invoke`）**：面向日常使用与外部 AI 客户端，按需发现并调用所有公开模块能力，与内置 AI 对话完全统一。
+- **研发态 IDE-MCP（`/mcp`）**：单一应用层统一工具集，面向应用创建、源码编辑、热重载编译、配置回滚、依赖图审计与只读数据库 `EXPLAIN` 诊断；
+- **业务态 App-MCP（`/api/mcp`，3 个渐进式工具：`discover`、`read_skill`、`invoke`）**：自微内核底座直接暴露所有应用的 `public: true` 业务 Action，与内置 AI 助手共享同一套会话级 `SkillGate` 门禁。
 
 ---
 
-## 底座 IDE-MCP 工具清单（`/mcp`）
+## 一、研发态 IDE-MCP 工具清单（`/mcp`）
 
-### 1. 模块开发与调试（12 个）
-
-| 工具名 | 说明 |
-| --- | --- |
-| `module_schema` | 获取 `manifest.json` Schema、`@omniweaver/sdk` 类型声明与前端 `window.omni` 说明 |
-| `modules_list` | 分页检索已安装模块、启用状态与版本号 |
-| `module_create` | 创建新模块（保存前自动 TS 编译与契约校验；需先读 `platform/engineering-principles`） |
-| `module_files_list` | 列出模块内所有文件与当前 `revision` |
-| `module_file_read` | 按行分页读取模块文件内容 |
-| `module_file_write` | 基于乐观锁 `expectedRevision` 预览或保存模块文件（保存需先读 `platform/engineering-principles`） |
-| `module_file_delete` | 删除模块内单个文件，或删除 `manifest.json` 以移除整个模块 |
-| `module_toggle` | 启用/停用模块及其触发器、前端视图 |
-| `module_check` | 对模块所有 TS 入口与跨模块依赖做无副作用静态诊断 |
-| `module_run` | 进程内执行模块入口并返回输出与日志 |
-| `module_actions_list` | 检索已注册的 Module Actions、公开状态与参数 Schema |
-| `module_action_call` | 直接调用任意 `moduleId.actionName`（若声明 `requiresSkills` 会检查前置规范） |
-
-### 2. 规范发现 Skills（2 个）
+### 1. 应用研发、热重载、生命周期与 Skills
 
 | 工具名 | 说明 |
 | --- | --- |
-| `skills_list` | 列出底座与所有已启用模块的 Skill 摘要（标题与 `whenToUse`） |
-| `skills_read` | 按需读取指定 Skill 的完整 Markdown 正文（并在当前会话标记已读） |
+| `app_schema` | 获取 `manifest.json` Schema、`@omniweaver/sdk` 类型声明、虚拟 `import` 规则与 `window.omni` Bridge 说明 |
+| `apps_list` | 列出已安装应用（含内置系统应用、自定义应用 `workspace`、纯库/纯 Skill 应用与用户专题应用）、版本、拥有的表、`recordTypes`、UI 贡献与 `revision` |
+| `app_detail` | 查看指定应用的动态资产详情（数据表 + 关联数据集表、Skills、关联配置记录、依赖应用） |
+| `app_create` | 创建功能应用、纯库应用（`library: true`）、纯 Skill 包或专题应用，自动幂等同步 `manifest.tables` 与依赖图（含代码/表时需先读 `platform/engineering-principles`） |
+| `app_files_list` | 列出应用文件清单、行数与当前 `revision` |
+| `app_file_read` | 按行分页读取应用文件内容 |
+| `app_file_write` | 基于 `expectedRevision` 单文件或多文件原子热更新（支持 `preview` / `save`；保存前需读 `platform/engineering-principles`） |
+| `app_file_delete` | 删除应用内非 `manifest.json` 文件 |
+| `app_daemons_list` | 查看各应用 `triggers.daemons` 常驻守护协程状态、重启次数与最近报错 |
+| `app_check` | 编译全部 `.ts` 与 HTML `<script type="module">`、校验虚拟 `import` 与编译期安全规则并返回提取的依赖边 |
+| `app_actions_list` | 检索已注册的 App Actions、公开状态与 JSON Schema |
+| `app_action_call` | 直接调用任意 `appId.actionName`（自动执行 `requiresSkills` 会话门禁校验） |
+| `app_attach_record` / `app_detach_record` | 将配置记录划入指定应用，或移回「自定义应用 `workspace`」 |
+| `app_uninstall_preview` / `app_uninstall` | 类 `apt` 两步卸载预览（反向依赖阻塞检查、自有表与关联配置、文件空间，签发一次性 `confirmToken`）及确认卸载（受保护应用禁止卸载；无停用状态） |
+| `skills_list` / `skills_read` | 渐进式检索并读取微内核内置规范（`engineering-principles`、`security-review`）与各应用配套 Skill |
 
-### 3. 原生 PostgreSQL 数据治理（8 个）
+### 2. 配置登记、版本回滚、依赖图与审计
 
 | 工具名 | 说明 |
 | --- | --- |
-| `db_guide` | 读取 `app_data` 建模规范（建表前必读） |
-| `db_tables` | 查看 `app_data` 下所有表结构、业务注释与索引 |
-| `db_table_create` | 创建受治理的原生 PG 表（强制 `snake_case`、注释、主键与审计列） |
-| `db_table_alter` | 安全加列或更新表/列注释 |
-| `db_index_create` | 创建标准化 B-Tree / Unique / GIN 索引 |
-| `db_explain` | 对只读查询执行 `EXPLAIN (FORMAT JSON)` 并提示全表扫描风险 |
-| `db_query` | 执行参数化只读 `SELECT / WITH` 查询 |
-| `db_exec` | 执行参数化 `INSERT / UPDATE / DELETE` 并向事件总线发布 `db:<table>` |
+| `records_list` / `record_get` | 检索配置指针登记表并读取宿主表整行（含关联子表）实时快照 |
+| `record_revisions` / `record_rollback` | 查看配置历史版本快照并一键原子回滚至任意历史版本 |
+| `record_delete_preview` / `record_delete` | 检查反向依赖阻塞并在入度归零时凭 `confirmToken` 安全删除配置 |
+| `graph_inspect` / `audit_list` | 查询任意 `app / record / table` 节点的上下游依赖边（`platform_edges`）与平台变更审计日志（`platform_audit`） |
 
-### 4. 事件总线与 Vault 凭据（4 个）
+### 3. 原生 PostgreSQL 只读诊断与 `EXPLAIN`
+
+> 注：裸 `db_table_create` / `db_table_alter` 已彻底移除；应用表统一在 `manifest.tables` 声明，动态专题表统一通过 `datasets.create / alter` 管理。
 
 | 工具名 | 说明 |
 | --- | --- |
-| `events_publish` | 向内存 Pub/Sub 总线发布事件 |
-| `events_recent` | 查看近期总线事件与活跃订阅模式 |
-| `secrets_list` | 列出 Vault 中已存密钥名称与更新时间（永不返回明文） |
-| `secrets_set` | 加密写入 Vault 密钥 |
+| `db_guide` | 读取原生 PG 声明式建模、定义/状态分离、单一所有者隔离与索引治理规范 |
+| `db_tables` | 查看 `app_data` 下所有物理表、归属应用（`ownerApp`）、注释、列类型与索引 |
+| `db_explain` | 执行 `EXPLAIN (FORMAT JSON)` 并检测 `Seq Scan` 全表扫描风险 |
+| `db_query` | 执行只读参数化 `SELECT / WITH` 诊断查询 |
+
+### 4. 8 字段标准事件总线与加密凭据 Vault
+
+| 工具名 | 说明 |
+| --- | --- |
+| `events_publish` | 发布符合 `<app>.<event>` 规范的 8 字段标准信封事件 |
+| `events_recent` | 查看近期 8 字段事件历史及各订阅通道的实时并发度、缓冲池水位与丢弃计数 |
+| `secrets_list` / `secrets_set` | 查看 Vault 密钥键名（无明文）或按 `<appId>_*` / `<appId>:*` 命名空间加密写入密钥 |
+
+---
+
+## 二、业务态 App-MCP 网关（`/api/mcp`）
+
+外部 AI 客户端（Claude Desktop、Cursor、Cherry Studio 等）接入 `http://<host>:<port>/api/mcp` 后使用以下 3 个渐进式工具操作所有应用的 `public: true` 能力：
+
+1. `discover({ appId?, query? })`：按需浏览应用目录、公开 Action 参数 Schema 与关联 Skills；
+2. `read_skill({ appId, skillId })`：阅读指定应用的规范文档并在当前会话解锁 `SkillGate`；
+3. `invoke({ actionId, input })`：执行公开业务方法（如 `ingest.sources_save`、`pipeline.save`、`datasets.query`、`pages.save`）。

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Database } from './database.ts';
 import type { SecretBox } from './secrets.ts';
 
-const secretKey = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
+const secretKey = z.string().regex(/^[a-z][a-z0-9:_-]{1,96}$/);
 
 export function createVault(db: Database, box: SecretBox) {
   return {

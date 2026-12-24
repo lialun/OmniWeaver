@@ -1,13 +1,18 @@
-# Reporting a security issue
+# Security Policy
 
-Use the repository's private vulnerability reporting channel if it is available. If you cannot find a private channel, ask a maintainer for a confidential contact using a public issue containing no incident details. Do not post credentials, request headers, database exports, browser profiles, personal data or a working exploit in public issues.
+## Reporting a Vulnerability
 
-Include the affected revision, deployment mode, operating system, impacted boundary, expected result and a minimal example using fictitious data. State whether you observed a problem with the platform, an application package, an installed workflow or an external service. Use an isolated environment under your control.
+Use the repository's private vulnerability reporting channel if available. If no private channel is visible, open a minimal public issue without exploit details, credentials, tokens, cookies, database dumps, or personal data to request a confidential contact.
 
-## Operating boundaries
+Include the affected commit, deployment topology, impacted security boundary, expected behavior, and a minimal reproduction using synthetic data.
 
-- Treat access to the workbench and paired MCP clients as administrative access. Full and compact MCP provide equivalent authority. Keep the instance private and revoke unused clients.
-- Review applications, their tool descriptions, workflows, service destinations and requested grants before installation or upgrade. Only trusted administrators should write to release directories.
-- Keep .env files, databases, backups, credentials, collected assets and user-modified packages outside public source archives. Rotate exposed credentials through the relevant provider.
-- Choose the deployment mode for the trust boundary. Standard execution assumes a single trusted administrative domain. Review the [deployment guide](docs/deployment.md) and [runtime documentation](packages/runtime/README.md) before accepting code from others.
-- Before upgrading, back up persistent data, rehearse schema changes on a copy, and verify application state and grants. Local operation resets discard edits. Keep any export you need before resetting.
+## Security Model & Operating Boundaries
+
+- **Administrative Gateways**: Access to the Web Workbench, `/mcp` (development MCP), and `/api/mcp` (business MCP) carries administrative authority gated by `API_TOKEN` (or scoped `mcp_clients` tokens). Keep instances bound to loopback (`127.0.0.1`) unless protected by a trusted network or authenticated reverse proxy.
+- **Object-Capability & Single-Owner Isolation**:
+  - Runtime app and record capabilities derive strictly from Principal ownership and statically verified virtual `import` edges (`public.platform_edges`), never self-declared permission lists.
+  - `ctx.db` enforces single-owner table boundaries in `app_data` (`TABLE_NOT_OWNED` on cross-app SQL).
+  - `ctx.files` enforces per-app (`data/files/apps/<appId>/`) physical path isolation; cross-owner copying requires an owner-signed `FileGrant`.
+  - Standalone public topic pages (`/p/:appId/:pageId`) enforce server-side RPC whitelists derived from the page's compiled virtual `import`s and scope media cookies strictly to `Path=/files/apps/<appId>`.
+- **Secrets Hygiene**: Store runtime API keys, cookies, and webhook URLs exclusively in the encrypted Vault (`public.platform_secrets`). Never commit `.env` files, credentials, or browser session state.
+- **Package Review**: Before publishing or installing third-party application packages, audit all executable code and data flows against the `platform/security-review` checklist. See [Object Capabilities, File Isolation & Security Review](docs/base/connectors-and-security.md) and [Self-Hosted Deployment](docs/operations/deployment.md).

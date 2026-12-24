@@ -2,7 +2,11 @@ ARG NODE_IMAGE=node:24.19.0-bookworm-slim
 FROM ${NODE_IMAGE}
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tar \
+# Universal pan-Unicode font stack ("No more tofu" across CJK, Latin, Cyrillic, Arabic, Indic, SE Asian & Emoji)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl tar fontconfig \
+      fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+    && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
 # Lightweight stealth CDP browser for the upper-layer `browser` application (launched on demand)

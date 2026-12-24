@@ -10,7 +10,6 @@ map $http_sec_fetch_site $workbench_cross_site {
 map "$request_method:$uri:$http_x_omniweaver_ui" $workbench_missing_ui {
   default 1;
   ~^[A-Z]+:/api/[^:]*:1$ 0;
-  "~^GET:/api/(?:assets/(?:[a-f0-9]{64}|temporary/[0-9a-f-]{36})|sources/[0-9a-f-]{36}/icon|auth/sites/[a-z0-9][a-z0-9_-]{0,127}/icon):$" 0;
 }
 
 server {
@@ -31,11 +30,24 @@ server {
     proxy_set_header Authorization $http_authorization;
     proxy_buffering off;
   }
-  location /report/ {
-    client_max_body_size 256k;
+  location /p/ {
     proxy_pass http://server:3000;
-    proxy_set_header Authorization $http_authorization;
+    proxy_http_version 1.1;
     proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Authorization "";
+    proxy_buffering off;
+  }
+  location /files/ {
+    if ($workbench_bad_origin) { return 403; }
+    if ($workbench_cross_site) { return 403; }
+    proxy_pass http://server:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization "Bearer ${API_TOKEN}";
+    proxy_buffering off;
+    proxy_read_timeout 600s;
   }
   location /api/ {
     if ($workbench_bad_origin) { return 403; }
@@ -49,14 +61,6 @@ server {
     proxy_set_header Authorization "Bearer ${API_TOKEN}";
     proxy_buffering off;
     proxy_read_timeout 600s;
-  }
-
-  # These routes validate their own state/evidence and accept external redirects/forms.
-  location ~ "^/api/auth/callback/(?:oauth2/[a-z0-9][a-z0-9_-]{0,127}/[a-z0-9][a-z0-9_-]{0,127}|custom/[a-z0-9][a-z0-9_-]{0,127}/[a-z0-9][a-z0-9_.-]{0,127})$" {
-    if ($request_method !~ ^(GET|POST)$) { return 403; }
-    proxy_pass http://server:3000;
-    proxy_set_header Host $host;
-    proxy_set_header Authorization "";
   }
 
   location / {

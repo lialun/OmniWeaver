@@ -1,57 +1,38 @@
 # 原生 PostgreSQL 数据治理（`app_data`）
 
-OmniWeaver 摒弃了低效的 JSONB 虚拟大宽表方案，让所有上层应用直接使用 **PostgreSQL 原生表**（统一隔离在 `app_data` Schema 下）。与此同时，底座通过宿主代码级校验与 `EXPLAIN` 索引调优闭环，对所有建表和查询质量负责。
+OmniWeaver 让所有上层应用与数据集直接使用受治理的 **PostgreSQL 原生表**（物理隔离在 `app_data` Schema 下），通过**声明式单一事实来源（SSOT）+ 单一表所有者隔离 + `EXPLAIN` 索引验证**彻底消灭 Schema 漂移与跨应用裸 SQL 腐化。
 
-## 一、隔离与安全模型
+## 一、单一所有者隔离与两类合法建表途径
 
-- **Schema 锁定**：所有业务查询与写入都在事务内执行 `SET LOCAL search_path = app_data`。
-- **只读强制保护**：`db_query` 与 `db_explain` 强制执行 `SET TRANSACTION READ ONLY`，且在语法层拦截写操作和 DDL 关键字。
-- **系统表屏蔽**：禁止任何引用 `public.`、`pg_catalog.`、`information_schema.`、`pg_toast.` 或执行 `COPY`、`ALTER ROLE`、`SET search_path`、多语句（`;`）的 SQL。
-- **参数化强制**：所有业务值均通过 `$1, $2` 占位符传入，杜绝 SQL 拼接注入。
+微内核已移除裸 `db_table_create` / `db_table_alter` 手工改库工具，全平台建表与演进收敛为唯一两类声明式途径：
 
-## 二、建表质量硬约束（`db_table_create`）
+1. **应用固定领域表（`manifest.tables`）**：
+   - 应用在自身的 `manifest.json` `tables` 数组中声明所需表结构、注释、主键与索引；
+   - 应用创建或保存时，微内核在同一事务内幂等建表/加列/建索引，并在 `public.platform_edges` 自动登记 `app:<id> -> table:<tableName>` 所有权边。
+2. **专题与工作流动态数据表（`datasets` 应用）**：
+   - 专题与工作流无需为存业务数据新建独立数据表引擎，直接调用 `datasets.create` / `datasets.alter` 创建受托管的 `app_data.ds_<datasetKey>` 原生表（自动内置 `extra jsonb` 扩展列防表爆炸）。
 
-为防止不同大模型建出风格混乱、缺注释、缺索引的表，`db_table_create` 在宿主侧强制执行以下规则：
+### 运行时 `TABLE_NOT_OWNED` 硬护栏
 
-| 约束维度 | 硬性规则 | 违反时返回错误码 |
-| --- | --- | --- |
-| **标识符命名** | 表名与列名必须匹配 `/^[a-z][a-z0-9_]{0,62}$/`（小写 `snake_case`），禁用 SQL 保留字 | `ZodError` 参数校验失败 |
-| **业务表注释** | 必填且至少 4 个字符，写入 PostgreSQL 原生 `COMMENT ON TABLE` | `ZodError` 参数校验失败 |
-| **字段注释** | 每一列必填且至少 2 个字符（说明语义/单位/枚举），写入 `COMMENT ON COLUMN` | `ZodError` 参数校验失败 |
-| **显式主键** | 必须提供 `primaryKey`（数组或列上 `primaryKey: true`） | `DB_PRIMARY_KEY_REQUIRED` |
-| **标准审计列** | 若未显式声明，底座自动注入 `created_at` 与 `updated_at`（`timestamptz NOT NULL DEFAULT clock_timestamp()`） | 自动注入 |
-| **防垃圾桶反模式** | 禁止将整张表退化成仅含 1 个 `jsonb` 业务列 | `DB_SCHEMA_ANTIPATTERN` |
-| **类型白名单** | 仅允许 `text`、`integer`、`bigint`、`smallint`、`numeric`、`numeric(p,s)`、`double precision`、`real`、`boolean`、`timestamptz`、`date`、`uuid`、`jsonb`、`text[]`、`integer[]`、`varchar(n)` | `ZodError` 参数校验失败 |
-| **安全默认值** | 仅允许字面常量、`clock_timestamp()`、`now()`、`gen_random_uuid()`、空 JSONB/数组 | `DB_DEFAULT_INVALID` |
+- 每个应用的 `ctx.db.query` / `ctx.db.exec` 在运行时**只能访问本应用拥有的表**，访问其他应用的表立即抛出 `TABLE_NOT_OWNED`；
+- `library: true` 纯工具库应用与配置记录/前端页面禁止直接执行底层表 SQL，跨应用数据读写一律通过虚拟 `import` 调用表所有者暴露的方法或 `datasets` 受控句柄；
+- 在前端应用详情弹窗中点击任意数据表（含应用自有表及关联的 `ds_*` 数据集表），可进入 Navicat 风格的**只读数据表浏览器**（`/apps/:appId/tables/:table`，底层调用 `GET /api/db/tables/:table/rows`）；
+- 应用卸载时（经 `app_uninstall_preview` 两步确认无外部依赖后），其拥有的表与数据随应用自动物理清理。
 
-## 三、建模决策规范：复用 vs 拆表
+## 二、配置定义表与高频运行状态表物理分离
 
-在调用 `db_table_create` 前，必须先调用 `db_tables` 检查已有表目录：
+为了消除定时跑批对配置表的 MVCC 写放大，并让任何配置记录都能直接做**整行快照回滚与整行导出**（无需手写字段挑拣序列化代码）：
 
-1. **优先同模型复用**：当核心业务实体一致（例如 A 股、港股、美股实时行情都属于“股票行情快照”），复用同一张 `stock_quotes` 表并用强类型列 `market text` 区分；若需追加字段，用 `db_table_alter` 增量添加带注释的新列。
-2. **合理拆表**：当核心实体、生命周期、读写频率或保留策略不同（如 `stock_quotes` 实时快照 vs `stock_daily_kline` 日线时序 vs `collection_runs` 运行日志），应独立建表。
+- **配置定义表**只存放纯粹的配置定义字段（如 `ingest_sources`、`pipelines`）；
+- **高频运行态游标、失败计数与下次调度时间**独立存放在状态表（如 `ingest_source_states`、`pipeline_states`）；
+- 配置与配置之间不建跨表数据库外键，1:1、1:N、M:N 引用关系全部统一由上层依赖有向无环图（`public.platform_edges`）实时维护。
 
-## 四、表演进与索引调优闭环
+## 三、建表质量硬约束与 `db_explain` 索引闭环
 
-### 1. 建表时声明初始索引
-在 `db_table_create` 中即可通过 `indexes` 声明高频 `WHERE` / `ORDER BY` / 唯一业务键索引，底座自动按 `idx_<table>_<cols>` 或 `uq_<table>_<cols>` 规范命名。
-
-### 2. 安全追加列与更新注释（`db_table_alter`）
-仅允许非破坏性演进（追加列、更新表/列注释）；追加非空列时必须提供 `default` 值或设为 `nullable: true`，防止破坏存量数据。
-
-### 3. 用 `db_explain` 发现性能隐患
-新增任何业务查询（看板筛选、时间窗口统计、多表 `JOIN`）后，调用 `db_explain` 分析真实执行计划：
-
-```json
-{
-  "sql": "SELECT symbol, price FROM stock_quotes WHERE market=$1 ORDER BY change_percent DESC",
-  "params": ["CN"]
-}
-```
-
-底座会自动遍历 `EXPLAIN (FORMAT JSON)` 计划树：
-- 返回 `hasSeqScan: true` 及具体的 `recommendations`（标出全表扫描的表与过滤条件）→ 立即调用 `db_index_create` 补充精准复合索引；
-- 再次执行 `db_explain` 验证已转为 `Index Scan` / `Bitmap Index Scan`（`hasSeqScan: false`）。
-
-### 4. 写入联动事件总线
-通过 `db_exec` 执行的 `INSERT` / `UPDATE` / `DELETE` 提交成功后，底座自动向内存事件总线发布 `db:<table>` 事件（携带表名、操作类型与返回行数），供下游模块订阅响应。
+| 约束维度 | 硬性规则 |
+| --- | --- |
+| **标识符命名** | 表名与列名必须匹配 `/^[a-z][a-z0-9_]{0,62}$/`（小写 `snake_case`），禁用 SQL 保留字 |
+| **表与字段注释** | 表注释（`>= 4` 字符）与每一列注释（`>= 2` 字符）均必填，自动写入 PostgreSQL 原生 `COMMENT` |
+| **显式主键与审计列** | 必须显式指定 `primaryKey`；底座自动注入 `created_at` 与 `updated_at` |
+| **类型与索引支持** | 支持标量类型、`jsonb`、数组（`GIN` 索引）与 `pgvector` `vector(n)`（`HNSW` 索引） |
+| **EXPLAIN 验证** | 所有高频查询均须通过 `db_explain`（或 `datasets.query({ explain: true })`）验证命中索引、消除大表 `Seq Scan` |

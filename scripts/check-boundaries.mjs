@@ -8,7 +8,7 @@ const failures = [];
 
 try {
   if ((await readdir(join(root, 'collectors'))).length) {
-    failures.push('collectors/: concrete provider artifacts belong in platform_modules, not this repository');
+    failures.push('collectors/: concrete provider artifacts belong in platform_apps, not this repository');
   }
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;

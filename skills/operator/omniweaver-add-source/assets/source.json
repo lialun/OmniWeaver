@@ -1,9 +1,0 @@
-{
-  "name": "Example RSS",
-  "url": "https://example.com/feed.xml",
-  "type": "rss",
-  "dependencies": { "cheerio": "1.2.0" },
-  "config": {},
-  "intervalSeconds": 1200,
-  "enabled": false
-}

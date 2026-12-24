@@ -19,6 +19,7 @@ const app = await bootstrap({
   apiToken,
   secretsKey: process.env.SECRETS_KEY,
   proxyUrl: process.env.PROXY_URL,
+  localEmbeddingUrl: process.env.LOCAL_EMBEDDING_URL,
   host,
   port,
 });

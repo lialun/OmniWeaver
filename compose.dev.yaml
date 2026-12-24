@@ -3,7 +3,6 @@ services:
     environment:
       DATABASE_URL: ${DEV_DATABASE_URL:?Use npm run dev:server}
       PORT: ${PORT:-3000}
-      BROWSER_ALLOW_PRIVATE_NETWORK: ${BROWSER_ALLOW_PRIVATE_NETWORK:-false}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:5173}
     ports: !override
       - '127.0.0.1:${PORT:-3000}:${PORT:-3000}'
@@ -14,3 +13,4 @@ services:
       - ./apps/server/src:/app/apps/server/src:ro
       - ./apps/server/schema.sql:/app/apps/server/schema.sql:ro
       - ./docs:/app/docs:ro
+      - ./data/files:/app/data/files

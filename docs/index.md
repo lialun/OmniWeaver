@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OmniWeaver
   text: AI 时代，数据驱动的个人定制应用工作台
-  tagline: 极薄稳定底座 + 统一模块与 MCP，让 AI 为你个性化定制并持续自迭代数据采集、流转与分析应用。
+  tagline: 零业务微内核底座 + 单一应用层 + 对象能力虚拟 import + 双通道 MCP，让 AI 一站式定制并持续自迭代数据采集、流水线编织、数据仓库与独立专题站点。
   actions:
     - theme: brand
       text: 5 分钟快速上手
@@ -18,21 +18,21 @@ hero:
 
 features:
   - icon: 🤖
-    title: 基于 MCP 完成上层全部开发
-    details: 平台提供完整的 MCP 开发能力。无论是官方系统应用还是个人专属应用，均由 AI 通过 MCP 一站式完成设计、实现、调试与持续自迭代，无需重新部署。
+    title: 双通道 MCP 驱动上层全部开发
+    details: 平台同时提供研发 MCP（/mcp）与业务网关（/api/mcp + SkillGate）。无论是内置系统应用还是个人专题应用，均由 AI 通过 MCP 一站式完成设计、实现、快照回滚与热生效，无需重新部署。
   - icon: 🗄️
-    title: AI + 底座兜底的数据存储
-    details: AI 的建模设计能力结合底座内置的数据存储能力，自动满足全部数据持久化与查询需求；用户无需懂数据库，更无需操心底层存储细节。
+    title: 声明式表结构、只读浏览与动态数据仓库
+    details: 应用数据表由 manifest.tables 声明式演进并强制单表归属隔离（TABLE_NOT_OWNED），内置 Navicat 风格只读表浏览器；专题动态数据统一由 datasets（ds_<key> + extra jsonb）托管，支持 EXPLAIN 校验与流式导出。
   - icon: 🧩
-    title: 统一模块与可复用应用生态
-    details: 平台所有功能均由模块组成，应用则是模块的打包发布单位；人人可发布自己的应用，他人安装后即可直接复用，并由 AI 继续二次定制。
+    title: 极简两层模型：应用 → 配置记录
+    details: 彻底消除应用与模块的冗余分层，采用类 Linux apt 单一软件包模型与依赖 DAG（platform_edges）；前后端同构虚拟 import 自动完成调用绑定与最小授权，仅保留安装与基于反向依赖检查的两步卸载。
   - icon: 📡
-    title: 数据驱动的自动流转
-    details: 底座内置事件总线与定时/回调触发机制，让数据采集、处理分析与结果呈现自动衔接运转。
+    title: 8 字段事件总线与高并发流水线
+    details: 标准 8 字段信封 Pub/Sub 总线为每个订阅者提供独立连接池并发通道（默认 32 并发 + 4096 内存队列），驱动采集、AI 单次富化、跨语言聚类与多渠道通知高效运转。
   - icon: 🎨
-    title: 极简壳层 + 右侧 100% 自由画布
-    details: 壳层提供侧边栏与设置页入口，右侧开辟完全独立的沙箱画布，交由 AI 按你的想法自由绘制任意数据看板与交互界面。
+    title: 语义分组壳层 + /p/:appId/:pageId 独立站
+    details: 壳层提供多语言语义分组侧边栏、应用详情动态资产视图与声明式即时生效设置页；专题页面（pages）既可在平台内浏览，也可通过 /p/:appId/:pageId 作为零外壳独立站点直接对外访问。
   - icon: 🔐
-    title: 底座托底的安全与凭据边界
-    details: 沙箱隔离运行、加密凭据代注入与安全网络访问均由底座统一托底，让 AI 的每一次生成与迭代都安全可控。
+    title: 对象能力边界、文件隔离与上架双审
+    details: 编译期虚拟 import 能力授权、按应用隔离的物理文件目录（/files/apps/<appId>/* HTTP 206 流式网关）、Vault 命名空间加密凭据与 AI 上架安全双审（security-review）共同保障平台安全。
 ---
