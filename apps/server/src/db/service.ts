@@ -89,51 +89,25 @@ export const declarativeTableSchema = z
 
 export type DeclarativeTableDef = z.output<typeof declarativeTableSchema>;
 
-export const alterTableInput = z
-  .object({
-    table: pgIdentifier,
-    comment: z.string().trim().min(4).max(500).optional(),
-    addColumns: z.array(columnDefSchema).max(16).optional(),
-    columnComments: z.record(pgIdentifier, z.string().trim().min(2).max(300)).optional(),
-  })
-  .strict()
-  .refine(
-    (v) =>
-      v.comment !== undefined ||
-      (v.addColumns?.length ?? 0) > 0 ||
-      (v.columnComments && Object.keys(v.columnComments).length > 0),
-    '至少需要提供 comment、addColumns 或 columnComments 之一。',
-  );
-
-export const createIndexInput = z
-  .object({
-    table: pgIdentifier,
-    columns: z.array(pgIdentifier).min(1).max(6),
-    unique: z.boolean().default(false),
-    method: z.enum(['btree', 'gin', 'hnsw']).default('btree'),
-    where: z.string().trim().max(200).optional(),
-  })
-  .strict();
-
 export const sqlQueryInput = z
   .object({
-    sql: z.string().trim().min(1).max(16_384),
-    params: z.array(z.json()).max(64).default([]),
-    limit: z.number().int().min(1).max(500).default(100),
+    sql: z.string().trim().min(1).max(16_384).describe('Read-only SQL SELECT/WITH query targeting app_data tables.'),
+    params: z.array(z.json()).max(64).default([]).describe('Positional query parameters ($1, $2, ...).'),
+    limit: z.number().int().min(1).max(500).default(100).describe('Maximum number of rows to return (1-500, default 100).'),
   })
   .strict();
 
 export const sqlExecInput = z
   .object({
-    sql: z.string().trim().min(1).max(16_384),
-    params: z.array(z.json()).max(64).default([]),
+    sql: z.string().trim().min(1).max(16_384).describe('Parameterized SQL mutation statement targeting app_data tables.'),
+    params: z.array(z.json()).max(64).default([]).describe('Positional query parameters ($1, $2, ...).'),
   })
   .strict();
 
 export const sqlExplainInput = z
   .object({
-    sql: z.string().trim().min(1).max(16_384),
-    params: z.array(z.json()).max(64).default([]),
+    sql: z.string().trim().min(1).max(16_384).describe('SQL query to analyze with PostgreSQL EXPLAIN (no mutation executed).'),
+    params: z.array(z.json()).max(64).default([]).describe('Positional query parameters ($1, $2, ...).'),
   })
   .strict();
 
@@ -418,6 +392,20 @@ function assertSafeDataSql(
   return { targetTable, op: opWord, referencedTables };
 }
 
+function normalizePgValue(value: unknown): unknown {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (Array.isArray(value)) return value.map(normalizePgValue);
+  return value;
+}
+
+function normalizePgRow(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = normalizePgValue(v);
+  }
+  return out;
+}
+
 function makeIndexName(table: string, columns: string[], unique: boolean): string {
   const prefix = unique ? 'uq' : 'idx';
   const raw = `${prefix}_${table}_${columns.join('_')}`;
@@ -634,11 +622,33 @@ export function createDbService(db: Database) {
       return {
         schema: DATA_SCHEMA,
         principles: [
-          '1. 单一所有者声明式建表：应用的固定业务表必须在 manifest.tables 中声明（保存或安装应用时由微内核自动幂等建表、加列、加索引）；动态结构化表统一使用 datasets 应用管理。',
-          '2. 配置定义表与运行状态表严格分离：配置表只存纯粹的配置定义字段（支持整行快照回滚与整行导出），游标与调度状态必须独立拆分为 *_states 状态表。',
-          '3. 命名强制使用小写 snake_case，禁止驼峰和 SQL 保留字；每张表与每一列必须填写清晰业务注释，显式声明主键（底座自动补充 created_at / updated_at）。',
-          '4. 禁止反模式：禁止将整张表退化为单个 jsonb 垃圾桶列；配置与配置之间不建数据库外键，统一由上层依赖有向无环图（platform_edges）管理。',
-          '5. 索引治理与运行时表隔离：高频查询与向量列（vector(n) HNSW / 数组 GIN）必须声明索引并用 db_explain 验证零 Seq Scan；运行时 ctx.db 严格拦截访问非本应用拥有的表（TABLE_NOT_OWNED）。',
+          '1. Single-owner declarative DDL: declare every fixed business table in manifest.tables (idempotently created, extended with new columns, and indexed by the microkernel on save/install). Use the datasets app for dynamic user-defined tables.',
+          '2. Separate configuration definitions from runtime state: config tables contain pure definition columns (supporting whole-row snapshot rollback and export). Store cursors, retries, and scheduler state in separate *_states tables.',
+          '3. Strict lowercase snake_case naming: never use camelCase or SQL reserved words. Every table and column must have a meaningful comment and an explicit primaryKey (created_at / updated_at are added automatically).',
+          '4. Anti-patterns forbidden: never collapse an entire table into a single catch-all jsonb column; never create SQL foreign keys across configs — model cross-app/record dependencies in platform_edges.',
+          '5. Index governance & runtime isolation: declare btree/gin/hnsw indexes for hot filters and vector(n) columns (hnsw/gin MUST use unique: false), and verify zero unintended Seq Scans via db_explain. Runtime ctx.db blocks access to tables not owned by the app (TABLE_NOT_OWNED).',
+        ],
+        minimalTemplate: {
+          table: 'my_items',
+          comment: 'Items managed by my_app',
+          columns: [
+            { name: 'item_id', type: 'text', nullable: false, comment: 'Stable unique item ID' },
+            { name: 'status', type: 'text', nullable: false, default: "'active'", comment: 'Lifecycle status' },
+            { name: 'tags', type: 'text[]', nullable: false, default: 'ARRAY[]::text[]', comment: 'Search tags' },
+          ],
+          primaryKey: ['item_id'],
+          indexes: [
+            { columns: ['status'], unique: false, method: 'btree' },
+            { columns: ['tags'], unique: false, method: 'gin' },
+          ],
+        },
+        safeDefaultsRule:
+          "Allowed default expressions: clock_timestamp(), now(), gen_random_uuid(), true, false, numeric literals, single-quoted strings, '{}'::jsonb, '[]'::jsonb, ARRAY[]::text[]. When appending a NOT NULL column to an existing table, you MUST provide default or set nullable: true (otherwise DB_ALTER_DEFAULT_REQUIRED).",
+        explainChecklist: [
+          'Verify hot WHERE / ORDER BY / JOIN columns use Index Scan or Index Only Scan rather than Seq Scan on large tables.',
+          'For vector(n) similarity queries, use HNSW index with unique: false and matching distance operator.',
+          'For jsonb containment (@>) or text[] overlap (&&) queries, use GIN index with unique: false.',
+          'Add partial index where clause (e.g. "status = \'active\'") when queries always filter a small active subset.',
         ],
         allowedTypes: [...ALLOWED_TYPES, 'numeric(p,s)', 'varchar(n)', 'vector(n)'],
         autoColumns: [
@@ -826,7 +836,7 @@ export function createDbService(db: Database) {
         );
         return {
           total: Number(countRes.rows[0]?.cnt ?? 0),
-          rows: dataRes.rows,
+          rows: dataRes.rows.map(normalizePgRow),
         };
       });
 
@@ -902,7 +912,7 @@ export function createDbService(db: Database) {
       });
       const truncated = rows.length > limit;
       return {
-        rows: rows.slice(0, limit),
+        rows: rows.slice(0, limit).map(normalizePgRow),
         rowCount: Math.min(rows.length, limit),
         truncated,
       };
@@ -922,7 +932,7 @@ export function createDbService(db: Database) {
         ok: true,
         table: targetTable ?? null,
         operation: op ?? 'write',
-        rows,
+        rows: rows.map(normalizePgRow),
       };
     },
   };

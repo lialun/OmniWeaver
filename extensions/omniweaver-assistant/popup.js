@@ -1,5 +1,7 @@
 (function () {
   const $ = (id) => document.getElementById(id);
+  const msg = (k, subs) => (typeof chrome !== "undefined" && chrome.i18n ? chrome.i18n.getMessage(k, subs) : "") || k;
+  document.querySelectorAll("[data-i18n]").forEach((el) => { const v = msg(el.getAttribute("data-i18n")); if (v) el.textContent = v; });
 
   function callBg(action, payload) {
     return new Promise((resolve, reject) => {
@@ -7,8 +9,8 @@
         { type: 'omniweaver:popup-call', action, payload: payload || {} },
         (resp) => {
           const err = chrome.runtime.lastError;
-          if (err) return reject(new Error(err.message || '扩展通信失败'));
-          if (!resp || resp.ok === false) return reject(new Error((resp && resp.error) || '操作失败'));
+          if (err) return reject(new Error(err.message || msg('commError')));
+          if (!resp || resp.ok === false) return reject(new Error((resp && resp.error) || msg('opFailed')));
           resolve(resp.result);
         },
       );
@@ -35,10 +37,10 @@
     const stTxt = $('ws-status-text');
     if (st.hostOnline) {
       pill.className = 'ws-pill online';
-      stTxt.textContent = '工作台在线';
+      stTxt.textContent = msg('statusOnline');
     } else {
       pill.className = 'ws-pill';
-      stTxt.textContent = '工作台离线';
+      stTxt.textContent = msg('statusOffline');
     }
   }
 
@@ -69,10 +71,10 @@
       const st = await callBg('set_workspace_origin', { origin: val });
       $('origin-edit').classList.remove('open');
       renderState(st);
-      showToast('已更新工作台地址', 'ok');
+      showToast(msg('originUpdated'), 'ok');
       setTimeout(() => showToast('', 'ok'), 1800);
     } catch {
-      showToast('请输入合法的网址（如 http://localhost:5173）', 'err');
+      showToast(msg('originInvalid'), 'err');
     }
   };
 

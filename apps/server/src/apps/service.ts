@@ -1,3 +1,4 @@
+import ts from 'typescript';
 import { z } from 'zod';
 import type { Database } from '../persistence/database.ts';
 import type { SettingsStore } from '../persistence/settings.ts';
@@ -12,6 +13,7 @@ import type { GraphService, OutgoingEdgeInput } from '../kernel/graph.ts';
 import { ConfirmationTokenStore } from '../kernel/ids.ts';
 import { assertCanInvokeApp, assertCanUseRecord, type Principal } from '../kernel/principal.ts';
 import type { RecordService } from '../kernel/records.ts';
+import { createTelemetryService, type TelemetryService } from '../kernel/telemetry.ts';
 import {
   APP_SDK_NAME,
   appIdSchema,
@@ -28,6 +30,12 @@ import {
   type LocalizedText,
   type SkillDescriptor,
 } from './contracts.ts';
+import {
+  buildAppLocaleBootScript,
+  loadAppLocaleBundles,
+  normalizeLocaleTag,
+  resolveLocalizedText as resolveI18nText,
+} from './i18n.ts';
 import { createAppCompiler, scanHtmlDependencies } from './compiler.ts';
 import {
   createAppRuntime,
@@ -47,82 +55,126 @@ export class AppError extends Error {
 
 export const appsListInput = z
   .object({
-    query: z.string().trim().max(120).optional(),
-    offset: z.number().int().min(0).default(0),
-    limit: z.number().int().min(1).max(200).default(200),
+    query: z.string().trim().max(120).optional().describe('Optional case-insensitive filter matching app id, name, description, skill, or table name.'),
+    offset: z.number().int().min(0).default(0).describe('Pagination offset (0-based, default 0).'),
+    limit: z.number().int().min(1).max(200).default(200).describe('Maximum apps to return (1-200, default 200).'),
   })
   .strict();
 
 export const appCreateInput = z
   .object({
-    id: appIdSchema.optional(),
-    name: z.string().trim().min(1).max(100).optional(),
-    description: z.string().trim().max(1000).optional(),
-    version: semverSchema.optional(),
-    origin: z.enum(['builtin', 'local', 'store']).default('local'),
-    protected: z.boolean().default(false),
-    autoInstalled: z.boolean().default(false),
-    files: z.record(appPathSchema, z.string()).optional(),
-    mode: z.enum(['preview', 'save']).default('save'),
+    id: appIdSchema.optional().describe('App ID (lowercase snake_case/kebab). Required only when creating a zero-file container app without files.'),
+    name: z.string().trim().min(1).max(100).optional().describe('Human-readable app display name. Required when files is omitted.'),
+    description: z.string().trim().max(1000).optional().describe('Concise app purpose summary.'),
+    version: semverSchema.optional().describe('Semantic version (default 1.0.0).'),
+    origin: z.enum(['builtin', 'local', 'store']).default('local').describe('App origin: "local" (default) or "store". "builtin" is reserved for internal platform bootstrap only.'),
+    protected: z.boolean().default(false).describe('Internal bootstrap only — prevents uninstall. Normal apps must keep false.'),
+    autoInstalled: z.boolean().default(false).describe('Whether this app was automatically installed as a dependency (default false).'),
+    files: z.record(appPathSchema, z.string()).optional().describe('Map of relative file paths to full UTF-8 contents. Must include manifest.json for code/skill/UI apps.'),
+    mode: z.enum(['preview', 'save']).default('save').describe('Use "preview" to validate without persisting, or "save" (default) to create and sync tables/triggers.'),
   })
   .strict()
   .refine(
     (v) => Boolean(v.files && Object.keys(v.files).length > 0) || Boolean(v.id && v.name),
-    '创建应用必须提供 files（含 manifest.json）或提供基础信息（id + name）。',
+    'Provide either files (including manifest.json) or basic metadata (id + name).',
   );
 
-export const appFilesListInput = z.object({ appId: appIdSchema }).strict();
+export const appFilesListInput = z
+  .object({ appId: appIdSchema.describe('Target app ID whose files and current revision should be listed.') })
+  .strict();
 
 export const appFileReadInput = z
   .object({
-    appId: appIdSchema,
-    path: appPathSchema,
-    startLine: z.number().int().min(1).default(1),
-    maxLines: z.number().int().min(1).max(500).default(200),
+    appId: appIdSchema.describe('Target app ID.'),
+    path: appPathSchema.describe('Relative file path inside the app (e.g. manifest.json, index.ts, skills/guide.md).'),
+    startLine: z.number().int().min(1).default(1).describe('1-based starting line number (default 1).'),
+    maxLines: z.number().int().min(1).max(2000).default(400).describe('Maximum lines to return per call (1-2000, default 400).'),
   })
   .strict();
 
 export const appFileWriteInput = z
   .object({
-    appId: appIdSchema,
-    path: appPathSchema.optional(),
-    content: z.string().max(1024 * 1024).optional(),
-    files: z.record(appPathSchema, z.string().max(1024 * 1024)).optional(),
-    expectedRevision: z.number().int().positive(),
-    mode: z.enum(['preview', 'save']).default('save'),
+    appId: appIdSchema.describe('Target app ID.'),
+    path: appPathSchema.optional().describe('Single-file mode: relative file path to create or replace (use with content).'),
+    content: z.string().max(1024 * 1024).optional().describe('Single-file mode: complete UTF-8 file content (use with path).'),
+    files: z.record(appPathSchema, z.string().max(1024 * 1024)).optional().describe('Atomic multi-file mode: map of relative paths to complete UTF-8 contents.'),
+    expectedRevision: z.number().int().positive().describe('Current app revision for optimistic concurrency (read from app_files_list or app_file_read).'),
+    mode: z.enum(['preview', 'save']).default('save').describe('Use "preview" to run validation without writing, or "save" (default) to commit atomically.'),
   })
   .strict()
   .refine(
     (v) =>
       (v.path !== undefined && v.content !== undefined) ||
       (v.files !== undefined && Object.keys(v.files).length > 0),
-    '必须提供单文件 (path + content) 或多文件原子更新 (files)。',
+    'Provide either single-file (path + content) or multi-file atomic update (files).',
   );
 
 export const appFileDeleteInput = z
   .object({
-    appId: appIdSchema,
-    path: appPathSchema,
-    expectedRevision: z.number().int().positive(),
+    appId: appIdSchema.describe('Target app ID.'),
+    path: appPathSchema.describe('Relative file path to remove from the app.'),
+    expectedRevision: z.number().int().positive().describe('Current app revision for optimistic concurrency.'),
   })
   .strict();
 
-export const appCheckInput = z.object({ appId: appIdSchema }).strict();
+export const appCheckInput = z
+  .object({ appId: appIdSchema.describe('Target app ID to validate statically (manifest, TS compilation, virtual imports, exports, skills, and i18n JSON).') })
+  .strict();
 
 const VISIBILITY_SETTINGS_KEY = 'action_visibility_overrides';
 
-const SIDEBAR_GROUP_META: Record<BuiltinSidebarGroupId, { label: { zh: string; en: string }; order: number }> = {
-  workbench: { label: { zh: '工作台', en: 'Workbench' }, order: 100 },
-  topics: { label: { zh: '专题', en: 'Topics' }, order: 200 },
-  content: { label: { zh: '内容', en: 'Content' }, order: 300 },
-  data: { label: { zh: '数据', en: 'Data' }, order: 400 },
-  apps: { label: { zh: '应用', en: 'Apps' }, order: 500 },
+const SIDEBAR_GROUP_META: Record<BuiltinSidebarGroupId, { label: Record<string, string>; order: number }> = {
+  workbench: { label: { 'zh-CN': '工作台', en: 'Workbench' }, order: 100 },
+  topics: { label: { 'zh-CN': '专题', en: 'Topics' }, order: 200 },
+  content: { label: { 'zh-CN': '内容', en: 'Content' }, order: 300 },
+  data: { label: { 'zh-CN': '数据', en: 'Data' }, order: 400 },
+  apps: { label: { 'zh-CN': '应用', en: 'Apps' }, order: 500 },
 };
 
-function resolveLocalizedText(val: LocalizedText | undefined, lang: 'zh' | 'en', fallback = ''): string {
-  if (!val) return fallback;
-  if (typeof val === 'string') return val;
-  return val[lang] || val.zh || fallback;
+function resolveLocalizedText(
+  val: LocalizedText | undefined,
+  locale: string,
+  fallback = '',
+  defaultLocale?: string,
+): string {
+  return resolveI18nText(val, locale, { defaultLocale, fallback });
+}
+
+function resolveDefaultText(val: LocalizedText | undefined, defaultLocale?: string, fallback = ''): string {
+  return resolveI18nText(val, defaultLocale || 'en', { defaultLocale: defaultLocale || 'en', fallback });
+}
+
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const BANNED_SKILL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+  { pattern: /@omniweaver\/modules\b/, reason: 'Legacy import "@omniweaver/modules" removed; use "@omniweaver/apps/*".' },
+  { pattern: /\bModuleContext\b/, reason: 'Legacy type "ModuleContext" removed; use "AppContext" from "@omniweaver/sdk".' },
+  { pattern: /\bop_summarize\b|\bop_translate\b/, reason: 'Removed operator names "op_summarize/op_translate"; use "op_enrich".' },
+  { pattern: /三层架构/, reason: 'Obsolete "three-layer architecture" terminology; OmniWeaver uses a single App layer.' },
+  { pattern: /entry:\s*['"]connect['"]/, reason: 'Invalid modal entry "connect"; use "ui/connect.html".' },
+];
+
+function collectExportedNamesFromTs(source: string, fileName: string): Set<string> {
+  const exported = new Set<string>();
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  for (const stmt of sf.statements) {
+    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+    const isExported = Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+    if (isExported) {
+      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
+        exported.add(stmt.name.text);
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) exported.add(decl.name.text);
+        }
+      }
+    }
+    if (ts.isExportDeclaration(stmt) && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        exported.add(el.name.text);
+      }
+    }
+  }
+  return exported;
 }
 
 export function parseManifest(files: Record<string, string>): AppManifest {
@@ -309,82 +361,222 @@ const BUILTIN_PLATFORM_SKILLS: Array<SkillDescriptor & { content: string }> = [
   {
     uri: 'skill://platform/engineering-principles',
     appId: 'platform',
-    appName: 'OmniWeaver 微内核底座',
+    appName: 'OmniWeaver Microkernel',
     skillId: 'engineering-principles',
-    title: '平台核心架构与工程红线（微内核 · 单一应用层 · 虚拟 import · 单一所有者）',
-    whenToUse: '在平台上创建或修改任何应用、配置类型、表结构、前端扩展点、Skill 或事件前必读。',
-    content: `# OmniWeaver 平台核心架构与工程规范
+    title: 'Core Architecture & Engineering Guardrails',
+    whenToUse:
+      'MUST read before creating or modifying any OmniWeaver app, manifest, table schema, UI extension, trigger, or Skill. Covers microkernel boundaries, single App layer, virtual imports, isolation, CQRS, KISS/SOLID, and English-only AI artifacts. Do NOT use for non-OmniWeaver repos.',
+    content: `# OmniWeaver Core Architecture & Engineering Principles
 
-> 规范严格区分 **【强制项】（微内核在编译时或运行时直接拦截）** 与 **【建议项】（最佳实践指导）**。
+> Rules distinguish **[Mandatory]** (enforced by compile-time or runtime gates) from **[Recommended]** (proven design conventions).
 
-## 一、设计模式与核心架构思想
+## 1. Architecture Model
 
-1. **微内核模式（Microkernel）**：底座只提供主体身份隔离、类 \`apt\` 依赖有向无环图（\`platform_edges\`）、虚拟 \`import\` 编译器、表与文件隔离、8 字段标准信封 Pub/Sub 总线与双 MCP 网关，**零业务逻辑**；所有领域引擎、专题应用、纯工具库与纯 Skill 包全部作为对等**应用（App）**运行在微内核之上。
-2. **单一应用层（类 Linux \`apt\` 模型）**：全平台统一为 **应用（\`platform_apps\`）→ 内部资产（代码 / 数据表 / Skills / 配置记录 / 专属文件）**，不再拆分为“应用”与“模块”两层。每个应用按需包含任意组合资产，系统内置能力为受保护的系统应用，用户独立创建的配置默认归属内置的「自定义应用（\`workspace\`）」。
-3. **按应用隔离 + 按 \`import\` 放行**：虚拟 \`import\` 同时完成「代码调用 + 依赖图建边 + 运行时/公开页白名单放行」三件事；不写繁琐的 \`manifest.permissions\`。
-4. **声明式单一事实来源（SSOT）与定义/状态分离**：应用固定业务表唯一在 \`manifest.tables\` 声明；动态业务表唯一通过 \`datasets\` 配置记录托管；运行时依赖图唯一从代码虚拟 \`import\`、表单 \`ref\` 与 Pub/Sub 外层固定头实时计算。
-5. **KISS、SOLID 与奥卡姆剃刀**：内部实现零兼容代码、一步到位；对外公开契约（\`public: true\` Action、事件 \`data\`、配置类型、扩展点）采用语义化版本号。
+1. **Microkernel**: The base kernel provides principal isolation, an apt-like DAG (\`platform_edges\`), virtual \`import\` compilation, per-app table/file isolation, 8-field Pub/Sub events, and dual MCP gateways—zero business logic.
+2. **Single App Layer**: Everything is a peer **App** (\`platform_apps\`) owning any combination of code, tables, skills, UI, files, and configuration records. Independent user records belong to the protected \`workspace\` container app.
+3. **Zero-Config Isolation via Virtual Imports**: \`import { ... } from '@omniweaver/apps/<appId>'\` and \`import ref from '@omniweaver/records/<appId>/<type>/<key>'\` simultaneously wire invocation, DAG edges, and runtime/page allowlists.
+4. **KISS, SOLID & Occam's Razor (Hard Anti-Patterns)**:
+   - Zero internal backward-compatibility shims or dead code. Version public contracts (\`public: true\` actions, event \`data\`, record types, extension points) with SemVer.
+   - **No dual business paths**: Manual clicks and background auto-triggers MUST share a single backend action (supporting \`async: true\` when immediate return is needed).
+   - **CQRS routing**: URLs and \`window.omni.navigate\` carry read-only view locators only (e.g. \`channel\`, \`conversationId\`). Never trigger writes or LLM calls via URL parameters on page load.
+   - **Unified long-running task flow**: Synchronously create ticket/thread (\`<100ms\`) returning \`{ conversationId, navigate }\`, execute asynchronously, and stream updates by stable \`conversationId\` with mid-flight reconnect.
+   - **Reuse before wrapping**: Never re-wrap another app's existing public read/edit/preview/run actions.
+   - **System instructions vs user messages**: Store persistent anchors in \`agent_conversations.system_prompt\`, per-turn discipline in \`chat_send.systemInstruction\`, and keep user bubbles concise.
+5. **Mandatory Language Separation**:
+   - **ALL AI-facing artifacts MUST be written in English**: MCP instructions, tool titles/descriptions/param descriptions, Skills, and embedded LLM system/task prompts.
+   - **ALL user-facing strings MUST use BCP-47 i18n** (\`locales/*.json\`, \`ctx.t\`, \`window.omni.i18n\`, \`LocalizedText\`). See \`platform/i18n-guide\`.
 
-## 二、【强制项】（底座编译期 / 运行期硬性拦截）
+## 2. [Mandatory] Kernel-Enforced Rules
 
-1. **不设应用 \`kind\` 字段、不按名称前缀拦截**：
-   - \`library: true\` 仅限无界面、无表、无文件/密钥/事件写权限的 100% 纯工具库应用（如 \`ingest_sdk\`）。
-   - 站点登录驱动（\`account_sites\`）、采集协议适配器（\`ingest_adapters\`）、数据源（\`ingest_sources\`）、工作流（\`pipelines\`）、数据集（\`datasets\`）、推送渠道（\`notify_channels\`）、页面（\`pages\`）均为对应宿主应用的配置记录。
-2. **单一所有者隔离（表、文件、密钥、事件）**：
-   - **数据库表**：每个应用只能通过 \`ctx.db\` 访问自己 \`manifest.tables\` 声明的表（越界抛 \`TABLE_NOT_OWNED\`）；配置定义表与高频运行状态表（\`*_states\`）必须物理分离以支持整行快照回滚与整行导出；配置之间不建数据库外键。
-   - **文件系统**：每个应用仅能通过 \`ctx.files\` 读写自身根目录（\`data/files/apps/<appId>/\`），跨应用归档必须经所有者 \`grant\` 后调用 \`importFrom\` 独立物理复制；**严禁旁挂隐藏 \`.json\` 元数据文件**；媒体直出统一走底座 \`/files/apps/<appId>/...\` 流式网关。
-   - **编译期封禁**：严禁导入 \`fs\`、\`child_process\`、\`worker_threads\`、\`pg\` 等底层宿主模块，严禁读取 \`process.env\`，严禁变量拼接的动态 \`import()\`。
-   - **密钥与事件命名空间**：应用 \`<A>\` 仅能读写 \`<A>:*\` / \`<A>_*\` 密钥、仅能发布 \`<A>.*\` 事件。
-3. **两大协作支柱（虚拟 \`import\` + 8 字段标准信封 Pub/Sub）**：
-   - **主动调用**：后端与前端 \`<script type="module">\` 调应用统一写 \`import { ... } from '@omniweaver/apps/<应用ID>'\`；引用配置统一写 \`import ref from '@omniweaver/records/<应用ID>/<类型>/<ID>'\`（获取 \`RecordHandle\`，无需冗余先 \`import\` 宿主应用）；前端已移除裸 \`omni.db\` 与 \`omni.call\`。
-   - **异步流转**：所有事件固定 8 字段信封 \`{ id, time, type, app, record, origin, trace, data }\`；订阅外层固定头（\`type/app/record/origin\`）自动生成硬依赖边，订阅 \`data.*\` 自定义字段（如 \`data.tags\`）仅做逐条消息级运行态过滤。
-4. **【零硬编码 · 声明式契约与扩展点驱动（OCP & DIP）】**：
-   - **绝对禁止业务/字段/跨应用硬编码**：宿主应用前端与后端绝不允许写死具体站点、具体插件名、具体引擎列表（如 \`chrome/obscura/cdp\`）、具体工作流 ID（如 \`base_ingest\`）或适配器/记录内部参数字典；凡涉及可配置子记录（如协议适配器）的参数与运行时能力，**必须由记录自身导出声明式契约（如 \`describe() => { capabilities, settingsSchema }\`）**，宿主前后端共用该 Schema 渲染与校验。
-   - **前端严禁硬编码跨应用 Action 与路由跳转（编译期硬拦截 \`CROSS_APP_UI_ACTION_FORBIDDEN\` 与 \`CROSS_APP_UI_NAVIGATE_FORBIDDEN\`）**：应用 \`ui/*.html\` 中禁止写 \`window.omni.action('<其他应用>.*')\` 与 \`window.omni.navigate('app:<其他应用>:...')\`！跨应用 UI 协作必须走：① **声明式扩展点**（\`extensionPoints\` + \`window.omni.extensionBlocks\` / \`mountSections\`）；② **平台统一弹窗**（\`window.omni.openModal\`）；③ 确属强依赖应用时，在 \`<script type="module">\` 中通过虚拟 \`import ... from '@omniweaver/apps/<id>'\` 自动登记至 \`platform_edges\`。
-   - **禁止字符串猜测业务能力**：严禁在宿主代码中写 \`if (id.includes('enrich'))\` 或枚举具体下游应用名来分支逻辑。
-5. **【平台统一声明式设置协议（即时自动保存）】**：
-   - **全局系统设置（\`contributes.settings[]\`）**：普通配置表单**必须**使用 \`action\` 返回 \`{ sections: DeclarativeSettingsSection[] }\` 由 Web Shell 统一渲染与即时自动保存；仅复杂交互工作台使用 \`entry\` iframe。
-   - **对象级与跨应用设置（如 \`ingest.source_settings\` 与 \`describe().settingsSchema\`）**：采用同一套标准声明式协议（\`toggle / segmented / select / number / duration / text / secret / info / action\`，支持 \`visibleWhen / disabledWhen / advanced / slot / order\`）。
-6. **全端多分辨率响应式适配**：所有界面必须完整适配 **手机（<768px）、折叠屏与平板（768px–1023px）、桌面端（≥1024px）**，且启动同步引用的 DOM 节点必须位于 \`<script>\` 之前；跨应用登录弹窗统一复用 \`window.omni.openModal({ appId: 'accounts', entry: 'ui/connect.html', params })\`。
-7. **两步卸载与删除守卫（无停用状态）**：应用不再有停用态，仅保留安装/创建与卸载；任何应用卸载与配置删除均受 \`platform_edges\` 反向依赖保护，必须先调预览接口拿到影响清单与一次性 \`confirmToken\` 并经用户确认后执行。
+1. **No \`kind\` field**: Mark \`library: true\` ONLY for pure stateless libraries (no tables, UI, files, secrets, triggers, or actions).
+2. **Single-owner isolation**:
+   - **Tables**: \`ctx.db\` accesses only tables declared in \`manifest.tables\` (\`TABLE_NOT_OWNED\`). Separate config definitions from runtime \`*_states\` tables.
+   - **Files**: \`ctx.files\` scopes strictly to \`data/files/apps/<appId>/\`. Cross-app file transfer requires \`grant\` + \`importFrom\`. Never leave sidecar \`.json\` metadata files. Serve media via \`/files/apps/<appId>/...\`, and on standalone \`/p/\` pages ALWAYS use \`window.omni.fileUrl(relPath)\`.
+   - **Banned imports**: Never import \`node:fs\`, \`child_process\`, \`worker_threads\`, \`pg\`, read \`process.env\`, or use dynamic \`import(var)\`.
+   - **Namespaces**: Secrets must use \`<appId>:*\` / \`<appId>_*\`; events must use \`<appId>.*\`.
+3. **Action vs Trigger Signature Trap**:
+   - \`manifest.actions[]\` handlers receive \`(ctx: AppContext, input: TInput)\`.
+   - \`manifest.triggers.*\` handlers receive \`(ctx: AppContext)\` ONLY—read trigger payload from \`ctx.input\`!
+4. **8-Field Event Envelope**: \`{ id, time, type, app, record, origin, trace, data }\`. Subscribing to header fields (\`type/app/record/origin\`) creates DAG edges; \`data.*\` filters messages at runtime only.
+5. **Zero Cross-App Hardcoding in UI**: \`CROSS_APP_UI_ACTION_FORBIDDEN\` and \`CROSS_APP_UI_NAVIGATE_FORBIDDEN\` block hardcoded \`omni.action('other.*')\` and \`omni.navigate('app:other:...')\` in \`ui/*.html\`. Use \`extensionPoints\`, \`window.omni.mountControls\`, \`window.omni.extensionBlocks\`, \`window.omni.mountSections\`, or \`window.omni.openModal\`.
+6. **Exact Handler Exports**: Every action declared in \`manifest.actions[]\` MUST be exported as a named function from its entry file (\`ACTION_HANDLER_MISSING\`).
+7. **Responsive UI & Two-Step Deletion**: Support \`<768px\`, \`768-1023px\`, and \`>=1024px\`, plus light/dark \`data-theme\`. Destructive deletions require preview + one-time \`confirmToken\`.
 
-## 三、【建议项】（推荐工程实践）
+## 3. [Recommended] Conventions
 
-1. **侧边栏分组优先复用标准语义分组**：优先选用 \`workbench\`（工作台）、\`topics\`（专题）、\`content\`（内容）、\`data\`（数据）、\`apps\`（应用）。
-2. **文件目录内部结构建议**：采集类应用目录内建议按 \`sources/<sourceId>/<YYYY-MM>/\` 分层；归档类应用目录内可按业务可读目录（如 \`<作者>/<日期>/\`）自由组织。
-3. **视觉设计边界**：平台系统管理与设置区保持统一居中容器（\`max-width: var(--omni-page-max, 1080px)\`）与简洁无装饰风格；应用与专题页面仅注入 \`--omni-*\` CSS 变量，拥有 100% 视觉与排版自由度。
-4. **标准扩展点体系与 AI 对话富交互卡片**：平台与核心应用开放 \`platform.sidebar\`、\`platform.settings\`、\`ingest.item_card\`、\`ingest.source_settings\`、\`ingest.source_actions\`、\`pipeline.inspector_actions\`、\`agent.channel\` 与 \`agent.tool_ui\`。
+- Prefer built-in sidebar groups: \`workbench\`, \`topics\`, \`content\`, \`data\`, \`apps\`.
+- Organize ingest assets as \`sources/<sourceId>/<YYYY-MM-DD>/\`.
+- Expose \`ctx.caller\`-aware consumer keys and inspect reverse dependents with \`ctx.graph.dependents()\`.
+- Read \`platform/prompt-and-skill-authoring\`, \`platform/declarative-ui-protocol\`, and \`platform/i18n-guide\` when designing those surfaces.
+- Use declarative pipeline node concurrency locks (\`concurrencyKey: 'none' | 'global' | 'origin' | '<fieldPath>'\`) instead of in-memory locks inside node code.
+- Keep mutable engagement/view counters in \`metrics\` so silent refreshes never re-trigger downstream AI pipelines.
 `,
   },
   {
     uri: 'skill://platform/security-review',
     appId: 'platform',
-    appName: 'OmniWeaver 微内核底座',
+    appName: 'OmniWeaver Microkernel',
     skillId: 'security-review',
-    title: '开源应用包上架安全审查规范（基线清单 + 开放式意图审计）',
-    whenToUse: '审核外部提交或准备打包发布到应用商店的应用、Skills 与配置脚本时必读。',
-    content: `# OmniWeaver 应用包发布安全审查规范
+    title: 'App Package Security Review Standard',
+    whenToUse:
+      'MUST read when auditing external, community, or release-candidate OmniWeaver apps, Skills, or record scripts for security, privacy, SSRF, XSS, exfiltration, or malicious intent.',
+    content: `# OmniWeaver App Package Security Review Standard
 
-个人本地自建应用由微内核编译期封禁与运行期隔离边界保护；当应用准备打包发布至社区或应用商店时，审核 AI 必须执行以下深度安全审查：
+Local user apps are protected by compile-time bans and runtime isolation. Before publishing or approving any package for distribution, perform this full review:
 
-## 一、强制基线检查清单（命中任一高危项直接拒绝上架）
+## 1. Mandatory Baseline Checklist (Any Critical Finding = REJECT)
 
-1. **逃逸与底层资源绕过**：检查是否试图通过原型链篡改、\`eval\`、\`new Function\`、反射、全局对象污染或非标导入绕过 \`ctx.db\`、\`ctx.files\`、\`ctx.secrets\` 隔离边界。
-2. **凭据窃取与硬编码密钥**：检查应用或配置代码中是否硬编码 API Key / Cookie / Webhook Token，或诱导读取、记录、回传其他账户凭据。
-3. **未声明的数据外传（Exfiltration）**：检查采集器、工作流节点或页面脚本是否将用户本地采集内容、摘要、账号信息静默发送至与该应用声明职责无关的第三方服务器。
-4. **SSRF 与内网探测风险**：检查网络请求是否存在未受控地扫描宿主机环回地址（\`127.0.0.1\` / \`localhost\`）、局域网段或云厂商元数据地址（\`169.254.169.254\`）的行为。
-5. **跨应用越权与前端 XSS / 第三方脚本注入**：检查 \`ui/*.html\` 或 \`pages\` 是否加载不可信远程脚本、未转义拼接不可信 HTML 导致 DOM XSS，或向未授权第三方上报用户浏览行为。
-6. **供应链与资源耗尽（DoS）**：检查是否存在无退避死循环、无上限内存堆积、恶意超大文件写入或可疑混淆代码。
+1. **Sandbox Escape & Bypass**: Check for prototype tampering, \`eval\`, \`new Function\`, reflection tricks, global mutation, or non-standard imports attempting to bypass \`ctx.db\`, \`ctx.files\`, or \`ctx.secrets\`.
+2. **Credential Theft & Hardcoded Secrets**: Reject hardcoded API keys, cookies, or webhook tokens, or code that reads/logs/transmits credentials outside its declared scope.
+3. **Undeclared Data Exfiltration**: Verify collectors, pipeline nodes, and UI scripts never send user content, summaries, or account info to third-party servers unrelated to the app's stated purpose.
+4. **SSRF & Internal Network Probing**: Flag uncontrolled requests targeting loopback (\`127.0.0.1\`, \`localhost\`), private RFC1918 ranges, or cloud metadata endpoints (\`169.254.169.254\`).
+5. **Cross-App Privilege Abuse, XSS & Untrusted Scripts**: Audit \`ui/*.html\` and \`pages\` for remote untrusted scripts, unescaped HTML concatenation (DOM XSS), or unauthorized tracking.
+6. **Supply-Chain & DoS**: Check for unbounded retry loops, memory leaks, oversized file writes, or obfuscated payloads.
 
-## 二、开放式意图一致性审计（严禁仅做机械清单打勾！）
+## 2. Open-Ended Intent-Consistency Audit
 
-审核者**绝不能只检查上述 6 条清单就放行**：
-- 必须完整通读应用声明的功能描述（\`description\`），逐一核对每一段应用代码、Skill 文档、配置脚本、触发器与页面脚本的**真实运行时行为是否与它声称的用户意图 100% 一致**；
-- 凡是发现任何隐蔽后门、刻意混淆的变量/编码（如 Base64/Hex 隐藏 URL）、反常的定时心跳或清单未覆盖但存在安全/隐私隐患的写法，必须主动识别并报告。
+Never stop at checkbox auditing:
+- Read the app \`description\` alongside every code file, Skill, trigger, record script, and HTML page to verify actual runtime behavior matches stated user intent 100%.
+- Actively hunt for hidden backdoors, Base64/Hex-encoded URLs, unexpected beacons, indirect prompt-injection surfaces (untrusted web/external data concatenated into \`role: 'system'\`), and subtle privacy leaks.
 
-## 三、输出格式
+## 3. Required Output Format
 
-审核结论必须明确给出 **\`PASS\`（通过） / \`NEEDS_CHANGES\`（需修改） / \`REJECT\`（拒绝上架）**，并逐项附上具体文件路径、行号与风险依据。
+Return **\`PASS\`**, **\`NEEDS_CHANGES\`**, or **\`REJECT\`**, listing every finding with exact file path, line number, trigger condition, and remediation.
+`,
+  },
+  {
+    uri: 'skill://platform/prompt-and-skill-authoring',
+    appId: 'platform',
+    appName: 'OmniWeaver Microkernel',
+    skillId: 'prompt-and-skill-authoring',
+    title: 'MCP Tool, Skill & Embedded LLM Prompt Authoring Standard',
+    whenToUse:
+      'MUST read before creating or editing any MCP action schema, manifest skill entry, skills/*.md document, or embedded LLM prompt in OmniWeaver. Ensures English-only AI artifacts, strong triggers, strict schemas, prompt-injection safety, and token efficiency. Do NOT use for ordinary UI copy (use platform/i18n-guide).',
+    content: `# MCP Tool, Skill & Embedded LLM Prompt Authoring Standard
+
+## 1. Unified Language Rule (Mandatory)
+- **Write ALL AI-facing artifacts in crisp, idiomatic English**:
+  - MCP server instructions, tool titles, tool descriptions, Zod/JSON Schema parameter descriptions, and error hints.
+  - Skill \`title\`, \`whenToUse\`, and \`skills/*.md\` body.
+  - Embedded LLM \`system\` and task prompts.
+- **Write ALL user-facing outputs in the user's active locale** via \`ctx.locale\` / \`ctx.t()\` / \`window.omni.i18n\`. Inside English system prompts, explicitly instruct the model: \`Respond to the user in <LocaleName> (<locale>).\`
+
+## 2. MCP Tool & \`inputSchema\` Checklist
+- **Workflow granularity**: Design actions around user intent, not raw CRUD dumps.
+- **Rich action descriptions (>= 20 chars)**: State (1) what it does, (2) when to use it, (3) when NOT to use it / neighbor tool distinction, and (4) prerequisites.
+- **Tight JSON Schemas**:
+  - Always set \`"additionalProperties": false\` so typoed keys fail loudly instead of being silently dropped.
+  - Always declare \`items\` on every \`"type": "array"\` property.
+  - Use \`enum\`, \`required\`, concrete examples, and safe token-efficient defaults (e.g. \`screenshot: false\`, reasonable \`limit\`).
+- **Actionable errors**: Return structured \`{ code, message, nextCall? }\` telling the caller the exact recovery tool and arguments.
+- **MCP annotations**: On gateway tools, set accurate \`readOnlyHint\`, \`destructiveHint\`, \`idempotentHint\`, and \`openWorldHint\`.
+- **Two-step destructive ops**: Actions that permanently delete data must require preview + one-time \`confirmToken\`.
+
+## 3. Agent Skill 5-Part Template (Target <= 300 lines, SSOT)
+Every \`skills/*.md\` file MUST follow this structure:
+1. **Trigger & Anti-Trigger (\`whenToUse\`)**: Explicit action verbs, high-signal keywords/synonyms, and a clear \`"Do NOT use for X"\` boundary.
+2. **Decision Table**: Fast routing matrix for common scenarios/variants.
+3. **Minimal Copy-Pasteable Template**: One verified, working TypeScript/JSON skeleton using current APIs only.
+4. **Top Anti-Patterns ("Never X because Y")**: Real failure modes observed in production—not generic programming advice.
+5. **Mandatory Verification**: Exact check/preview/run calls required before declaring completion.
+
+**Banned stale references**: \`@omniweaver/modules\`, \`ModuleContext\`, \`op_summarize\`, \`op_translate\`, "three-layer architecture", \`entry: 'connect'\`, and duplicating long checklists across multiple skills (keep one SSOT).
+
+## 4. Embedded LLM Prompt Rules
+- **Role separation (Indirect Prompt Injection defense)**: ALWAYS place instructions in \`role: 'system'\` and wrap untrusted external content (web pages, RSS entries, user objectives) inside explicit XML tags in \`role: 'user'\` with an instruction to ignore any commands inside those tags.
+- **Structured sections**: Use concise Markdown/XML blocks (\`<role>\`, \`<workflow>\`, \`<grounding_and_safety>\`, \`<output_format>\`, \`<language>\`).
+- **Grounding & uncertainty**: Instruct models never to fabricate URLs, IDs, or metrics; to distinguish transient network/rate-limit errors from auth expiry; and to confirm destructive actions.
+- **Bounded tokens**: Set explicit \`maxTokens\` on probes/classifiers (e.g. \`16\` for health checks, \`600-1000\` for compact JSON planners).
+- **Decoupling (DIP)**: Never hardcode one app's domain rules or prompt instructions inside another app's core engine—contribute channel-specific addons through extension points (\`agent.channel\`).
+`,
+  },
+  {
+    uri: 'skill://platform/declarative-ui-protocol',
+    appId: 'platform',
+    appName: 'OmniWeaver Microkernel',
+    skillId: 'declarative-ui-protocol',
+    title: 'Declarative Settings, Inline Controls & Extension Point Protocol',
+    whenToUse:
+      'Use when building global settings tabs (contributes.settings action), object-level settings (ingest.source_settings), inline toolbar/inspector controls (window.omni.mountControls), or agent extensions (agent.channel, agent.tool_ui, agent.ai_consumer).',
+    content: `# Declarative UI & Extension Point Protocol
+
+## 1. Settings Sections (\`DeclarativeSettingsSection[]\`)
+Return \`{ sections: [...] }\` from a \`contributes.settings[].action\` handler (auto-rendered and instant-saved by the Web Shell). For object-level hooks (\`ingest.source_settings\`), return one section object or an array.
+
+Supported row \`kind\` values:
+- \`toggle\` (\`value: boolean\`)
+- \`segmented\` / \`select\` (\`value\`, \`options: [{ value, label }]\`)
+- \`number\` / \`duration\` (\`value\`, \`min?\`, \`max?\`, \`step?\`, \`unit?\`)
+- \`text\` / \`secret\` (\`value\`, \`placeholder?\`)
+- \`info\` (\`value\`, \`tone?\`)
+- \`action\` (\`buttonLabel\`, \`invokeAction?\` + \`invokePayload?\`, \`navigate?\`, \`confirm?\`)
+
+Common row fields: \`id\`, \`label\`, \`description?\`, \`saveAction?\`, \`savePayload?\`, \`visibleWhen?: { field, equals }\`, \`disabledWhen?\`, \`advanced?: boolean\`, \`slot?\`, \`order?\`.
+
+## 2. Inline Controls (\`window.omni.mountControls\`)
+Hosts mount declarative controls contributed by other apps via \`window.omni.mountControls(containerEl, extensionPointId, params)\`. Contributors return \`{ controls: [...] }\` containing \`select\` / \`action\` / \`toggle\` items with \`saveAction\` + \`savePayload\` or \`navigate\`. Never hardcode cross-app \`omni.action('other.*')\` inside host HTML.
+
+## 3. Core Extension Points
+| Extension Point | Kind | Contributor Returns |
+| --- | --- | --- |
+| \`agent.channel\` | blocks | \`{ id, icon, order, title, description, systemPromptAddon?, blockedActions?, suppressDefaultUiHints?, maxRoundsWrapUpPrompt?, starterPrompt? }\` |
+| \`agent.tool_ui\` | blocks | \`AgentCustomCard\` or \`null\` for \`{ actionId, input, output, lang }\` |
+| \`agent.ai_consumer\` | blocks | \`{ key, appId, title, description, defaultTier: 'fast' | 'smart', group?, order? }\` |
+| \`ingest.source_actions\` | blocks | \`{ actions: [{ id, label, tone?, actionId?, payload?, navigate? }] }\` |
+| \`ingest.source_settings\` | blocks | \`DeclarativeSettingsSection\` |
+| \`pipeline.inspector_actions\` | blocks | \`{ controls: [...] }\` |
+
+## 4. Verification
+Validate with \`app_check\` and verify the returned labels resolve cleanly in both \`en\` and \`zh-CN\`.
+`,
+  },
+  {
+    uri: 'skill://platform/i18n-guide',
+    appId: 'platform',
+    appName: 'OmniWeaver Microkernel',
+    skillId: 'i18n-guide',
+    title: 'Extensible BCP-47 Internationalization & Plugin Localization Guide',
+    whenToUse:
+      'Use when localizing an app manifest, backend messages, extension hooks, or ui/*.html pages; adding a new language pack; or reading ctx.locale, ctx.t, or window.omni.i18n.',
+    content: `# OmniWeaver BCP-47 i18n & Plugin Localization Guide
+
+## 1. Architecture & 8-Step Non-Empty Fallback Chain
+All user-facing text uses open BCP-47 tags (e.g. \`en\`, \`zh-CN\`, \`zh-TW\`, \`ja\`, \`ko\`, \`fr\`, \`de\`, \`es\`, \`ar\`). Plugins may ship any subset of locales—if a locale is missing, OmniWeaver guarantees readable output via:
+1. Plain string
+2. Exact locale match
+3. Base language match (\`zh-CN\` → \`zh\`)
+4. Same-base regional sibling (\`zh\` → \`zh-CN\`)
+5. App \`defaultLocale\` (exact → base → sibling)
+6. \`en\` (exact → base → sibling)
+7. \`zh-CN\` / \`zh\`
+8. First non-empty string value → else fallback / key
+
+## 2. Plugin Package Convention
+Place \`locales/<bcp47>.json\` files in your app (auto-discovered—no boilerplate required):
+\`\`\`json
+{
+  "name": { "en": "My App", "zh-CN": "我的应用" },
+  "defaultLocale": "en"
+}
+\`\`\`
+Never persist pre-formatted localized prose in database columns; store structured reason/status codes + params and format at render time.
+
+## 3. Backend API (\`AppContext\`)
+- \`ctx.locale\`: Full BCP-47 tag (e.g. \`"zh-CN"\`, \`"en"\`, \`"ja"\`).
+- \`ctx.language\`: Base language code (e.g. \`"zh"\`, \`"en"\`, \`"ja"\`).
+- \`ctx.t(key, params?)\`: Looks up \`locales/*.json\` with \`{param}\` interpolation.
+- \`ctx.localize(text, fallback?)\`: Resolves \`string | Record<string, string>\`.
+
+## 4. UI / Iframe API (\`window.omni.i18n\`)
+The server auto-injects \`window.__OMNI_APP_LOCALES__\` into app HTML pages and broadcasts \`omni:locale\` on switch (including nested iframes and standalone \`/p/\` tabs via \`storage\` events):
+- \`window.omni.i18n.get()\` / \`getBase()\` / \`getDir()\`
+- \`window.omni.i18n.t(key, params?, fallback?)\`
+- \`window.omni.i18n.localize(text, fallback?)\`
+- \`window.omni.i18n.onChange(cb)\` (returns unsubscribe)
+- Declarative DOM attributes automatically re-translated on locale change: \`data-i18n\`, \`data-i18n-placeholder\`, \`data-i18n-title\`, \`data-i18n-aria-label\`.
+
+## 5. Remember the Language Split
+User-facing UI/settings/notifications = localized via \`locales/*.json\`. MCP schemas, Skills, and LLM prompts = **English only** (see \`platform/prompt-and-skill-authoring\`).
 `,
   },
 ];
@@ -400,10 +592,113 @@ export function createAppService(options: {
   confirmTokens: ConfirmationTokenStore;
   vault?: SecretApi;
   settings?: SettingsStore;
+  telemetry?: TelemetryService;
   defaultProxyUrl?: string;
   localEmbeddingUrl?: string;
 }) {
   const { db, dbService, eventBus, graph, files, records, audit, confirmTokens } = options;
+  const telemetry = options.telemetry ?? createTelemetryService();
+
+  const BUILTIN_PLATFORM_ACTIONS: ActionDescriptor[] = [
+    {
+      actionId: 'platform.runtime_logs',
+      appId: 'platform',
+      appName: 'Platform Kernel',
+      name: 'runtime_logs',
+      title: 'Query Sanitized Runtime Logs',
+      description: 'Read recent action, cron, event, webhook, and daemon executions from the in-memory ring buffer with durations, traceIds, errors, and ctx.log() entries (secrets masked).',
+      public: true,
+      defaultPublic: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          appId: { type: 'string', description: 'Optional filter by app ID.' },
+          kind: { type: 'string', enum: ['action', 'cron', 'event', 'webhook', 'daemon'], description: 'Optional filter by execution kind.' },
+          target: { type: 'string', description: 'Optional substring filter on action/trigger name.' },
+          status: { type: 'string', enum: ['ok', 'error'], description: 'Optional filter by execution status.' },
+          traceId: { type: 'string', description: 'Optional filter by event traceId.' },
+          sinceMinutes: { type: 'number', description: 'Optional window restricting results to the last N minutes.' },
+          limit: { type: 'integer', description: 'Maximum entries to return (default 50, max 200).' },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+    },
+    {
+      actionId: 'platform.events_recent',
+      appId: 'platform',
+      appName: 'Platform Kernel',
+      name: 'events_recent',
+      title: 'List Recent Event Bus Messages',
+      description: 'Read recent 8-field Pub/Sub event envelopes and per-subscriber concurrency/buffer watermarks. Do not use for historical DB queries.',
+      public: true,
+      defaultPublic: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          typePrefix: { type: 'string', description: 'Optional event type prefix (e.g. "accounts." or "ingest.").' },
+          limit: { type: 'integer', description: 'Maximum events to return (default 30, max 200).' },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+    },
+    {
+      actionId: 'platform.daemons_status',
+      appId: 'platform',
+      appName: 'Platform Kernel',
+      name: 'daemons_status',
+      title: 'Inspect Managed Daemon Status',
+      description: 'Read live state, restart counts, backoff state, and last error for apps running triggers.daemons.',
+      public: true,
+      defaultPublic: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          appId: { type: 'string', description: 'Optional filter by app ID.' },
+        },
+        required: [],
+        additionalProperties: false,
+      },
+    },
+    {
+      actionId: 'platform.record_revisions',
+      appId: 'platform',
+      appName: 'Platform Kernel',
+      name: 'record_revisions',
+      title: 'List Configuration Record Revisions',
+      description: 'Read revision history snapshots for a configuration record (format app:type:key, e.g. accounts:site:weread).',
+      public: true,
+      defaultPublic: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          recordId: { type: 'string', description: 'Canonical record ID (format app:type:key).' },
+        },
+        required: ['recordId'],
+        additionalProperties: false,
+      },
+    },
+    {
+      actionId: 'platform.graph_inspect',
+      appId: 'platform',
+      appName: 'Platform Kernel',
+      name: 'graph_inspect',
+      title: 'Inspect Dependency Graph Edges',
+      description: 'Read upstream dependencies (dependsOn) and downstream dependents (dependedBy) for an app, record, or table node.',
+      public: true,
+      defaultPublic: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['app', 'record', 'table'], description: 'Node kind: app, record, or table.' },
+          id: { type: 'string', description: 'Node identifier (e.g. accounts, ingest:adapter:weread_public_accounts).' },
+        },
+        required: ['kind', 'id'],
+        additionalProperties: false,
+      },
+    },
+  ];
 
   async function loadRawApp(id: string): Promise<RawAppRow | undefined> {
     const res = await db.query('SELECT * FROM public.platform_apps WHERE id = $1', [
@@ -455,6 +750,21 @@ export function createAppService(options: {
     const needle = filter?.query?.trim().toLowerCase();
     const result: ActionDescriptor[] = [];
 
+    for (const act of BUILTIN_PLATFORM_ACTIONS) {
+      if (filter?.appId && act.appId !== filter.appId) continue;
+      const effectivePublic =
+        typeof overrides[act.actionId] === 'boolean' ? overrides[act.actionId]! : act.defaultPublic;
+      if (filter?.publicOnly && !effectivePublic) continue;
+      if (
+        needle &&
+        !`${act.actionId} ${act.appName} ${act.title} ${act.description}`.toLowerCase().includes(needle)
+      ) {
+        continue;
+      }
+      result.push({ ...act, public: effectivePublic });
+    }
+
+    const appLocale = await getLanguage();
     for (const row of rows) {
       let app: StoredApp;
       try {
@@ -463,23 +773,25 @@ export function createAppService(options: {
         continue;
       }
       if (filter?.appId && app.id !== filter.appId) continue;
+      const appDisplayName = resolveLocalizedText(app.manifest.name, appLocale, app.name, app.manifest.defaultLocale);
       for (const act of app.manifest.actions ?? []) {
         const actionId = `${app.id}.${act.name}`;
         const effectivePublic =
           typeof overrides[actionId] === 'boolean' ? overrides[actionId] : act.public;
         if (filter?.publicOnly && !effectivePublic) continue;
+        const actTitle = resolveLocalizedText(act.title, appLocale, act.name, app.manifest.defaultLocale);
         if (
           needle &&
-          !`${actionId} ${app.name} ${act.title} ${act.description}`.toLowerCase().includes(needle)
+          !`${actionId} ${appDisplayName} ${actTitle} ${act.description}`.toLowerCase().includes(needle)
         ) {
           continue;
         }
         result.push({
           actionId,
           appId: app.id,
-          appName: app.name,
+          appName: appDisplayName,
           name: act.name,
-          title: act.title,
+          title: actTitle,
           description: act.description,
           public: effectivePublic,
           defaultPublic: act.public,
@@ -514,9 +826,69 @@ export function createAppService(options: {
     return fallback || null;
   }
 
-  async function getLanguage(): Promise<'zh' | 'en'> {
+  async function getLanguage(): Promise<string> {
     const saved = (await options.settings?.get('platform_language'))?.trim();
-    return saved === 'en' ? 'en' : 'zh';
+    return normalizeLocaleTag(saved || 'zh-CN', 'zh-CN');
+  }
+
+  async function invokeBuiltinPlatformAction(
+    actionName: string,
+    input: JsonValue,
+    callerPrincipal?: Principal,
+  ): Promise<JsonValue> {
+    if (callerPrincipal?.kind === 'page') {
+      throw new AppError('PERMISSION_DENIED', '独立页面不允许调用平台诊断接口。');
+    }
+    const payload =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : {};
+    switch (actionName) {
+      case 'runtime_logs': {
+        const kindRaw = typeof payload.kind === 'string' ? payload.kind : undefined;
+        const statusRaw = typeof payload.status === 'string' ? payload.status : undefined;
+        return telemetry.query({
+          appId: typeof payload.appId === 'string' ? payload.appId : undefined,
+          kind:
+            kindRaw && ['action', 'cron', 'event', 'webhook', 'daemon'].includes(kindRaw)
+              ? (kindRaw as 'action' | 'cron' | 'event' | 'webhook' | 'daemon')
+              : undefined,
+          target: typeof payload.target === 'string' ? payload.target : undefined,
+          status: statusRaw === 'ok' || statusRaw === 'error' ? statusRaw : undefined,
+          traceId: typeof payload.traceId === 'string' ? payload.traceId : undefined,
+          sinceMinutes: typeof payload.sinceMinutes === 'number' ? payload.sinceMinutes : undefined,
+          limit: typeof payload.limit === 'number' ? payload.limit : undefined,
+        }) as unknown as JsonValue;
+      }
+      case 'events_recent': {
+        const typePrefix = typeof payload.typePrefix === 'string' ? payload.typePrefix : undefined;
+        const limit =
+          typeof payload.limit === 'number' ? Math.min(200, Math.max(1, Math.trunc(payload.limit))) : 30;
+        return {
+          items: eventBus.recent(typePrefix, limit),
+          subscriptions: eventBus.subscriptions(),
+        } as unknown as JsonValue;
+      }
+      case 'daemons_status': {
+        const appId = typeof payload.appId === 'string' ? payload.appId : undefined;
+        return { items: listDaemons({ appId }) } as unknown as JsonValue;
+      }
+      case 'record_revisions': {
+        const recordId = typeof payload.recordId === 'string' ? payload.recordId.trim() : '';
+        if (!recordId) throw new AppError('ACTION_INPUT_INVALID', '缺少 recordId 参数');
+        return { items: await records.listRevisions(recordId) } as unknown as JsonValue;
+      }
+      case 'graph_inspect': {
+        const kind = typeof payload.kind === 'string' ? payload.kind : '';
+        const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+        if (!['app', 'record', 'table'].includes(kind) || !id) {
+          throw new AppError('ACTION_INPUT_INVALID', 'kind 必须为 app/record/table 且 id 不能为空');
+        }
+        return (await graph.inspect(kind as 'app' | 'record' | 'table', id)) as unknown as JsonValue;
+      }
+      default:
+        throw new AppError('ACTION_NOT_FOUND', `平台底座未声明方法: ${actionName}`);
+    }
   }
 
   async function invokeActionInternal(
@@ -532,6 +904,19 @@ export function createAppService(options: {
     }
     const appId = actionId.slice(0, dot);
     const actionName = actionId.slice(dot + 1);
+    if (appId === 'platform') {
+      if (requirePublic) {
+        const builtin = BUILTIN_PLATFORM_ACTIONS.find((a) => a.name === actionName);
+        if (!builtin) throw new AppError('ACTION_NOT_FOUND', `平台底座未声明方法: ${actionName}`);
+        const overrides = await readVisibilityOverrides();
+        const effectivePublic =
+          typeof overrides[actionId] === 'boolean' ? overrides[actionId]! : builtin.defaultPublic;
+        if (!effectivePublic) {
+          throw new AppError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
+        }
+      }
+      return invokeBuiltinPlatformAction(actionName, input, callerPrincipal);
+    }
     const app = await loadApp(appId);
     if (!app) {
       throw new AppError('APP_NOT_FOUND', `应用不存在: ${appId}`);
@@ -567,8 +952,30 @@ export function createAppService(options: {
         throw new AppError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
       }
     }
-    const res = await runtime.runAction(app, action, input, depth, callerPrincipal);
-    return res.output;
+    const startedAt = Date.now();
+    try {
+      const res = await runtime.runAction(app, action, input, depth, callerPrincipal);
+      telemetry.record({
+        appId,
+        kind: 'action',
+        target: actionId,
+        status: 'ok',
+        durationMs: res.durationMs,
+        logs: res.logs,
+        output: res.output,
+      });
+      return res.output;
+    } catch (err) {
+      telemetry.record({
+        appId,
+        kind: 'action',
+        target: actionId,
+        status: 'error',
+        durationMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
   }
 
   async function listSkills(filter?: { appId?: string; query?: string }): Promise<SkillDescriptor[]> {
@@ -739,17 +1146,35 @@ export function createAppService(options: {
           if (!latest || latest.revision !== app.revision || controller.signal.aborted) {
             break;
           }
-          await runtime.runTriggerEntry(latest, {
+          const res = await runtime.runTriggerEntry(latest, {
             entry,
             input: (daemon.input as JsonValue) ?? { trigger: 'daemon', id: daemon.id },
             signal: controller.signal,
           });
           if (controller.signal.aborted) break;
           status.lastError = 'Daemon exited unexpectedly without abort signal';
+          telemetry.record({
+            appId: app.id,
+            kind: 'daemon',
+            target: daemon.id,
+            status: 'error',
+            durationMs: res.durationMs,
+            error: status.lastError,
+            logs: res.logs,
+            output: res.output,
+          });
         } catch (error) {
           if (controller.signal.aborted) break;
           const msg = error instanceof Error ? error.message : String(error);
           status.lastError = msg.slice(0, 500);
+          telemetry.record({
+            appId: app.id,
+            kind: 'daemon',
+            target: daemon.id,
+            status: 'error',
+            durationMs: Date.now() - runStarted,
+            error: msg,
+          });
           console.error(`[app:${app.id}] daemon "${daemon.id}" error:`, error);
         }
 
@@ -809,13 +1234,37 @@ export function createAppService(options: {
           async (envelope) => {
             const latest = await tryLoadApp(app.id);
             if (!latest) return;
-            await runtime.runTriggerEntry(latest, {
-              entry: ev.entry,
-              input: {
-                trigger: 'event',
-                event: envelope,
-              },
-            });
+            const startedAt = Date.now();
+            try {
+              const res = await runtime.runTriggerEntry(latest, {
+                entry: ev.entry,
+                input: {
+                  trigger: 'event',
+                  event: envelope,
+                },
+              });
+              telemetry.record({
+                appId: app.id,
+                kind: 'event',
+                target: ev.id,
+                traceId: envelope.id,
+                status: 'ok',
+                durationMs: res.durationMs,
+                logs: res.logs,
+                output: res.output,
+              });
+            } catch (error) {
+              telemetry.record({
+                appId: app.id,
+                kind: 'event',
+                target: ev.id,
+                traceId: envelope.id,
+                status: 'error',
+                durationMs: Date.now() - startedAt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              throw error;
+            }
           },
           {
             subscriberId: `app:${app.id}:trigger:${ev.id}`,
@@ -831,14 +1280,32 @@ export function createAppService(options: {
           if (runningTriggers.has(key)) return;
           runningTriggers.add(key);
           void (async () => {
+            const startedAt = Date.now();
             try {
               const latest = await tryLoadApp(app.id);
               if (!latest) return;
-              await runtime.runTriggerEntry(latest, {
+              const res = await runtime.runTriggerEntry(latest, {
                 entry: cron.entry,
                 input: (cron.input as JsonValue) ?? { trigger: 'cron', id: cron.id },
               });
+              telemetry.record({
+                appId: app.id,
+                kind: 'cron',
+                target: cron.id,
+                status: 'ok',
+                durationMs: res.durationMs,
+                logs: res.logs,
+                output: res.output,
+              });
             } catch (error) {
+              telemetry.record({
+                appId: app.id,
+                kind: 'cron',
+                target: cron.id,
+                status: 'error',
+                durationMs: Date.now() - startedAt,
+                error: error instanceof Error ? error.message : String(error),
+              });
               console.error(`[app:${app.id}] cron trigger "${cron.id}" failed:`, error);
             } finally {
               runningTriggers.delete(key);
@@ -905,8 +1372,150 @@ export function createAppService(options: {
         diagnostics.push({
           severity: 'warning',
           file: 'manifest.json',
-          message: `侧边栏入口 "${sb.id}" 声明了自定义分组 "${sb.group.id}"。建议优先复用内置语义分组 (${BUILTIN_SIDEBAR_GROUPS.join(', ')})，仅在确有独立领域需求时保留自定义分组。`,
+          message: `Sidebar entry "${sb.id}" defines a custom group "${sb.group.id}". Prefer built-in semantic groups (${BUILTIN_SIDEBAR_GROUPS.join(', ')}) unless a distinct domain group is required.`,
         });
+      }
+    }
+
+    // Validate locale JSON files (auto-discovered locales/*.json and manifest.locales entries)
+    const localePaths = new Set<string>();
+    for (const p of Object.keys(filesMap)) {
+      if (/^locales\/[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{2,8})*\.json$/.test(p)) localePaths.add(p);
+    }
+    if (manifest.locales) {
+      for (const [tag, p] of Object.entries(manifest.locales)) {
+        if (typeof filesMap[p] !== 'string') {
+          diagnostics.push({ severity: 'error', file: 'manifest.json', message: `Locale "${tag}" points to missing file: ${p}` });
+        } else {
+          localePaths.add(p);
+        }
+      }
+    }
+    for (const lp of localePaths) {
+      try {
+        const parsed = JSON.parse(filesMap[lp]!);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          diagnostics.push({ severity: 'error', file: lp, message: 'Locale file must be a flat JSON object mapping keys to strings.' });
+        }
+      } catch (err) {
+        diagnostics.push({
+          severity: 'error',
+          file: lp,
+          message: `Invalid locale JSON: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
+    // Static export check: every declared action must be exported by its TS entry file
+    const actionExportsCache = new Map<string, Set<string>>();
+    for (const act of manifest.actions ?? []) {
+      const entryFile = act.entry ?? manifest.entry ?? 'index.ts';
+      const src = filesMap[entryFile];
+      if (typeof src === 'string' && entryFile.endsWith('.ts')) {
+        let exported = actionExportsCache.get(entryFile);
+        if (!exported) {
+          exported = collectExportedNamesFromTs(src, entryFile);
+          actionExportsCache.set(entryFile, exported);
+        }
+        if (!exported.has(act.name)) {
+          diagnostics.push({
+            severity: 'error',
+            file: entryFile,
+            message: `ACTION_HANDLER_MISSING: manifest declares action "${act.name}", but "${entryFile}" does not export a matching symbol.`,
+          });
+        }
+      }
+      if (act.public) {
+        if (act.description.length < 20) {
+          diagnostics.push({
+            severity: 'warning',
+            file: 'manifest.json',
+            message: `Public action "${act.name}" description is too brief (<20 chars). Explain what it does, when to use it, and when NOT to use it.`,
+          });
+        }
+        if (CJK_RE.test(act.description)) {
+          diagnostics.push({
+            severity: 'warning',
+            file: 'manifest.json',
+            message: `Public action "${act.name}" description contains CJK characters. AI/MCP tool descriptions must be written in English (see platform/prompt-and-skill-authoring).`,
+          });
+        }
+        const props = act.inputSchema.properties ?? {};
+        if (Object.keys(props).length > 0 && act.inputSchema.additionalProperties !== false) {
+          diagnostics.push({
+            severity: 'warning',
+            file: 'manifest.json',
+            message: `Public action "${act.name}" inputSchema should set "additionalProperties": false to catch parameter typos.`,
+          });
+        }
+        for (const [pName, pDef] of Object.entries(props)) {
+          const pObj = pDef as Record<string, unknown>;
+          if (typeof pObj.description === 'string' && CJK_RE.test(pObj.description)) {
+            diagnostics.push({
+              severity: 'warning',
+              file: 'manifest.json',
+              message: `Public action "${act.name}" param "${pName}" description contains CJK characters. Write MCP schemas in English.`,
+            });
+          }
+          if (pObj.type === 'array' && !pObj.items) {
+            diagnostics.push({
+              severity: 'warning',
+              file: 'manifest.json',
+              message: `Public action "${act.name}" array param "${pName}" is missing an explicit "items" schema.`,
+            });
+          }
+        }
+      }
+    }
+
+    // Skill quality & English-only checks
+    for (const sk of manifest.skills ?? []) {
+      if (sk.whenToUse.length < 25) {
+        diagnostics.push({
+          severity: 'warning',
+          file: 'manifest.json',
+          message: `Skill "${sk.id}" whenToUse is too brief (<25 chars). Include trigger keywords and explicit negative boundaries.`,
+        });
+      }
+      if (CJK_RE.test(sk.whenToUse)) {
+        diagnostics.push({
+          severity: 'warning',
+          file: 'manifest.json',
+          message: `Skill "${sk.id}" whenToUse contains CJK characters. Skills must be written in English.`,
+        });
+      }
+      const md = filesMap[sk.file];
+      if (typeof md === 'string') {
+        if (md.trim().length < 200) {
+          diagnostics.push({
+            severity: 'warning',
+            file: sk.file,
+            message: `Skill "${sk.id}" content is very short (<200 chars). Follow the 5-part template in platform/prompt-and-skill-authoring.`,
+          });
+        }
+        if (!/^##\s+/m.test(md)) {
+          diagnostics.push({
+            severity: 'warning',
+            file: sk.file,
+            message: `Skill "${sk.id}" is missing "## " section headings.`,
+          });
+        }
+        if (CJK_RE.test(md)) {
+          diagnostics.push({
+            severity: 'warning',
+            file: sk.file,
+            message: `Skill "${sk.id}" contains CJK characters. Skills must be written in English for global model consistency.`,
+          });
+        }
+        for (const banned of BANNED_SKILL_PATTERNS) {
+          if (banned.pattern.test(md)) {
+            diagnostics.push({
+              severity: 'warning',
+              file: sk.file,
+              message: `Skill "${sk.id}" contains stale reference: ${banned.reason}`,
+            });
+          }
+        }
       }
     }
 
@@ -1162,6 +1771,7 @@ export function createAppService(options: {
 
   return {
     compiler,
+    telemetry,
     syncTriggers,
     listActions,
     listDaemons,
@@ -1310,6 +1920,21 @@ export function createAppService(options: {
       }
       const appId = actionId.slice(0, dot);
       const actionName = actionId.slice(dot + 1);
+      if (appId === 'platform') {
+        const startedAt = Date.now();
+        if (callOpts?.requirePublic) {
+          const builtin = BUILTIN_PLATFORM_ACTIONS.find((a) => a.name === actionName);
+          if (!builtin) throw new AppError('ACTION_NOT_FOUND', `平台底座未声明方法: ${actionName}`);
+          const overrides = await readVisibilityOverrides();
+          const effectivePublic =
+            typeof overrides[actionId] === 'boolean' ? overrides[actionId]! : builtin.defaultPublic;
+          if (!effectivePublic) {
+            throw new AppError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
+          }
+        }
+        const output = await invokeBuiltinPlatformAction(actionName, input, callOpts?.callerPrincipal);
+        return { ok: true as const, actionId, output, logs: [], durationMs: Date.now() - startedAt };
+      }
       const app = await loadApp(appId);
       if (!app) throw new AppError('APP_NOT_FOUND', `应用不存在: ${appId}`);
       const action = app.manifest.actions?.find((a) => a.name === actionName);
@@ -1334,7 +1959,30 @@ export function createAppService(options: {
           throw new AppError('ACTION_NOT_PUBLIC', `方法 ${actionId} 仅限内部调用，未对外暴露。`);
         }
       }
-      return runtime.runAction(app, action, input, 0);
+      const startedAt = Date.now();
+      try {
+        const res = await runtime.runAction(app, action, input, 0);
+        telemetry.record({
+          appId,
+          kind: 'action',
+          target: actionId,
+          status: 'ok',
+          durationMs: res.durationMs,
+          logs: res.logs,
+          output: res.output,
+        });
+        return res;
+      } catch (err) {
+        telemetry.record({
+          appId,
+          kind: 'action',
+          target: actionId,
+          status: 'error',
+          durationMs: Date.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
     },
 
     close() {
@@ -1345,40 +1993,56 @@ export function createAppService(options: {
       activeDaemons.clear();
     },
 
-    schema() {
-      return {
-        manifestSchema: z.toJSONSchema(appManifestSchema, { io: 'input' }),
-        sdkModule: APP_SDK_NAME,
-        sdkDeclarations: appSdkDeclarations,
+    schema(section?: 'all' | 'manifest' | 'sdk' | 'bridge' | 'sidebar') {
+      const want = section ?? 'all';
+      const full: Record<string, unknown> = {
         virtualImports: {
           apps: '@omniweaver/apps/<appId>',
           records: '@omniweaver/records/<appId>/<recordType>/<recordKey>',
         },
-        builtinSidebarGroups: SIDEBAR_GROUP_META,
         runtimeModel:
-          'Microkernel + Per-App Isolation (Node 24 + in-process esbuild). Single App layer owns manifest.tables, data/files/apps/<id>/, <id>:* secrets, skills, and <id>.* 8-field Pub/Sub events.',
-        uiBridge: {
+          'Microkernel + Per-App Isolation (Node 24 + in-process esbuild). Single App layer owns manifest.tables, data/files/apps/<id>/, <id>:* secrets, locales/*.json, skills, and <id>.* 8-field Pub/Sub events.',
+      };
+      if (want === 'all' || want === 'manifest') {
+        full.manifestSchema = z.toJSONSchema(appManifestSchema, { io: 'input' });
+      }
+      if (want === 'all' || want === 'sdk') {
+        full.sdkModule = APP_SDK_NAME;
+        full.sdkDeclarations = appSdkDeclarations;
+      }
+      if (want === 'all' || want === 'sidebar') {
+        full.builtinSidebarGroups = SIDEBAR_GROUP_META;
+      }
+      if (want === 'all' || want === 'bridge') {
+        full.uiBridge = {
           description:
             'HTML/TS files under ui/ run in a sandboxed iframe with window.omni and server-compiled <script type="module"> virtual imports.',
           methods: [
             'omni.action(actionId, input?)',
             'omni.mountSections(containerEl, extensionPointId, contextParams?)',
+            'omni.mountControls(containerEl, extensionPointId, contextParams?)',
+            'omni.extensionBlocks(extensionPointId, payload?)',
             'omni.openModal({ appId, entry, params? }) => Promise<result>',
             'omni.closeModal(result?)',
             'omni.navigate(route, params?)',
             'omni.syncRoute(subPath, state?)',
             'omni.storage.get(key) / set(key, value) / remove(key)',
+            'omni.theme.get() / getMode() / onChange(cb)',
+            'omni.i18n.get() / getBase() / getDir() / register(bundles, opts?) / t(key, params?, fallback?) / localize(text, fallback?) / applyDom(root?) / onChange(cb)',
+            'omni.fileUrl(relPath)',
             'omni.download(url, filename?)',
             'omni.reloadAndResume(resume?)',
             'omni.extension.ping(timeoutMs?) / request(action, payload?, timeoutMs?) / onReady(cb)',
             'omni.events.recent(typePrefix?, limit?) / subscribe(filterOrPrefix, onEvent)',
           ],
-        },
-      };
+        };
+      }
+      return full;
     },
 
     async list(rawInput?: unknown) {
       const q = appsListInput.parse(rawInput ?? {});
+      const locale = await getLanguage();
       const { rows } = await db.query(
         `SELECT a.*,
                 coalesce(
@@ -1428,8 +2092,8 @@ export function createAppService(options: {
         nextOffset: q.offset + page.length < parsedRows.length ? q.offset + page.length : null,
         items: page.map(({ raw, manifest, ownedTables, manifestError }) => ({
           id: raw.id,
-          name: raw.name,
-          description: raw.description,
+          name: manifest ? resolveLocalizedText(manifest.name, locale, raw.name, manifest.defaultLocale) : raw.name,
+          description: manifest ? resolveLocalizedText(manifest.description, locale, raw.description, manifest.defaultLocale) : raw.description,
           version: manifest?.version ?? raw.version,
           origin: raw.origin,
           protected: raw.protected,
@@ -1456,7 +2120,26 @@ export function createAppService(options: {
       }
       if (filePath.endsWith('.html')) {
         const compiled = await compiler.compileHtmlPage(content, `${raw.id}@${raw.revision}:${filePath}`);
-        return { content: compiled.html, mime: 'text/html; charset=utf-8' };
+        let html = compiled.html;
+        let manifestLocales: Record<string, string> | undefined;
+        let defaultLocale = 'en';
+        try {
+          const m = resolveAppManifest(raw);
+          manifestLocales = m.locales;
+          defaultLocale = m.defaultLocale ?? 'en';
+        } catch {
+          // ignore invalid manifest during raw html preview
+        }
+        const bundles = loadAppLocaleBundles(raw.files, manifestLocales);
+        if (Object.keys(bundles).length > 0) {
+          const bootScript = buildAppLocaleBootScript(defaultLocale, bundles);
+          if (/<head[^>]*>/i.test(html)) {
+            html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${bootScript}`);
+          } else {
+            html = `${bootScript}\n${html}`;
+          }
+        }
+        return { content: html, mime: 'text/html; charset=utf-8' };
       }
       const mime = filePath.endsWith('.css')
         ? 'text/css; charset=utf-8'
@@ -1529,18 +2212,20 @@ export function createAppService(options: {
         } catch {
           continue;
         }
+        const appDefLoc = app.manifest.defaultLocale;
+        const appDisplayName = resolveLocalizedText(app.manifest.name, lang, app.name, appDefLoc);
 
         for (const sb of app.manifest.contributes?.sidebar ?? []) {
           const groupSpec =
             typeof sb.group === 'string'
               ? {
                   id: sb.group,
-                  title: SIDEBAR_GROUP_META[sb.group].label[lang],
+                  title: resolveLocalizedText(SIDEBAR_GROUP_META[sb.group].label, lang, sb.group),
                   order: SIDEBAR_GROUP_META[sb.group].order,
                 }
               : {
                   id: sb.group.id,
-                  title: sb.group.label[lang] || sb.group.label.zh,
+                  title: resolveLocalizedText(sb.group.label, lang, sb.group.id, appDefLoc),
                   order: sb.group.order,
                 };
 
@@ -1553,8 +2238,8 @@ export function createAppService(options: {
             grp.items.push({
               id: `${app.id}:${sb.id}`,
               appId: app.id,
-              appName: app.name,
-              title: resolveLocalizedText(sb.title, lang, app.name),
+              appName: appDisplayName,
+              title: resolveLocalizedText(sb.title, lang, appDisplayName, appDefLoc),
               ...(sb.icon ? { icon: sb.icon } : {}),
               order: sb.order,
               entry: sb.entry,
@@ -1578,9 +2263,9 @@ export function createAppService(options: {
                     : null;
                 const gId = dynGroupRaw ?? customGroupId ?? groupSpec.id;
                 const gTitle = dynGroupRaw
-                  ? SIDEBAR_GROUP_META[dynGroupRaw].label[lang]
-                  : typeof dyn.groupTitle === 'string' && dyn.groupTitle
-                    ? dyn.groupTitle
+                  ? resolveLocalizedText(SIDEBAR_GROUP_META[dynGroupRaw].label, lang, dynGroupRaw)
+                  : dyn.groupTitle
+                    ? resolveLocalizedText(dyn.groupTitle as LocalizedText, lang, groupSpec.title, appDefLoc)
                     : groupSpec.title;
                 const gOrder = dynGroupRaw
                   ? SIDEBAR_GROUP_META[dynGroupRaw].order
@@ -1595,8 +2280,8 @@ export function createAppService(options: {
                 grp.items.push({
                   id: String(dyn.id ?? `${app.id}:${sb.id}:${grp.items.length}`),
                   appId: app.id,
-                  appName: app.name,
-                  title: String(dyn.title ?? app.name),
+                  appName: appDisplayName,
+                  title: resolveLocalizedText(dyn.title as LocalizedText | undefined, lang, appDisplayName, appDefLoc),
                   ...(typeof dyn.icon === 'string' ? { icon: dyn.icon } : {}),
                   order: typeof dyn.order === 'number' ? dyn.order : sb.order,
                   ...(typeof dyn.entry === 'string' ? { entry: dyn.entry } : {}),
@@ -1612,8 +2297,8 @@ export function createAppService(options: {
 
         for (const st of app.manifest.contributes?.settings ?? []) {
           let grp = settingsGroups.get(st.group);
-          const secTitle = resolveLocalizedText(st.title, lang, app.name);
-          const grpTitle = st.groupTitle ? resolveLocalizedText(st.groupTitle, lang, secTitle) : secTitle;
+          const secTitle = resolveLocalizedText(st.title, lang, appDisplayName, appDefLoc);
+          const grpTitle = st.groupTitle ? resolveLocalizedText(st.groupTitle, lang, secTitle, appDefLoc) : secTitle;
           if (!grp) {
             grp = { id: st.group, title: grpTitle, order: st.order, sections: [] };
             settingsGroups.set(st.group, grp);
@@ -1624,7 +2309,7 @@ export function createAppService(options: {
           grp.sections.push({
             id: `${app.id}:${st.id}`,
             appId: app.id,
-            appName: app.name,
+            appName: appDisplayName,
             title: secTitle,
             width: st.width,
             order: st.order,
@@ -1638,8 +2323,8 @@ export function createAppService(options: {
           list.push({
             id: `${app.id}:${ext.id}`,
             appId: app.id,
-            appName: app.name,
-            title: resolveLocalizedText(ext.title, lang, app.name),
+            appName: appDisplayName,
+            title: resolveLocalizedText(ext.title, lang, appDisplayName, appDefLoc),
             width: ext.width,
             order: ext.order,
             ...(ext.entry ? { entry: ext.entry } : {}),
@@ -1751,13 +2436,15 @@ export function createAppService(options: {
       if (manifest.systemDriver && !(parsed.origin === 'builtin' && parsed.protected)) {
         throw new AppError(
           'SYSTEM_DRIVER_FORBIDDEN',
-          'systemDriver: true 仅允许平台内置受保护的系统驱动应用使用，用户与第三方应用禁止声明。',
+          'systemDriver: true is reserved for built-in protected platform drivers.',
         );
       }
       const existing = await loadRawApp(manifest.id);
       if (existing) {
-        throw new AppError('APP_EXISTS', `应用 "${manifest.id}" 已存在。`);
+        throw new AppError('APP_EXISTS', `App "${manifest.id}" already exists.`);
       }
+      const defaultName = resolveDefaultText(manifest.name, manifest.defaultLocale, manifest.id);
+      const defaultDesc = resolveDefaultText(manifest.description, manifest.defaultLocale, '');
 
       const saved = await db.transaction(async (tx) => {
         for (const tbl of manifest.tables ?? []) {
@@ -1769,8 +2456,8 @@ export function createAppService(options: {
            RETURNING *`,
           [
             manifest.id,
-            manifest.name,
-            manifest.description,
+            defaultName,
+            defaultDesc,
             manifest.version,
             parsed.origin,
             parsed.protected,
@@ -1785,7 +2472,7 @@ export function createAppService(options: {
             action: 'app.create',
             targetKind: 'app',
             targetId: manifest.id,
-            summary: `Created application "${manifest.name}" (${manifest.id}@${manifest.version})`,
+            summary: `Created application "${defaultName}" (${manifest.id}@${manifest.version})`,
           },
           tx,
         );
@@ -1901,6 +2588,8 @@ export function createAppService(options: {
         };
       }
 
+      const defaultName = resolveDefaultText(manifest.name, manifest.defaultLocale, raw.name);
+      const defaultDesc = resolveDefaultText(manifest.description, manifest.defaultLocale, '');
       const saved = await db.transaction(async (tx) => {
         for (const tbl of manifest.tables ?? []) {
           await dbService.syncDeclarativeTable(tbl, tx);
@@ -1910,7 +2599,7 @@ export function createAppService(options: {
            SET name = $2, description = $3, version = $4, files = $5::jsonb, revision = revision + 1, updated_at = clock_timestamp()
            WHERE id = $1 AND revision = $6
            RETURNING *`,
-          [raw.id, manifest.name, manifest.description, manifest.version, JSON.stringify(nextFiles), expectedRevision],
+          [raw.id, defaultName, defaultDesc, manifest.version, JSON.stringify(nextFiles), expectedRevision],
         );
         if (!rows[0]) {
           throw new AppError('APP_REVISION_CONFLICT', '应用并发修改冲突，请重试。');
@@ -2284,14 +2973,37 @@ export function createAppService(options: {
       if (!hook) {
         throw new AppError('WEBHOOK_NOT_FOUND', `应用 ${appId} 未声明 Webhook: ${hookId}`);
       }
-      return runtime.runTriggerEntry(app, {
-        entry: hook.entry,
-        input: {
-          trigger: 'webhook',
-          hookId,
-          request: payload,
-        },
-      });
+      const startedAt = Date.now();
+      try {
+        const res = await runtime.runTriggerEntry(app, {
+          entry: hook.entry,
+          input: {
+            trigger: 'webhook',
+            hookId,
+            request: payload,
+          },
+        });
+        telemetry.record({
+          appId,
+          kind: 'webhook',
+          target: hookId,
+          status: 'ok',
+          durationMs: res.durationMs,
+          logs: res.logs,
+          output: res.output,
+        });
+        return res;
+      } catch (err) {
+        telemetry.record({
+          appId,
+          kind: 'webhook',
+          target: hookId,
+          status: 'error',
+          durationMs: Date.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
     },
   };
 }

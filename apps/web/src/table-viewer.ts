@@ -1,5 +1,6 @@
 import type { ApiClient } from './bridge';
 import type { AppDetail } from './apps-view';
+import { t } from './locale';
 
 type TableColumn = {
   name: string;
@@ -99,7 +100,7 @@ function formatRowLabel(row: Record<string, unknown>, primaryKey: string[], rowI
       return joined.length > 48 ? joined.slice(0, 48) + '…' : joined;
     }
   }
-  return `第 ${rowIndex + 1} 行`;
+  return t('table.rowIndex', { n: rowIndex + 1 });
 }
 
 export type TableViewerDeps = {
@@ -123,7 +124,6 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
   let pageSize = 50;
   let searchQuery = '';
   let data: TableBrowseResponse | null = null;
-  let appDetail: AppDetail | null = null;
   let selectedIndex = -1;
   let focusField: string | null = null;
   let colWidths: number[] = [];
@@ -136,7 +136,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
     <div class="tv-shell">
       <div class="tv-toolbar">
         <div class="tv-toolbar-left">
-          <button type="button" class="btn tv-back-btn" id="tv-back">← 返回</button>
+          <button type="button" class="btn tv-back-btn" id="tv-back">${esc(t('table.back'))}</button>
           <div class="tv-crumb" id="tv-crumb">
             <span class="tv-crumb-app" id="tv-crumb-app">${esc(appId)}</span>
             <span class="tv-crumb-sep">/</span>
@@ -145,20 +145,20 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
           <select class="input tv-table-select" id="tv-table-select" hidden aria-label="切换同应用下的其他数据表"></select>
         </div>
         <div class="tv-toolbar-right">
-          <input type="search" class="input tv-search" id="tv-search" placeholder="搜索当前表记录..." autocomplete="off" />
-          <button type="button" class="btn" id="tv-refresh">刷新</button>
+          <input type="search" class="input tv-search" id="tv-search" placeholder="${esc(t('table.searchPlaceholder'))}" autocomplete="off" />
+          <button type="button" class="btn" id="tv-refresh">${esc(t('common.refresh'))}</button>
         </div>
       </div>
       <div class="tv-subbar" id="tv-subbar" hidden></div>
       <div class="tv-workspace" id="tv-workspace">
         <div class="tv-grid-wrap" id="tv-grid-wrap">
-          <div class="tv-state-msg">正在加载数据...</div>
+          <div class="tv-state-msg">${esc(t('common.loading'))}</div>
         </div>
         <div class="tv-split-resizer" id="tv-split-resizer" hidden></div>
         <aside class="tv-inspector" id="tv-inspector" hidden></aside>
       </div>
       <div class="tv-footer" id="tv-footer">
-        <div class="tv-footer-left" id="tv-footer-info">加载中...</div>
+        <div class="tv-footer-left" id="tv-footer-info">${esc(t('common.loading'))}</div>
         <div class="tv-footer-right">
           <label class="tv-pagesize-label">每页
             <select class="input tv-pagesize" id="tv-pagesize">
@@ -169,9 +169,9 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
             条
           </label>
           <div class="tv-pager">
-            <button type="button" class="btn" id="tv-prev" disabled>上一页</button>
+            <button type="button" class="btn" id="tv-prev" disabled>${esc(t('common.prev'))}</button>
             <span class="tv-page-num" id="tv-page-num">1 / 1</span>
-            <button type="button" class="btn" id="tv-next" disabled>下一页</button>
+            <button type="button" class="btn" id="tv-next" disabled>${esc(t('common.next'))}</button>
           </div>
         </div>
       </div>
@@ -194,7 +194,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
   const nextBtn = container.querySelector<HTMLButtonElement>('#tv-next')!;
   const pageNumEl = container.querySelector<HTMLSpanElement>('#tv-page-num')!;
 
-  async function copyText(text: string, label = '已复制到剪贴板') {
+  async function copyText(text: string, label = t('common.copied')) {
     try {
       await navigator.clipboard.writeText(text);
       showToast(label);
@@ -224,9 +224,9 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
             </div>
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
-            <button type="button" class="btn" id="cm-wrap">${wrapped ? '取消换行' : '自动换行'}</button>
-            <button type="button" class="btn" id="cm-copy">复制</button>
-            <button type="button" class="icon-close-btn" id="cm-close" aria-label="关闭">✕</button>
+            <button type="button" class="btn" id="cm-wrap">${wrapped ? t('table.unwrap') : t('table.wrap')}</button>
+            <button type="button" class="btn" id="cm-copy">${esc(t('common.copy'))}</button>
+            <button type="button" class="icon-close-btn" id="cm-close" aria-label="${esc(t('common.close'))}">✕</button>
           </div>
         </div>
         <pre class="tv-code-pre expanded ${wrapped ? 'wrap' : ''}">${esc(content)}</pre>
@@ -308,9 +308,9 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
                     ${lineCount > 1 ? `<span class="tv-line-count">${lineCount} 行</span>` : ''}
                   </div>
                   <div class="tv-code-tools">
-                    <button type="button" class="tv-mini-btn" data-toggle-wrap="${esc(col.name)}">${wrapped ? '单行' : '换行'}</button>
-                    <button type="button" class="tv-mini-btn" data-expand-field="${esc(col.name)}">放大</button>
-                    <button type="button" class="tv-mini-btn" data-copy-field="${esc(col.name)}">复制</button>
+                    <button type="button" class="tv-mini-btn" data-toggle-wrap="${esc(col.name)}">${wrapped ? t('table.unwrap') : t('table.wrap')}</button>
+                    <button type="button" class="tv-mini-btn" data-expand-field="${esc(col.name)}">${esc(t('table.expand'))}</button>
+                    <button type="button" class="tv-mini-btn" data-copy-field="${esc(col.name)}">${esc(t('common.copy'))}</button>
                   </div>
                 </div>
                 <pre class="tv-code-pre ${wrapped ? 'wrap' : ''}">${esc(fullText)}</pre>
@@ -332,8 +332,8 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
         <div class="tv-insp-actions">
           <button type="button" class="tv-mini-btn" id="insp-prev" ${selectedIndex <= 0 ? 'disabled' : ''} title="上一行 (↑)">↑</button>
           <button type="button" class="tv-mini-btn" id="insp-next" ${selectedIndex >= data.rows.length - 1 ? 'disabled' : ''} title="下一行 (↓)">↓</button>
-          <button type="button" class="tv-mini-btn" id="insp-copy-row">复制JSON</button>
-          <button type="button" class="icon-close-btn" id="insp-close" aria-label="关闭详情">✕</button>
+          <button type="button" class="tv-mini-btn" id="insp-copy-row">${esc(t('table.copyJson'))}</button>
+          <button type="button" class="icon-close-btn" id="insp-close" aria-label="${esc(t('common.close'))}">✕</button>
         </div>
       </div>
       <div class="tv-insp-body" id="tv-insp-body">
@@ -432,7 +432,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
     nextBtn.disabled = page >= totalPages;
 
     if (data.rows.length === 0) {
-      gridWrap.innerHTML = `<div class="tv-state-msg">${searchQuery.trim() ? '没有找到匹配的记录。' : '当前数据表暂无记录。'}</div>`;
+      gridWrap.innerHTML = `<div class="tv-state-msg">${esc(t('table.empty'))}</div>`;
       closeInspector();
       return;
     }
@@ -481,7 +481,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
   }
 
   async function loadRows() {
-    gridWrap.innerHTML = '<div class="tv-state-msg">正在加载数据...</div>';
+    gridWrap.innerHTML = `<div class="tv-state-msg">${esc(t('common.loading'))}</div>`;
     try {
       const qs = new URLSearchParams({
         page: String(page),
@@ -507,7 +507,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
     } catch (err) {
       if (destroyed) return;
       const msg = err instanceof Error ? err.message : String(err);
-      gridWrap.innerHTML = `<div class="tv-state-msg err">加载失败：${esc(msg)}</div>`;
+      gridWrap.innerHTML = `<div class="tv-state-msg err">${esc(t('common.loadFailed'))}${esc(msg)}</div>`;
       showToast(msg, true);
     }
   }
@@ -593,7 +593,6 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
   const loadAppContext = api<AppDetail>(`/apps/${encodeURIComponent(appId)}/detail`)
     .then((detail) => {
       if (destroyed) return;
-      appDetail = detail;
       crumbAppEl.textContent = detail.app.name;
       if (detail.tables.length > 1) {
         tableSelect.innerHTML = detail.tables
@@ -622,6 +621,5 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
     if (searchTimer) window.clearTimeout(searchTimer);
     window.removeEventListener('keydown', onKeyDown);
     dialogBody.classList.remove('code-modal');
-    if (appDetail) appDetail = null;
   };
 }

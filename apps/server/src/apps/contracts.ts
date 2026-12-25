@@ -1,5 +1,8 @@
 import { z } from 'zod';
 import { declarativeTableSchema, pgIdentifier } from '../db/service.ts';
+import { BCP47_RE, type LocalizedText } from './i18n.ts';
+
+export type { LocalizedText };
 
 export type JsonValue =
   | null
@@ -11,9 +14,14 @@ export type JsonValue =
 
 export const appIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 
+export const bcp47Schema = z
+  .string()
+  .trim()
+  .regex(BCP47_RE, 'Locale tag must follow BCP-47 format (e.g. en, zh-CN, ja, fr-FR).');
+
 export const semverSchema = z
   .string()
-  .regex(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/, '版本号必须符合语义化版本格式（如 1.0.0）');
+  .regex(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/, 'Version must follow SemVer (e.g. 1.0.0).');
 
 export const appPathSchema = z
   .string()
@@ -23,16 +31,18 @@ export const appPathSchema = z
   .refine((p) => !p.startsWith('/') && !p.includes('..'), 'Invalid file path.');
 
 export const localizedTextSchema = z.union([
-  z.string().trim().min(1).max(80),
+  z.string().trim().min(1).max(200),
   z
-    .object({
-      zh: z.string().trim().min(1).max(80),
-      en: z.string().trim().min(1).max(80),
-    })
-    .strict(),
+    .record(bcp47Schema, z.string().trim().min(1).max(200))
+    .refine((o) => Object.keys(o).length > 0, 'At least one locale entry is required.'),
 ]);
 
-export type LocalizedText = z.output<typeof localizedTextSchema>;
+export const localizedLongTextSchema = z.union([
+  z.string().trim().max(1000),
+  z
+    .record(bcp47Schema, z.string().trim().min(1).max(1000))
+    .refine((o) => Object.keys(o).length > 0, 'At least one locale entry is required.'),
+]);
 
 export const BUILTIN_SIDEBAR_GROUPS = ['workbench', 'topics', 'content', 'data', 'apps'] as const;
 export type BuiltinSidebarGroupId = (typeof BUILTIN_SIDEBAR_GROUPS)[number];
@@ -42,12 +52,7 @@ export const sidebarGroupSchema = z.union([
   z
     .object({
       id: appIdSchema,
-      label: z
-        .object({
-          zh: z.string().trim().min(1).max(40),
-          en: z.string().trim().min(1).max(40),
-        })
-        .strict(),
+      label: localizedTextSchema,
       order: z.number().int().min(1).max(999).default(500),
     })
     .strict(),
@@ -96,7 +101,7 @@ export const extensionContributionSchema = z
 export const extensionPointSchema = z
   .object({
     id: appIdSchema,
-    title: z.string().trim().min(1).max(100),
+    title: localizedTextSchema,
     description: z.string().trim().min(1).max(500),
     kind: z.enum(['section', 'blocks']),
   })
@@ -122,7 +127,7 @@ export const recordChildTableSchema = z
 export const appRecordTypeSchema = z
   .object({
     type: appIdSchema,
-    title: z.string().trim().min(1).max(100),
+    title: localizedTextSchema,
     table: pgIdentifier,
     keyColumn: pgIdentifier,
     titleColumn: pgIdentifier.optional(),
@@ -151,7 +156,7 @@ const actionPropertySchema = z
 export const appActionSchema = z
   .object({
     name: appIdSchema,
-    title: z.string().trim().min(1).max(100),
+    title: localizedTextSchema,
     description: z.string().trim().min(1).max(1000),
     entry: appPathSchema.optional(),
     public: z.boolean().default(false),
@@ -195,9 +200,11 @@ export const eventSubscriptionFilterSchema = z
 export const appManifestSchema = z
   .object({
     id: appIdSchema,
-    name: z.string().trim().min(1).max(100),
+    name: localizedTextSchema,
     version: semverSchema.default('1.0.0'),
-    description: z.string().trim().max(1000).default(''),
+    description: localizedLongTextSchema.default(''),
+    defaultLocale: bcp47Schema.optional(),
+    locales: z.record(bcp47Schema, appPathSchema).optional(),
     entry: appPathSchema.optional(),
     library: z.boolean().default(false),
     systemDriver: z.boolean().default(false),
@@ -443,15 +450,41 @@ export interface RecordSaveOptions {
   summary?: string;
 }
 
+export interface CallerIdentity {
+  kind: 'app' | 'record' | 'page';
+  id: string;
+  appId: string;
+  recordId?: string;
+  hostApp?: string;
+}
+
+export interface DependentRef {
+  fromKind: 'app' | 'record';
+  fromId: string;
+  appId: string;
+  title: string;
+  description: string;
+  hostApp?: string;
+  recordType?: string;
+  recordKey?: string;
+  targetKind: 'app' | 'record';
+  targetId: string;
+  via: string;
+}
+
 export interface AppContext {
   appId: string;
   ownerAppId: string;
+  caller?: CallerIdentity;
   input: Json;
   signal?: AbortSignal;
   log(message: string): void;
   proxyUrl: string | null;
   localEmbeddingUrl: string | null;
-  language: 'zh' | 'en';
+  language: string;
+  locale: string;
+  t(key: string, params?: Record<string, string | number | boolean>): string;
+  localize(text: string | Record<string, string> | undefined, fallback?: string): string;
   db: {
     query(sql: string, params?: Json[], limit?: number): Promise<{ rows: Array<Record<string, Json>>; rowCount: number; truncated: boolean }>;
     exec(sql: string, params?: Json[]): Promise<{ ok: boolean; table: string | null; operation: string | null; rows: Array<Record<string, Json>> }>;
@@ -512,6 +545,9 @@ export interface AppContext {
       point: string,
       payload?: Json,
     ): Promise<Array<{ contributorId: string; appId: string; blocks: Json }>>;
+  };
+  graph: {
+    dependents(options?: { includeOwnedRecords?: boolean; includeContainment?: boolean }): Promise<DependentRef[]>;
   };
   secrets: {
     get(key: string): Promise<string | null>;

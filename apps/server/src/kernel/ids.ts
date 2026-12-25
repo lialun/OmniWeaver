@@ -87,20 +87,6 @@ export type RecordHandle<
   key: TKey;
 }>;
 
-export function createRecordHandle<
-  TApp extends string = string,
-  TType extends string = string,
-  TKey extends string = string,
->(app: TApp, type: TType, key: TKey): RecordHandle<TApp, TType, TKey> {
-  return Object.freeze({
-    __omniRecord: true as const,
-    id: formatRecordId(app, type, key),
-    app,
-    type,
-    key,
-  });
-}
-
 export function isRecordHandle(value: unknown, expected?: { app?: string; type?: string }): value is RecordHandle {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Record<string, unknown>;

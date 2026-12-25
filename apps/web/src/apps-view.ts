@@ -1,4 +1,5 @@
 import type { ApiClient } from './bridge';
+import { t } from './locale';
 
 export type AppSummary = {
   id: string;
@@ -94,29 +95,20 @@ function isSystemApp(app: Pick<AppSummary, 'id' | 'origin'>): boolean {
 function getAppBadgesHtml(app: Pick<AppSummary, 'id' | 'origin'> & { library?: boolean }): string {
   const tags: string[] = [];
   if (app.id === 'workspace') {
-    tags.push('<span class="app-tag custom">自建</span>');
+    tags.push(`<span class="app-tag custom">${esc(t('apps.badge.local'))}</span>`);
   } else if (isSystemApp(app)) {
-    tags.push('<span class="app-tag system">系统应用</span>');
+    tags.push(`<span class="app-tag system">${esc(t('apps.badge.system'))}</span>`);
   }
   if (app.library) {
-    tags.push('<span class="app-tag neutral">纯库</span>');
+    tags.push(`<span class="app-tag neutral">${esc(t('apps.badge.library'))}</span>`);
   }
   return tags.join('');
 }
 
-const RECORD_TYPE_LABELS: Record<string, string> = {
-  pipeline: '流水线',
-  dataset: '数据集',
-  page: '页面',
-  source: '数据源',
-  adapter: '采集适配器',
-  site: '登录站点',
-  channel: '推送渠道',
-  mission: '发现任务',
-};
-
 function recordTypeLabel(rec: AppDetailRecord): string {
-  return RECORD_TYPE_LABELS[rec.recordType] ?? `${rec.hostApp}:${rec.recordType}`;
+  const key = `apps.rec.${rec.recordType}`;
+  const translated = t(key);
+  return translated !== key ? translated : `${rec.hostApp}:${rec.recordType}`;
 }
 
 export type AppsViewDeps = {
@@ -142,18 +134,18 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
     <div class="page">
       <div class="apps-header">
         <div>
-          <h1>应用管理</h1>
-          <p class="page-sub">以应用为单位统一管理当前已安装的能力、Skills、配置记录与数据表。</p>
+          <h1>${esc(t('apps.title'))}</h1>
+          <p class="page-sub">${esc(t('apps.subtitle'))}</p>
         </div>
         <div class="apps-header-actions">
           <input
             type="search"
             class="input apps-search"
             id="apps-search"
-            placeholder="搜索应用名称、描述、Skill 或数据表..."
+            placeholder="${esc(t('apps.searchPlaceholder'))}"
             autocomplete="off"
           />
-          <button type="button" class="btn primary" id="btn-new-app">新建应用</button>
+          <button type="button" class="btn primary" id="btn-new-app">${esc(t('apps.newApp'))}</button>
         </div>
       </div>
       <div id="apps-sections"></div>
@@ -427,10 +419,10 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
             : ''
         }
         <div class="dialog-actions">
-          <button type="button" class="btn" id="dlg-cancel">${preview.canUninstall ? '取消' : '我知道了'}</button>
+          <button type="button" class="btn" id="dlg-cancel">${preview.canUninstall ? esc(t('common.cancel')) : esc(t('common.ok'))}</button>
           ${
             preview.canUninstall && preview.confirmToken
-              ? '<button type="button" class="btn danger" id="dlg-confirm-uninstall">确认卸载</button>'
+              ? `<button type="button" class="btn danger" id="dlg-confirm-uninstall">${esc(t('apps.uninstall.confirmBtn'))}</button>`
               : ''
           }
         </div>
@@ -452,7 +444,7 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
               deleteRecordIds: selected,
             });
             closeDialog();
-            showToast(`已卸载应用「${preview.app.name}」`);
+            showToast(t('apps.uninstall.success', { name: preview.app.name }));
             await onRefreshShell();
             await renderAppsView({ ...deps, initialDetailAppId: undefined });
           } catch (err) {
@@ -470,7 +462,7 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
     dialogBody.classList.remove('wide');
     dialogBody.innerHTML = `
       <div class="detail-head" style="margin-bottom:12px;">
-        <h3 style="margin:0;">新建应用</h3>
+        <h3 style="margin:0;">${esc(t('apps.create.title'))}</h3>
         <button type="button" class="icon-close-btn" id="dlg-close-x" aria-label="关闭">✕</button>
       </div>
       <div class="dialog-field">
@@ -486,8 +478,8 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
         <input class="input" id="new-app-desc" placeholder="一句话说明该应用处理什么数据或提供什么能力" style="width:100%;" />
       </div>
       <div class="dialog-actions">
-        <button type="button" class="btn" id="dlg-cancel">取消</button>
-        <button type="button" class="btn primary" id="dlg-confirm">创建</button>
+        <button type="button" class="btn" id="dlg-cancel">${esc(t('common.cancel'))}</button>
+        <button type="button" class="btn primary" id="dlg-confirm">${esc(t('apps.create.submit'))}</button>
       </div>
     `;
     dialogBackdrop.hidden = false;
@@ -511,7 +503,7 @@ export async function renderAppsView(deps: AppsViewDeps): Promise<void> {
       try {
         await api('/apps', 'POST', { id, name, description });
         closeDialog();
-        showToast(`已创建应用「${name}」`);
+        showToast(t('apps.create.created', { name }));
         await renderAppsView({ ...deps, initialDetailAppId: undefined });
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);

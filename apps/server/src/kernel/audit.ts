@@ -5,7 +5,7 @@ import { uuidv7 } from './ids.ts';
 export type AuditEntryInput = {
   actor: string;
   action: string;
-  targetKind: 'app' | 'module' | 'record' | 'table' | 'file' | 'secret' | 'setting';
+  targetKind: 'app' | 'record' | 'table' | 'file' | 'secret' | 'setting';
   targetId: string;
   summary: string;
   detail?: Record<string, JsonValue>;

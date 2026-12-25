@@ -2,12 +2,9 @@ import { createSecretBox } from './secrets.ts';
 import type { Database, SqlSession } from './database.ts';
 
 export interface SettingsStore {
-  writeInTransaction?(session: SqlSession,key:string,value:string):Promise<void>;
   get(key: string): Promise<string | undefined>;
   /** Pass undefined/null to remove the override. */
   set(key: string, value: string | null | undefined): Promise<void>;
-  getMany?(keys: string[]): Promise<Record<string, string | undefined>>;
-  setMany?(values: Record<string, string | null>): Promise<void>;
 }
 
 export function createSettingsStore(
@@ -28,28 +25,26 @@ export function createSettingsStore(
     );
   }
   return {
-    writeInTransaction: write,
     async get(key) {
       const result = await db.query(
         'SELECT value FROM app_settings WHERE key=$1',
         [key],
       );
       if (!result.rows.length) return undefined;
-      return box.decrypt(String(result.rows[0].value));
+      const raw = result.rows[0].value;
+      const text =
+        typeof raw === 'string' && raw.startsWith('"') && raw.endsWith('"')
+          ? (() => {
+              try {
+                return String(JSON.parse(raw));
+              } catch {
+                return raw;
+              }
+            })()
+          : String(raw);
+      return box.decrypt(text);
     },
     set: (key, value) => write(db, key, value),
-    async getMany(keys) {
-      const result = await db.query(
-        'SELECT key,value FROM app_settings WHERE key=ANY($1::text[])',
-        [keys],
-      );
-      return Object.fromEntries(result.rows.map(row => [String(row.key), box.decrypt(String(row.value))]));
-    },
-    async setMany(values) {
-      await db.transaction(async (session) => {
-        for (const [key, value] of Object.entries(values)) await write(session, key, value);
-      });
-    },
   };
 }
 

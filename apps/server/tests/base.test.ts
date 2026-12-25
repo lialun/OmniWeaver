@@ -9,7 +9,7 @@ import type { Database, SqlSession } from '../src/persistence/database.ts';
 import { createSecretBox } from '../src/persistence/secrets.ts';
 import { createSettingsStore } from '../src/persistence/settings.ts';
 import { createMcpStore } from '../src/persistence/mcp-store.ts';
-import { createVault } from '../src/persistence/vault.ts';
+import { createVault, inspectSecretPayloadMeta } from '../src/persistence/vault.ts';
 import { createEventBus } from '../src/events/bus.ts';
 import { createDbService, extractSqlTables } from '../src/db/service.ts';
 import { createAuditService } from '../src/kernel/audit.ts';
@@ -17,10 +17,38 @@ import { createFileService } from '../src/kernel/files.ts';
 import { createGraphService } from '../src/kernel/graph.ts';
 import { ConfirmationTokenStore } from '../src/kernel/ids.ts';
 import { createRecordService } from '../src/kernel/records.ts';
+import { createTelemetryService } from '../src/kernel/telemetry.ts';
 import { createAppService, parseManifest } from '../src/apps/service.ts';
+import { scanHtmlDependencies, scanTypeScriptSource } from '../src/apps/compiler.ts';
 import { createDevMcpServer, SkillGate } from '../src/mcp/dev-server.ts';
 import { createAppMcpGateway } from '../src/mcp/app-gateway.ts';
 import { createApiServer } from '../src/http/server.ts';
+import { createTranslator, normalizeLocaleTag, resolveLocalizedText } from '../src/apps/i18n.ts';
+
+test('i18n 8-step non-empty fallback handles BCP-47 variants and single-locale plugins', () => {
+  assert.equal(normalizeLocaleTag('zh'), 'zh-CN');
+  assert.equal(normalizeLocaleTag('zh-TW'), 'zh-TW');
+  assert.equal(normalizeLocaleTag('en_us'), 'en-US');
+  assert.equal(resolveLocalizedText({ ja: '日本語タイトル' }, 'en'), '日本語タイトル');
+  assert.equal(resolveLocalizedText({ 'zh-CN': '中文标题', en: 'English Title' }, 'zh'), '中文标题');
+  assert.equal(resolveLocalizedText({ 'zh-CN': '中文标题', en: 'English Title' }, 'fr-FR'), 'English Title');
+  assert.equal(resolveLocalizedText({ de: 'Hallo Welt' }, 'en', { defaultLocale: 'de' }), 'Hallo Welt');
+  assert.equal(resolveLocalizedText('Plain', 'ja'), 'Plain');
+  const tJa = createTranslator({ en: { hello: 'Hello {name}' }, 'zh-CN': { hello: '你好 {name}' } }, 'ja', 'en');
+  assert.equal(tJa('hello', { name: 'Ada' }), 'Hello Ada');
+  assert.equal(tJa('missing.key'), 'missing.key');
+});
+
+test('SkillGate on business MCP gateway points to read_skill (never skills_read)', () => {
+  const gate = new SkillGate();
+  assert.throws(
+    () => gate.assertRead('app:test', ['ingest/source-authoring'], 'ingest.sources_save', { readSkillToolName: 'read_skill', supportsDbGuide: false }),
+    (err: unknown) => {
+      const e = err as { code?: string; message?: string; nextCall?: { tool?: string } };
+      return e.code === 'SKILL_REQUIRED' && Boolean(e.message?.includes('read_skill')) && !e.message?.includes('skills_read') && e.nextCall?.tool === 'read_skill';
+    },
+  );
+});
 
 async function openTestDb(): Promise<Database> {
   const pg = new PGlite();
@@ -70,6 +98,23 @@ test('extractSqlTables accurately distinguishes CTEs, SQL functions, and real ph
   assert.deepEqual(tables, ['cluster_members', 'clusters']);
 });
 
+test('compiler rejects legacy @omniweaver/modules and other unknown @omniweaver/* virtual imports', () => {
+  const tsScan = scanTypeScriptSource(
+    `import type { AppContext } from '@omniweaver/sdk';\nimport { fetchWithProxy } from '@omniweaver/modules/ingest_sdk';\nimport { query } from '@omniweaver/apps/datasets';\nimport ds from '@omniweaver/records/datasets/dataset/ai_news';\nexport default async function run(ctx: AppContext) { return { fetchWithProxy, query, ds, ctx }; }`,
+    'script.ts',
+  );
+  assert.equal(tsScan.securityViolations.length, 1);
+  assert.match(tsScan.securityViolations[0]!, /INVALID_OMNIWEAVER_IMPORT/);
+  assert.deepEqual(tsScan.appDeps, ['datasets']);
+  assert.deepEqual(tsScan.recordDeps, ['datasets:dataset:ai_news']);
+
+  const htmlScan = scanHtmlDependencies(
+    `<script type="module">import { query } from '@omniweaver/modules/datasets';</script>`,
+  );
+  assert.equal(htmlScan.securityViolations.length, 1);
+  assert.match(htmlScan.securityViolations[0]!, /INVALID_OMNIWEAVER_IMPORT/);
+});
+
 test('microkernel: unified single-tier apps, virtual imports, per-app isolation, apt DAG guards, 8-field Pub/Sub pool, /files Range streaming & /p standalone pages', async () => {
   const db = await openTestDb();
   const filesRoot = await mkdtemp(join(tmpdir(), 'omniweaver-kernel-test-'));
@@ -84,6 +129,7 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
   const confirmTokens = new ConfirmationTokenStore();
   const audit = createAuditService(db);
   const graph = createGraphService(db);
+  const telemetry = createTelemetryService({ secretValues: [apiToken, 'super-secret-cookie-val'] });
   const files = createFileService({ rootDir: filesRoot, signingSecret: apiToken });
 
   const records = createRecordService({
@@ -118,6 +164,7 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
     confirmTokens,
     vault,
     settings,
+    telemetry,
     defaultProxyUrl: 'http://127.0.0.1:7890',
   });
 
@@ -130,6 +177,7 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
     dbService,
     eventBus,
     vault,
+    telemetry,
     skillGate,
   });
   const appMcp = createAppMcpGateway({ apps, skillGate });
@@ -151,6 +199,7 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
     vault,
     settings,
     mcpStore,
+    telemetry,
   });
 
   await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
@@ -188,7 +237,48 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
 
     await callDev('skills_read', { appId: 'platform', skillId: 'engineering-principles' });
     const secReview = await callDev<{ content: string }>('skills_read', { appId: 'platform', skillId: 'security-review' });
-    assert.ok(secReview.content.includes('开放式意图一致性审计'));
+    assert.ok(secReview.content.includes('Open-Ended Intent-Consistency Audit'));
+    const promptStd = await callDev<{ content: string }>('skills_read', { appId: 'platform', skillId: 'prompt-and-skill-authoring' });
+    assert.ok(promptStd.content.includes('Unified Language Rule'));
+    const i18nStd = await callDev<{ content: string }>('skills_read', { appId: 'platform', skillId: 'i18n-guide' });
+    assert.ok(i18nStd.content.includes('8-Step Non-Empty Fallback Chain'));
+
+    // Verify db_guide gate enforces reading platform/db-guide before creating tables
+    const dbGateErr = await callDevExpectError('app_create', {
+      files: {
+        'manifest.json': JSON.stringify({
+          id: 'db_gate_probe',
+          name: 'DB Gate Probe',
+          entry: 'index.ts',
+          tables: [{ table: 'db_gate_tbl', comment: 'Test table', columns: [{ name: 'id', type: 'text', primaryKey: true, comment: 'PK' }] }],
+        }),
+        'index.ts': 'export const ok = true;\n',
+      },
+    });
+    assert.equal(dbGateErr.code, 'SKILL_REQUIRED');
+    assert.match(dbGateErr.message, /db_guide/);
+    await callDev('db_guide', {});
+
+    // Verify static ACTION_HANDLER_MISSING check catches undeclared handler exports
+    const missingExportErr = await callDevExpectError('app_create', {
+      files: {
+        'manifest.json': JSON.stringify({
+          id: 'missing_export_probe',
+          name: { en: 'Missing Export Probe', ja: 'テスト' },
+          entry: 'index.ts',
+          actions: [
+            {
+              name: 'ghost_action',
+              title: 'Ghost',
+              description: 'Action declared without matching export for testing.',
+              inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+            },
+          ],
+        }),
+        'index.ts': 'export function other() {}\n',
+      },
+    });
+    assert.match(missingExportErr.message, /ACTION_HANDLER_MISSING/);
 
     // 2. Compile-time security bans (`node:fs`, `process.env`) & stateless `library: true` rules
     const fsBanErr = await callDevExpectError('app_create', {
@@ -528,6 +618,20 @@ export async function collect(ctx: AppContext) {
     );
     assert.equal(previewLocked.canDelete, false);
     assert.ok(previewLocked.blockers.some((b) => b.fromId === 'ingest:adapter:douyin_collector'));
+
+    // Reverse dependency self-inspection (`graph.listDependentsForApp` powering `ctx.graph.dependents()`)
+    const accDependents = await graph.listDependentsForApp('accounts', { includeOwnedRecords: true });
+    assert.ok(
+      accDependents.some(
+        (d) =>
+          d.fromKind === 'record' &&
+          d.fromId === 'ingest:adapter:douyin_collector' &&
+          d.targetId === 'accounts:site:douyin-web',
+      ),
+    );
+    assert.ok(
+      accDependents.some((d) => d.fromKind === 'app' && d.fromId === 'ingest' && d.targetId === 'accounts'),
+    );
 
     await callDev('app_action_call', {
       actionId: 'ingest.save_adapter',
@@ -955,6 +1059,143 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     assert.equal(browseJson.ownerApp.id, 'ingest');
     assert.equal(browseJson.rows[0]?.adapter_id, 'douyin_collector');
     assert.ok(browseJson.rows[0]?.code.includes('douyin-web'));
+
+    // 14. Microkernel telemetry ring buffer, zero-leak secret_inspect_meta, and read-only platform.* diagnostics
+    const secretKeyName = 'accounts_diag_test';
+    const rawCookieSecret = 'FAKE_SKEY_VALUE_123456';
+    const rawRtSecret = 'FAKE_RT_VALUE_9876543210';
+    await vault.set(
+      secretKeyName,
+      JSON.stringify({
+        cookie: `wr_skey=${rawCookieSecret}; wr_rt=${rawRtSecret}`,
+        browser_cookies: [
+          {
+            name: 'wr_skey',
+            value: rawCookieSecret,
+            domain: '.weread.qq.com',
+            path: '/',
+            httpOnly: true,
+            expires: Math.floor(Date.now() / 1000) - 60,
+          },
+          {
+            name: 'wr_rt',
+            value: rawRtSecret,
+            domain: '.weread.qq.com',
+            path: '/',
+            httpOnly: true,
+            expires: Math.floor(Date.now() / 1000) + 86400 * 30,
+          },
+        ],
+      }),
+    );
+    const metaOut = await callDev<{
+      found: boolean;
+      cookies: Array<{ name: string; valueLength: number; isExpired?: boolean; httpOnly?: boolean }>;
+    }>('secret_inspect_meta', { key: secretKeyName });
+    assert.equal(metaOut.found, true);
+    assert.equal(metaOut.cookies.length, 2);
+    const metaStr = JSON.stringify(metaOut);
+    assert.equal(metaStr.includes(rawCookieSecret), false);
+    assert.equal(metaStr.includes(rawRtSecret), false);
+    assert.equal(metaOut.cookies.find((c) => c.name === 'wr_skey')?.isExpired, true);
+    assert.equal(metaOut.cookies.find((c) => c.name === 'wr_rt')?.isExpired, false);
+
+    // Emit a synthetic event/action telemetry entry and verify /api/logs, /mcp runtime_logs, and /api/mcp platform.*
+    telemetry.record({
+      appId: 'accounts',
+      kind: 'cron',
+      target: 'keepalive',
+      status: 'error',
+      durationMs: 42,
+      error: `Authorization: Bearer super-secret-jwt-token Cookie: wr_skey=${rawCookieSecret}`,
+      logs: [`wr_rt=${rawRtSecret}`, `leakCheck=${apiToken}`],
+      output: { ok: false, cookie: rawCookieSecret, error: 'expired' },
+    });
+
+    const devLogs = await callDev<{ totalBuffered: number; items: Array<{ appId: string; target: string; error: string | null; logs: string[]; outputSummary: Record<string, unknown> | null }> }>(
+      'runtime_logs',
+      { appId: 'accounts', kind: 'cron', status: 'error', limit: 10 },
+    );
+    assert.ok(devLogs.totalBuffered >= 1);
+    assert.equal(devLogs.items[0]?.target, 'keepalive');
+    const logsStr = JSON.stringify(devLogs);
+    assert.equal(logsStr.includes(rawCookieSecret), false);
+    assert.equal(logsStr.includes(rawRtSecret), false);
+    assert.equal(logsStr.includes(apiToken), false);
+    assert.equal(logsStr.includes('super-secret-jwt-token'), false);
+
+    const apiLogsResp = await fetch(`${baseUrl}/api/logs?appId=accounts&kind=cron&status=error`, {
+      headers: { authorization: `Bearer ${apiToken}` },
+    });
+    assert.equal(apiLogsResp.status, 200);
+    const apiLogsJson = (await apiLogsResp.json()) as { items: Array<{ target: string }> };
+    assert.equal(apiLogsJson.items[0]?.target, 'keepalive');
+
+    const platformDiscover = await appClient.callTool({
+      name: 'discover',
+      arguments: { appId: 'platform' },
+    });
+    const pdJson = JSON.parse((platformDiscover.content as Array<{ text: string }>)[0]!.text) as {
+      actions: Array<{ actionId: string }>;
+    };
+    const pdIds = pdJson.actions.map((a) => a.actionId);
+    for (const id of [
+      'platform.runtime_logs',
+      'platform.events_recent',
+      'platform.daemons_status',
+      'platform.record_revisions',
+      'platform.graph_inspect',
+    ]) {
+      assert.ok(pdIds.includes(id), `Expected ${id} in discover(platform)`);
+    }
+
+    const appLogsRes = await appClient.callTool({
+      name: 'invoke',
+      arguments: { actionId: 'platform.runtime_logs', input: { appId: 'accounts', limit: 5 } },
+    });
+    assert.equal(appLogsRes.isError, undefined);
+    const appLogsObj = JSON.parse((appLogsRes.content as Array<{ text: string }>)[0]!.text) as {
+      items: Array<{ target: string }>;
+    };
+    assert.ok(appLogsObj.items.some((x) => x.target === 'keepalive'));
+
+    const appEventsRes = await appClient.callTool({
+      name: 'invoke',
+      arguments: { actionId: 'platform.events_recent', input: { limit: 5 } },
+    });
+    assert.equal(appEventsRes.isError, undefined);
+
+    const appDaemonsRes = await appClient.callTool({
+      name: 'invoke',
+      arguments: { actionId: 'platform.daemons_status', input: {} },
+    });
+    assert.equal(appDaemonsRes.isError, undefined);
+
+    const appGraphRes = await appClient.callTool({
+      name: 'invoke',
+      arguments: { actionId: 'platform.graph_inspect', input: { kind: 'app', id: 'accounts' } },
+    });
+    assert.equal(appGraphRes.isError, undefined);
+
+    // Page principal MUST be denied platform.* diagnostics
+    await assert.rejects(
+      () =>
+        apps.callAction(
+          'platform.runtime_logs',
+          {},
+          {
+            requirePublic: true,
+            callerPrincipal: {
+              kind: 'page',
+              pageId: 'pages:page:test',
+              appId: 'pages',
+              allowedApps: new Set(),
+              allowedRecords: new Set(),
+            },
+          },
+        ),
+      /独立页面不允许调用平台诊断接口/,
+    );
   } finally {
     apps.close();
     await eventBus.drain(1000);
@@ -966,5 +1207,102 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     await appMcp.close();
     await db.close();
     await rm(filesRoot, { recursive: true, force: true });
+  }
+});
+
+test('telemetry ring buffer enforces capacity, filtering, and redaction; inspectSecretPayloadMeta leaks zero values', () => {
+  const secretVal = 'VERY_SECRET_RAW_TOKEN_VALUE_XYZ';
+  const tel = createTelemetryService({ maxEntries: 100, secretValues: [secretVal] });
+  for (let i = 0; i < 120; i += 1) {
+    tel.record({
+      appId: i % 2 === 0 ? 'a' : 'b',
+      kind: 'cron',
+      target: `job_${i}`,
+      status: i === 119 ? 'error' : 'ok',
+      durationMs: i,
+      error: i === 119 ? `boom ${secretVal} wr_skey=abc12345` : null,
+      logs: [`token="${secretVal}"`],
+    });
+  }
+  const all = tel.query({ limit: 200 });
+  assert.equal(all.totalBuffered, 100);
+  assert.equal(all.items.length, 100);
+  assert.equal(all.items[0]?.target, 'job_119');
+  assert.equal(JSON.stringify(all).includes(secretVal), false);
+  assert.equal(JSON.stringify(all).includes('abc12345'), false);
+
+  const meta = inspectSecretPayloadMeta(
+    JSON.stringify({ app_id: 'cli_123456', app_secret: secretVal, cookie: `sid=${secretVal}` }),
+  );
+  assert.equal(meta.format, 'json');
+  assert.equal(JSON.stringify(meta).includes(secretVal), false);
+  assert.equal(JSON.stringify(meta).includes('cli_123456'), false);
+  assert.ok(meta.fields.some((f) => f.name === 'app_secret' && f.present === true));
+  assert.ok(meta.cookies.some((c) => c.name === 'sid' && c.valueLength === secretVal.length));
+});
+
+test('dbService and business MCP gateway normalize Date values to ISO strings instead of {} or ZodError', async () => {
+  const db = await openTestDb();
+  const dbService = createDbService(db);
+  const owned = new Set(['date_items']);
+  await dbService.syncDeclarativeTable({
+    table: 'date_items',
+    comment: 'Regression table for Date normalization',
+    columns: [
+      { name: 'item_id', type: 'text', primaryKey: true, nullable: false, comment: 'Primary key' },
+      { name: 'event_at', type: 'timestamptz', nullable: false, comment: 'Event timestamp' },
+    ],
+  });
+
+  const iso = '2026-12-25T09:15:30.000Z';
+  const ins = await dbService.exec(
+    {
+      sql: `INSERT INTO date_items (item_id, event_at) VALUES ($1, $2::timestamptz) RETURNING item_id, event_at, ARRAY[event_at] AS event_dates`,
+      params: ['row-1', iso],
+    },
+    owned,
+  );
+  assert.equal(ins.rows[0]?.event_at, iso);
+  assert.deepEqual(ins.rows[0]?.event_dates, [iso]);
+
+  const queried = await dbService.query(
+    { sql: 'SELECT item_id, event_at, ARRAY[event_at] AS event_dates FROM date_items WHERE item_id = $1', params: ['row-1'], limit: 10 },
+    owned,
+  );
+  assert.equal(queried.rows[0]?.event_at, iso);
+  assert.deepEqual(queried.rows[0]?.event_dates, [iso]);
+
+  // Passing a timestamp column returned by query() straight back into exec() must pass Zod z.json() validation.
+  const upd = await dbService.exec(
+    {
+      sql: 'UPDATE date_items SET event_at = $2::timestamptz WHERE item_id = $1 RETURNING event_at',
+      params: ['row-1', queried.rows[0]?.event_at],
+    },
+    owned,
+  );
+  assert.equal(upd.rows[0]?.event_at, iso);
+
+  const browsed = await dbService.browseTable('date_items', { page: 1, pageSize: 10 });
+  assert.equal(browsed.rows[0]?.event_at, iso);
+
+  const mockApps = {
+    listActions: async () => [{ actionId: 'demo.read_date', requiresSkills: [] }],
+    callAction: async () => ({ output: { published_at: new Date(iso), nested: { arr: [new Date(iso)] } } }),
+  } as unknown as Parameters<typeof createAppMcpGateway>[0]['apps'];
+  const appMcp = createAppMcpGateway({ apps: mockApps, skillGate: new SkillGate() });
+  const appClient = new Client({ name: 'date-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await appMcp.connect(serverTransport);
+  await appClient.connect(clientTransport);
+  try {
+    const res = await appClient.callTool({ name: 'invoke', arguments: { actionId: 'demo.read_date', input: {} } });
+    const text = ((res.content as Array<{ type: string; text?: string }>)[0]?.text) ?? '';
+    const parsed = JSON.parse(text) as { published_at: unknown; nested: { arr: unknown[] } };
+    assert.equal(parsed.published_at, iso);
+    assert.deepEqual(parsed.nested.arr, [iso]);
+  } finally {
+    await appClient.close();
+    await appMcp.close();
+    await db.close();
   }
 });

@@ -1,0 +1,72 @@
+{
+  "extName": {
+    "message": "OmniWeaver Account Connect Assistant"
+  },
+  "extDesc": {
+    "message": "Securely sync your signed-in browser sessions (X, Xueqiu, Douyin, WeRead, Weibo, Reddit, etc.) to your OmniWeaver workspace in one click."
+  },
+  "actionTitle": {
+    "message": "OmniWeaver Account Connect Assistant"
+  },
+  "statusChecking": {
+    "message": "Checking…"
+  },
+  "statusOnline": {
+    "message": "Workspace Online"
+  },
+  "statusOffline": {
+    "message": "Workspace Offline"
+  },
+  "openWorkspace": {
+    "message": "Open Workspace ↗"
+  },
+  "workspaceLabel": {
+    "message": "Workspace:"
+  },
+  "editOrigin": {
+    "message": "Edit URL"
+  },
+  "saveOrigin": {
+    "message": "Save"
+  },
+  "originUpdated": {
+    "message": "Workspace URL updated"
+  },
+  "originInvalid": {
+    "message": "Enter a valid URL (e.g. http://localhost:5173)"
+  },
+  "commError": {
+    "message": "Extension communication failed"
+  },
+  "opFailed": {
+    "message": "Operation failed"
+  },
+  "missingSiteCfg": {
+    "message": "Missing loginUrl or cookieDomains configuration for target site"
+  },
+  "unknownPopupCmd": {
+    "message": "Unknown popup command: $CMD$",
+    "placeholders": {
+      "cmd": {
+        "content": "$1"
+      }
+    }
+  },
+  "unknownHelperCmd": {
+    "message": "Unknown assistant command: $CMD$",
+    "placeholders": {
+      "cmd": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgCommErr": {
+    "message": "Extension background communication error"
+  },
+  "extReloaded": {
+    "message": "Extension was updated. Please refresh this page."
+  },
+  "wsTimeout": {
+    "message": "Workspace page timed out"
+  }
+}

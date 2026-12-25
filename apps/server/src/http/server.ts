@@ -11,11 +11,19 @@ import type { FileService } from '../kernel/files.ts';
 import type { GraphService } from '../kernel/graph.ts';
 import type { Principal } from '../kernel/principal.ts';
 import type { RecordService } from '../kernel/records.ts';
+import type { ExecutionKind, TelemetryService } from '../kernel/telemetry.ts';
 import type { Vault } from '../persistence/vault.ts';
 import type { SettingsStore } from '../persistence/settings.ts';
 import type { McpStore } from '../persistence/mcp-store.ts';
 import { createAppMcpGateway } from '../mcp/app-gateway.ts';
 import { createDevMcpServer, mcpSessionStore, SkillGate } from '../mcp/dev-server.ts';
+import {
+  baseLanguageOf,
+  isValidBcp47,
+  localeDirectionOf,
+  normalizeLocaleTag,
+  PLATFORM_LOCALES,
+} from '../apps/i18n.ts';
 
 export type ServerDeps = {
   apiToken: string;
@@ -29,6 +37,7 @@ export type ServerDeps = {
   vault: Vault;
   settings: SettingsStore;
   mcpStore: McpStore;
+  telemetry?: TelemetryService;
   onError?: (error: unknown) => void;
 };
 
@@ -70,12 +79,17 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 
 const STANDALONE_PAGE_STYLE = `<style>
 :root {
+  color-scheme: light;
   --omni-bg: #f8fafc;
   --omni-surface: #ffffff;
   --omni-surface-2: #f1f5f9;
+  --omni-surface-3: #e2e8f0;
   --omni-text: #0f172a;
+  --omni-text-2: #334155;
   --omni-muted: #64748b;
   --omni-border: #e2e8f0;
+  --omni-border-soft: #eef2f6;
+  --omni-border-strong: #cbd5e1;
   --omni-accent: #2563eb;
   --omni-accent-soft: #eff6ff;
   --omni-ok: #16a34a;
@@ -84,10 +98,35 @@ const STANDALONE_PAGE_STYLE = `<style>
   --omni-warn-soft: #fef3c7;
   --omni-danger: #dc2626;
   --omni-danger-soft: #fee2e2;
+  --omni-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --omni-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
   --omni-radius: 12px;
   --omni-page-max: 1080px;
   --omni-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --omni-safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --omni-bg: #0b1120;
+  --omni-surface: #111827;
+  --omni-surface-2: #1a2335;
+  --omni-surface-3: #243044;
+  --omni-text: #f1f5f9;
+  --omni-text-2: #cbd5e1;
+  --omni-muted: #94a3b8;
+  --omni-border: rgba(148, 163, 184, 0.2);
+  --omni-border-soft: rgba(148, 163, 184, 0.12);
+  --omni-border-strong: rgba(148, 163, 184, 0.34);
+  --omni-accent: #60a5fa;
+  --omni-accent-soft: rgba(59, 130, 246, 0.18);
+  --omni-ok: #4ade80;
+  --omni-ok-soft: rgba(34, 197, 94, 0.16);
+  --omni-warn: #fbbf24;
+  --omni-warn-soft: rgba(245, 158, 11, 0.16);
+  --omni-danger: #f87171;
+  --omni-danger-soft: rgba(239, 68, 68, 0.18);
+  --omni-shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.4);
+  --omni-shadow-md: 0 10px 28px rgba(2, 6, 23, 0.55);
 }
 </style>`;
 
@@ -97,6 +136,141 @@ function buildStandalonePageBridge(appId: string, pageId: string, pageToken: str
   var APP_ID = ${JSON.stringify(appId)};
   var PAGE_ID = ${JSON.stringify(pageId)};
   var PAGE_TOKEN = ${JSON.stringify(pageToken)};
+  var THEME_KEY = 'omniweaver.theme';
+  var themeListeners = new Set();
+  function readThemeMode() {
+    try {
+      var v = localStorage.getItem(THEME_KEY);
+      if (v === 'light' || v === 'dark' || v === 'system') return v;
+    } catch (_e) {}
+    return 'system';
+  }
+  function resolveTheme(mode) {
+    if (mode === 'light' || mode === 'dark') return mode;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  var currentThemeMode = readThemeMode();
+  var currentTheme = resolveTheme(currentThemeMode);
+  function applyTheme(mode) {
+    currentThemeMode = mode;
+    currentTheme = resolveTheme(mode);
+    document.documentElement.setAttribute('data-theme', currentTheme);
+    document.documentElement.setAttribute('data-theme-mode', currentThemeMode);
+    document.documentElement.style.colorScheme = currentTheme;
+    themeListeners.forEach(function (fn) {
+      try { fn({ theme: currentTheme, mode: currentThemeMode }); } catch (_e) {}
+    });
+  }
+  applyTheme(currentThemeMode);
+  if (window.matchMedia) {
+    var mql = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mql.addEventListener) mql.addEventListener('change', function () { if (currentThemeMode === 'system') applyTheme('system'); });
+  }
+  window.addEventListener('storage', function (ev) {
+    if (ev.key === THEME_KEY) applyTheme(readThemeMode());
+    if (ev.key === LOCALE_KEY) applyLocale(readLocale());
+  });
+  var LOCALE_KEY = 'omniweaver.locale';
+  var localeListeners = new Set();
+  var appLocaleBundles = {};
+  var appDefaultLocale = 'en';
+  var syncedAppLocalesRef = null;
+  function syncAppLocaleBundles() {
+    var src = window.__OMNI_APP_LOCALES__;
+    if (!src || src === syncedAppLocalesRef) return;
+    syncedAppLocalesRef = src;
+    if (src.defaultLocale) appDefaultLocale = String(src.defaultLocale);
+    var msgs = src.messages && typeof src.messages === 'object' ? src.messages : null;
+    if (msgs) {
+      for (var loc in msgs) {
+        appLocaleBundles[loc] = Object.assign({}, msgs[loc], appLocaleBundles[loc] || {});
+      }
+    }
+  }
+  function normLocale(raw) {
+    var s = String(raw || '').trim().replace(/_/g, '-');
+    if (!s) return 'en';
+    if (s.toLowerCase() === 'zh') return 'zh-CN';
+    return s;
+  }
+  function baseOf(loc) { return normLocale(loc).split('-')[0].toLowerCase(); }
+  function dirOf(loc) {
+    var b = baseOf(loc);
+    return (b === 'ar' || b === 'he' || b === 'fa' || b === 'ur') ? 'rtl' : 'ltr';
+  }
+  function readLocale() {
+    try {
+      var v = localStorage.getItem(LOCALE_KEY);
+      if (v) return normLocale(v);
+    } catch (_e) {}
+    return normLocale(navigator.language || 'en');
+  }
+  var currentLocale = readLocale();
+  function lookupOrder(keys, loc, defLoc) {
+    var map = {};
+    for (var i = 0; i < keys.length; i++) map[keys[i].replace(/_/g, '-').toLowerCase()] = keys[i];
+    var out = [], seen = {};
+    function push(k) { if (map[k] && !seen[map[k]]) { seen[map[k]] = true; out.push(map[k]); } }
+    function fam(tag) {
+      if (!tag) return;
+      var n = String(tag).trim().replace(/_/g, '-').toLowerCase();
+      var b = n.split('-')[0];
+      push(n);
+      if (b !== n) push(b);
+      for (var lk in map) {
+        if ((lk === b || lk.indexOf(b + '-') === 0) && !seen[map[lk]]) { seen[map[lk]] = true; out.push(map[lk]); }
+      }
+    }
+    fam(loc); fam(defLoc); fam('en'); fam('zh-CN');
+    for (var j = 0; j < keys.length; j++) if (!seen[keys[j]]) { seen[keys[j]] = true; out.push(keys[j]); }
+    return out;
+  }
+  function interp(tpl, params) {
+    if (!params) return tpl;
+    return String(tpl).replace(/\{([a-zA-Z0-9_.-]+)\}/g, function (_, k) {
+      return params[k] === undefined || params[k] === null ? '' : String(params[k]);
+    });
+  }
+  function tFn(key, params, fallback) {
+    syncAppLocaleBundles();
+    var order = lookupOrder(Object.keys(appLocaleBundles), currentLocale, appDefaultLocale);
+    for (var i = 0; i < order.length; i++) {
+      var v = appLocaleBundles[order[i]] && appLocaleBundles[order[i]][key];
+      if (typeof v === 'string' && v.length > 0) return interp(v, params);
+    }
+    return interp(fallback !== undefined ? fallback : key, params);
+  }
+  function localizeFn(val, fallback) {
+    syncAppLocaleBundles();
+    if (val === undefined || val === null) return fallback || '';
+    if (typeof val === 'string') return val.trim() || fallback || '';
+    var keys = Object.keys(val);
+    var order = lookupOrder(keys, currentLocale, appDefaultLocale);
+    for (var i = 0; i < order.length; i++) {
+      var s = val[order[i]];
+      if (typeof s === 'string' && s.trim()) return s.trim();
+    }
+    return fallback || '';
+  }
+  function applyDom(root) {
+    syncAppLocaleBundles();
+    var el = root || document;
+    el.querySelectorAll('[data-i18n]').forEach(function (n) { n.textContent = tFn(n.getAttribute('data-i18n')); });
+    el.querySelectorAll('[data-i18n-placeholder]').forEach(function (n) { n.setAttribute('placeholder', tFn(n.getAttribute('data-i18n-placeholder'))); });
+    el.querySelectorAll('[data-i18n-title]').forEach(function (n) { n.setAttribute('title', tFn(n.getAttribute('data-i18n-title'))); });
+    el.querySelectorAll('[data-i18n-aria-label]').forEach(function (n) { n.setAttribute('aria-label', tFn(n.getAttribute('data-i18n-aria-label'))); });
+  }
+  function applyLocale(next) {
+    currentLocale = normLocale(next);
+    document.documentElement.lang = currentLocale;
+    document.documentElement.dir = dirOf(currentLocale);
+    applyDom(document);
+    localeListeners.forEach(function (fn) { try { fn({ locale: currentLocale, base: baseOf(currentLocale), dir: dirOf(currentLocale) }); } catch (_e) {} });
+  }
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', function () { syncAppLocaleBundles(); applyDom(document); });
+  }
+  applyLocale(currentLocale);
   async function callApi(path, method, body) {
     var resp = await fetch(path, {
       method: method || 'GET',
@@ -116,6 +290,35 @@ function buildStandalonePageBridge(appId: string, pageId: string, pageToken: str
     appId: APP_ID,
     pageId: PAGE_ID,
     slot: 'standalone',
+    theme: {
+      get: function () { return currentTheme; },
+      getMode: function () { return currentThemeMode; },
+      onChange: function (cb) {
+        themeListeners.add(cb);
+        return function () { themeListeners.delete(cb); };
+      }
+    },
+    i18n: {
+      get locale() { return currentLocale; },
+      get: function () { return currentLocale; },
+      getBase: function () { return baseOf(currentLocale); },
+      getDir: function () { return dirOf(currentLocale); },
+      register: function (bundles, opts) {
+        syncAppLocaleBundles();
+        if (bundles && typeof bundles === 'object') {
+          for (var k in bundles) appLocaleBundles[k] = Object.assign({}, appLocaleBundles[k] || {}, bundles[k]);
+        }
+        if (opts && opts.defaultLocale) appDefaultLocale = opts.defaultLocale;
+        applyDom(document);
+      },
+      t: tFn,
+      localize: localizeFn,
+      applyDom: applyDom,
+      onChange: function (cb) {
+        localeListeners.add(cb);
+        return function () { localeListeners.delete(cb); };
+      }
+    },
     action: async function (actionId, input) {
       var dot = String(actionId).indexOf('.');
       var app = actionId.slice(0, dot);
@@ -157,6 +360,7 @@ export function createApiServer(deps: ServerDeps) {
           dbService: deps.dbService,
           eventBus: deps.eventBus,
           vault: deps.vault,
+          telemetry: deps.telemetry,
           skillGate,
         }),
       {
@@ -795,29 +999,37 @@ export function createApiServer(deps: ServerDeps) {
         return;
       }
 
-      // --- Base Settings API (language, proxy, private-network) ---
+      // --- Base Settings API (locales, language, proxy) ---
+      if (path === '/api/locales' && method === 'GET') {
+        const rawLang = (await deps.settings.get('platform_language')) ?? 'zh-CN';
+        const locale = normalizeLocaleTag(rawLang, 'zh-CN');
+        sendJson(res, 200, {
+          locale,
+          language: baseLanguageOf(locale),
+          dir: localeDirectionOf(locale),
+          locales: PLATFORM_LOCALES,
+        });
+        return;
+      }
       if (path === '/api/settings' && method === 'GET') {
-        const language =
-          (await deps.settings.get('platform_language')) ??
-          (await deps.settings.get('ui_language')) ??
-          'zh';
+        const rawLang = (await deps.settings.get('platform_language')) ?? 'zh-CN';
+        const language = normalizeLocaleTag(rawLang, 'zh-CN');
         const proxy = (await deps.settings.get('proxy_url')) ?? '';
-        const rawAllowlist = await deps.settings.get('private_network_allowlist');
-        let allowlist: string[] = [];
-        try {
-          allowlist = rawAllowlist ? (JSON.parse(rawAllowlist) as string[]) : [];
-        } catch {
-          allowlist = [];
-        }
-        sendJson(res, 200, { language, proxy, privateNetworkAllowlist: allowlist });
+        sendJson(res, 200, { language, locale: language, proxy });
         return;
       }
       if (path === '/api/settings/language' && method === 'PUT') {
-        const body = (await readJsonBody(req)) as { language: string };
-        const lang = body.language === 'en' ? 'en' : 'zh';
-        await deps.settings.set('platform_language', lang);
-        deps.eventBus.publish('platform.language_changed', { language: lang }, { app: 'platform' });
-        sendJson(res, 200, { language: lang });
+        const body = (await readJsonBody(req)) as { language?: string; locale?: string };
+        const raw = String(body.locale ?? body.language ?? '').trim();
+        if (!isValidBcp47(raw)) {
+          sendJson(res, 400, { error: 'INVALID_LOCALE', message: 'Locale must be a valid BCP-47 tag (e.g. en, zh-CN, ja).' });
+          return;
+        }
+        const locale = normalizeLocaleTag(raw, 'zh-CN');
+        const base = baseLanguageOf(locale);
+        await deps.settings.set('platform_language', locale);
+        deps.eventBus.publish('platform.language_changed', { language: base, locale }, { app: 'platform' });
+        sendJson(res, 200, { language: locale, locale, base, dir: localeDirectionOf(locale) });
         return;
       }
       if (path === '/api/settings/proxy' && method === 'PUT') {
@@ -826,17 +1038,29 @@ export function createApiServer(deps: ServerDeps) {
         sendJson(res, 200, { proxy: String(body.proxyUrl ?? '').trim() });
         return;
       }
-      if (path === '/api/settings/private-network-allowlist' && method === 'PUT') {
-        const body = (await readJsonBody(req)) as { rules?: string[] };
-        const rules = Array.isArray(body.rules) ? body.rules.map(String).filter(Boolean) : [];
-        await deps.settings.set('private_network_allowlist', JSON.stringify(rules));
-        sendJson(res, 200, { privateNetworkAllowlist: rules });
-        return;
-      }
 
-      // --- MCP Clients API ---
-      if (path === '/api/mcp/clients' && method === 'GET') {
-        sendJson(res, 200, { items: await deps.mcpStore.list(100, 0) });
+      // --- Platform Runtime Execution Logs (Read-Only, Redacted Ring Buffer) ---
+      if (path === '/api/logs' && method === 'GET') {
+        const kindParam = url.searchParams.get('kind') ?? undefined;
+        const statusParam = url.searchParams.get('status') ?? undefined;
+        const sinceRaw = url.searchParams.get('sinceMinutes');
+        const limitRaw = url.searchParams.get('limit');
+        sendJson(
+          res,
+          200,
+          deps.telemetry?.query({
+            appId: url.searchParams.get('appId') ?? undefined,
+            kind:
+              kindParam && ['action', 'cron', 'event', 'webhook', 'daemon'].includes(kindParam)
+                ? (kindParam as ExecutionKind)
+                : undefined,
+            target: url.searchParams.get('target') ?? undefined,
+            status: statusParam === 'ok' || statusParam === 'error' ? statusParam : undefined,
+            traceId: url.searchParams.get('traceId') ?? undefined,
+            sinceMinutes: sinceRaw ? Number(sinceRaw) : undefined,
+            limit: limitRaw ? Number(limitRaw) : undefined,
+          }) ?? { totalBuffered: 0, items: [] },
+        );
         return;
       }
 

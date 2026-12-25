@@ -49,6 +49,7 @@
 
 ## 双向状态同步、Skill 门禁与数据表
 
-- **状态事件广播**：登录、校验、续签成功自动派发 `accounts.connection.updated`，失效自动派发 `accounts.connection.expired`，驱动 `ingest` 工作台实时刷新并自动恢复采集。
+- **状态事件广播（严格边沿触发 · 保活零外部打扰）**：例行定时续签保活、复核仍有效、被动吸收 Cookie 与修改备注均在 `accounts` 内部静默完成；仅在可用性发生真实状态跃迁时派发 `accounts.connection.available`（不可用/新登录 → `valid`）、`accounts.connection.expired`（`valid` → `expired`）、`accounts.connection.deleted`（删除连接）及纯展示变更 `accounts.connection.profile_updated`，驱动上层应用精准恢复阻塞任务而不扰动健康排期与限流冷却。
+- **通用会话租借池与单号风控托管（`acquire_session` / `report_session_outcome`）**：面向全平台任意上层应用统一提供三态账号租借（`anonymous / pool / pinned`）、LRU 均衡分配、过期单飞静默续签、多号故障转移以及跨应用共享的单账号 `429` 退避冷却与站点级 `site_config.pacing` 频率保护。
 - **强制门禁**：`accounts/driver-authoring`（`skills/driver-authoring.md`）沉淀完整规范，`accounts.register_site` 声明 `requiresSkills: ["accounts/driver-authoring"]` 强制门禁。
 - **数据表（`app_data`）**：`account_sites`（站点目录、声明式 `site_config` 策略与经 TS 静态校验的 `driver_code` 动态驱动代码）、`account_connections`（账号连接状态、身份标识与 Vault 键引用）。

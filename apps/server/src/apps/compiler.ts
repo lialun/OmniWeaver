@@ -117,6 +117,12 @@ export function scanTypeScriptSource(
       const recType = parts[1];
       const recKey = parts.slice(2).join('/');
       recordDeps.add(`${aId}:${recType}:${recKey}`);
+      return;
+    }
+    if (text.startsWith('@omniweaver/') && text !== APP_SDK_NAME) {
+      violations.push(
+        `${locPrefix(node)} [INVALID_OMNIWEAVER_IMPORT] 无效的平台虚拟导入 "${text}"（仅支持 "${APP_SDK_NAME}"、"${APP_IMPORT_PREFIX}<应用ID>" 与 "${RECORD_IMPORT_PREFIX}<应用ID>/<配置类型>/<配置ID>"）。`,
+      );
     }
   }
 

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { Database } from './database.ts';
 
 type Row = Record<string, unknown>;
@@ -28,38 +28,8 @@ const hash = (value: string) =>
   createHash('sha256').update(value).digest('hex');
 
 export function createMcpStore(db: Database) {
-  const PAIR_CODE_TTL_MS = 60_000;
-  const pairCodes = new Map<string, number>();
   return {
     hash,
-    async createPairCode() {
-      // Pairing codes live for 60 seconds and are never persisted: a restart
-      // simply invalidates outstanding codes.
-      const now = Date.now();
-      for (const [key, expiresAt] of pairCodes)
-        if (expiresAt <= now) pairCodes.delete(key);
-      const code = String(randomInt(0, 100_000_000)).padStart(8, '0');
-      const expiresAt = now + PAIR_CODE_TTL_MS;
-      pairCodes.clear();
-      pairCodes.set(hash(code), expiresAt);
-      return { code, expiresAt: new Date(expiresAt).toISOString() };
-    },
-    async redeemPairCode(code: string, name: string) {
-      const key = hash(code);
-      const expiresAt = pairCodes.get(key);
-      if (!expiresAt || expiresAt <= Date.now()) {
-        pairCodes.delete(key);
-        return undefined;
-      }
-      pairCodes.delete(key);
-      const id = randomUUID();
-      const token = randomBytes(32).toString('base64url');
-      await db.query(
-        `INSERT INTO mcp_clients(id,name,token_hash) VALUES($1,$2,$3)`,
-        [id, name, hash(token)],
-      );
-      return { clientId: id, token };
-    },
     async authenticate(token: string) {
       const row = (
         await db.query(
@@ -73,20 +43,6 @@ export function createMcpStore(db: Database) {
         [row.id],
       );
       return client(row);
-    },
-    async list(limit: number, offset: number) {
-      return (
-        await db.query(
-          `SELECT * FROM mcp_clients ORDER BY created_at DESC,id DESC LIMIT $1 OFFSET $2`,
-          [limit, offset],
-        )
-      ).rows.map(client);
-    },
-    async revoke(id: string) {
-      await db.query(
-        'UPDATE mcp_clients SET revoked_at=coalesce(revoked_at,clock_timestamp()) WHERE id=$1',
-        [id],
-      );
     },
   };
 }

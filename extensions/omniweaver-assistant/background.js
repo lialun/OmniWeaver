@@ -305,7 +305,7 @@ async function handleOpenAndWatchLogin(payload, senderTab) {
   const loginUrl = String(payload.loginUrl || '').trim();
   const cookieDomains = Array.isArray(payload.cookieDomains) ? payload.cookieDomains : [];
   if (!loginUrl || !cookieDomains.length) {
-    throw new Error('缺少目标站点 loginUrl 或 cookieDomains 配置');
+    throw new Error(((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('missingSiteCfg')) || 'Missing loginUrl or cookieDomains configuration for target site'));
   }
   const watchKey = senderTab && senderTab.id ? String(senderTab.id) : 'default';
   const prevWatcher = activeWatchers.get(watchKey);
@@ -439,7 +439,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return await handlePopupGetState();
         }
         default:
-          throw new Error('未知弹窗指令: ' + String(msg.action));
+          throw new Error(((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('unknownPopupCmd', [String(msg.action)])) || ('Unknown popup command: ' + String(msg.action))));
       }
     })()
       .then((result) => sendResponse({ ok: true, result }))
@@ -466,7 +466,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'close_watched_tab':
         return await handleCloseWatchedTab(msg.payload || {}, senderTab);
       default:
-        throw new Error('未知助手指令: ' + String(msg.action));
+        throw new Error(((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('unknownHelperCmd', [String(msg.action)])) || ('Unknown assistant command: ' + String(msg.action))));
     }
   })()
     .then((result) => sendResponse({ ok: true, result }))

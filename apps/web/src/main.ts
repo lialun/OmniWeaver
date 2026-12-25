@@ -1,5 +1,21 @@
 import './shell.css';
 import {
+  cycleThemeMode,
+  getThemeState,
+  initTheme,
+  setThemeMode,
+  subscribeTheme,
+  type ThemeMode,
+} from './theme';
+import {
+  getLocaleState,
+  initLocale,
+  REGISTERED_WEB_LOCALES,
+  setLocale,
+  subscribeLocale,
+  t,
+} from './locale';
+import {
   closeActiveHostModal,
   mountAppCanvas,
   openHostModal,
@@ -53,7 +69,7 @@ type SettingsGroup = {
 };
 
 type ContributionsResponse = {
-  language: 'zh' | 'en';
+  language: string;
   sidebarGroups: SidebarGroup[];
   settingsGroups: SettingsGroup[];
   extensions: Record<string, unknown[]>;
@@ -89,12 +105,16 @@ const esc = (v: unknown) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
   );
 
+initTheme();
+initLocale();
+
 const appEl = document.getElementById('app')!;
 appEl.innerHTML = `
   <div class="shell" id="shell">
     <header class="mobile-bar">
-      <button type="button" class="menu-btn" id="menu-btn" aria-label="打开导航">☰</button>
+      <button type="button" class="menu-btn" id="menu-btn" aria-label="${esc(t('shell.nav.menu'))}">☰</button>
       <span class="mobile-title" id="mobile-title">OmniWeaver</span>
+      <button type="button" class="menu-btn mobile-theme-btn" id="mobile-theme-btn" aria-label="${esc(t('theme.toggle'))}" title="${esc(t('theme.toggle'))}"></button>
     </header>
     <div class="sidebar-mask" id="sidebar-mask"></div>
     <aside class="sidebar" id="sidebar">
@@ -108,8 +128,13 @@ appEl.innerHTML = `
       <div class="sidebar-groups" id="sidebar-slot"></div>
       <div class="sidebar-bottom">
         <hr class="sidebar-divider" />
-        <button type="button" class="nav-btn" data-nav="apps"><span class="nav-icon">◫</span><span>应用管理</span></button>
-        <button type="button" class="nav-btn" data-nav="settings"><span class="nav-icon">⚙</span><span>系统设置</span></button>
+        <button type="button" class="nav-btn" data-nav="apps"><span class="nav-icon">◫</span><span id="nav-label-apps">${esc(t('shell.nav.apps'))}</span></button>
+        <button type="button" class="nav-btn" data-nav="settings"><span class="nav-icon">⚙</span><span id="nav-label-settings">${esc(t('shell.nav.settings'))}</span></button>
+        <div class="theme-switcher" role="radiogroup" aria-label="${esc(t('theme.aria'))}">
+          <button type="button" class="theme-seg-btn" data-theme-opt="light" role="radio" aria-checked="false" title="${esc(t('theme.light'))}">☀ ${esc(t('theme.lightShort'))}</button>
+          <button type="button" class="theme-seg-btn" data-theme-opt="system" role="radio" aria-checked="false" title="${esc(t('theme.system'))}">◐ ${esc(t('theme.systemShort'))}</button>
+          <button type="button" class="theme-seg-btn" data-theme-opt="dark" role="radio" aria-checked="false" title="${esc(t('theme.dark'))}">☾ ${esc(t('theme.darkShort'))}</button>
+        </div>
       </div>
     </aside>
     <main class="main-pane" id="main-pane"></main>
@@ -122,11 +147,68 @@ appEl.innerHTML = `
 
 const shellEl = document.getElementById('shell')!;
 const mobileTitle = document.getElementById('mobile-title')!;
+const mobileThemeBtn = document.getElementById('mobile-theme-btn') as HTMLButtonElement;
 const sidebarSlot = document.getElementById('sidebar-slot')!;
 const mainPane = document.getElementById('main-pane')!;
 const dialogBackdrop = document.getElementById('shell-dialog') as HTMLDivElement;
 const dialogBody = document.getElementById('shell-dialog-body') as HTMLDivElement;
 const toastEl = document.getElementById('shell-toast') as HTMLDivElement;
+
+function syncShellLocaleChrome() {
+  const appsLbl = document.getElementById('nav-label-apps');
+  const setLbl = document.getElementById('nav-label-settings');
+  if (appsLbl) appsLbl.textContent = t('shell.nav.apps');
+  if (setLbl) setLbl.textContent = t('shell.nav.settings');
+  const menuBtn = document.getElementById('menu-btn');
+  if (menuBtn) menuBtn.setAttribute('aria-label', t('shell.nav.menu'));
+  const lightBtn = document.querySelector<HTMLButtonElement>('[data-theme-opt="light"]');
+  const sysBtn = document.querySelector<HTMLButtonElement>('[data-theme-opt="system"]');
+  const darkBtn = document.querySelector<HTMLButtonElement>('[data-theme-opt="dark"]');
+  if (lightBtn) { lightBtn.textContent = `☀ ${t('theme.lightShort')}`; lightBtn.title = t('theme.light'); }
+  if (sysBtn) { sysBtn.textContent = `◐ ${t('theme.systemShort')}`; sysBtn.title = t('theme.system'); }
+  if (darkBtn) { darkBtn.textContent = `☾ ${t('theme.darkShort')}`; darkBtn.title = t('theme.dark'); }
+  syncThemeControls();
+}
+
+function syncThemeControls() {
+  const { mode, resolved } = getThemeState();
+  document.querySelectorAll<HTMLButtonElement>('[data-theme-opt]').forEach((btn) => {
+    const active = btn.dataset.themeOpt === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+  const modeLabel = mode === 'light' ? t('theme.light') : mode === 'dark' ? t('theme.dark') : `${t('theme.system')} (${resolved === 'dark' ? t('theme.darkShort') : t('theme.lightShort')})`;
+  mobileThemeBtn.textContent = mode === 'light' ? '☀' : mode === 'dark' ? '☾' : '◐';
+  mobileThemeBtn.title = `${t('theme.group')}: ${modeLabel}`;
+  mobileThemeBtn.setAttribute('aria-label', `${t('theme.group')}: ${modeLabel}`);
+}
+
+syncThemeControls();
+subscribeLocale(() => syncShellLocaleChrome());
+subscribeTheme(() => {
+  syncThemeControls();
+  if (activeRoute === 'settings' && activeSettingsTab === 'general') {
+    const { mode } = getThemeState();
+    const rowEl = document.querySelector<HTMLElement>('[data-row-id="theme"]');
+    if (rowEl) {
+      rowEl.querySelectorAll<HTMLButtonElement>('.oset-seg button').forEach((b) => {
+        b.classList.toggle('active', b.dataset.val === mode);
+      });
+    }
+  }
+});
+
+document.querySelectorAll<HTMLButtonElement>('[data-theme-opt]').forEach((btn) => {
+  btn.onclick = () => {
+    const opt = btn.dataset.themeOpt as ThemeMode;
+    setThemeMode(opt);
+  };
+});
+mobileThemeBtn.onclick = () => {
+  const next = cycleThemeMode();
+  const label = next.mode === 'light' ? t('theme.light') : next.mode === 'dark' ? t('theme.dark') : t('theme.system');
+  showToast(label);
+};
 
 let toastTimer: number | undefined;
 function showToast(text: string, isError = false) {
@@ -354,27 +436,33 @@ async function renderAppTablePage(appId: string, tableName: string) {
 async function renderSettingsPage() {
   clearCanvases();
   await refreshSidebarContributions();
-  const [settings, secrets] = await Promise.all([
-    api<{ language: string; proxy: string }>('/settings'),
+  const [settings, secrets, localeInfo] = await Promise.all([
+    api<{ language: string; locale?: string; proxy: string }>('/settings'),
     api<{ items: Array<{ key: string; updatedAt: string }> }>('/secrets'),
+    api<{ locale: string; locales: Array<{ code: string; nativeName: string; englishName: string; dir: string }> }>('/locales').catch(() => ({
+      locale: getLocaleState().locale,
+      locales: REGISTERED_WEB_LOCALES.map((p) => ({ code: p.code, nativeName: p.nativeName, englishName: p.englishName, dir: p.dir })),
+    })),
   ]);
+  const activeLocale = settings.locale || settings.language || localeInfo.locale || getLocaleState().locale;
+  if (activeLocale && activeLocale !== getLocaleState().locale) setLocale(activeLocale);
 
   const allTabs = [
-    { key: 'general', title: '常规与网络' },
-    { key: 'vault', title: '凭据保险箱' },
+    { key: 'general', title: t('shell.settings.generalTab') },
+    { key: 'vault', title: t('shell.settings.vaultTab') },
     ...contributions.settingsGroups.map((g) => ({ key: g.id, title: g.title })),
   ];
-  if (!allTabs.some((t) => t.key === activeSettingsTab)) activeSettingsTab = 'general';
+  if (!allTabs.some((tItem) => tItem.key === activeSettingsTab)) activeSettingsTab = 'general';
 
   mainPane.innerHTML = `
     <div class="settings-shell">
       <div class="settings-header">
         <div class="settings-header-inner">
-          <h1>系统设置</h1>
+          <h1>${esc(t('shell.nav.settings'))}</h1>
           <div class="settings-tabs">${allTabs
             .map(
-              (t) =>
-                `<button type="button" class="tab ${t.key === activeSettingsTab ? 'active' : ''}" data-stab="${esc(t.key)}">${esc(t.title)}</button>`,
+              (tItem) =>
+                `<button type="button" class="tab ${tItem.key === activeSettingsTab ? 'active' : ''}" data-stab="${esc(tItem.key)}">${esc(tItem.title)}</button>`,
             )
             .join('')}</div>
         </div>
@@ -398,45 +486,57 @@ async function renderSettingsPage() {
     const generalSections: DeclarativeSettingsSection[] = [
       {
         id: 'platform_general',
-        sectionTitle: '语言与网络',
+        sectionTitle: t('shell.settings.generalTitle'),
         rows: [
           {
-            id: 'language',
+            id: 'theme',
             kind: 'segmented',
-            label: '平台默认语言',
-            description: '控制界面分组、自动翻译、内容提炼与 AI 助手默认目标语言',
-            value: settings.language === 'en' ? 'en' : 'zh',
+            label: t('shell.settings.themeLabel'),
+            description: t('shell.settings.themeDesc'),
+            value: getThemeState().mode,
             options: [
-              { value: 'zh', label: '简体中文' },
-              { value: 'en', label: 'English' },
+              { value: 'light', label: t('theme.lightShort') },
+              { value: 'system', label: t('theme.systemShort') },
+              { value: 'dark', label: t('theme.darkShort') },
             ],
+          },
+          {
+            id: 'language',
+            kind: 'select',
+            label: t('shell.settings.languageLabel'),
+            description: t('shell.settings.languageDesc'),
+            value: activeLocale,
+            options: localeInfo.locales.map((l) => ({
+              value: l.code,
+              label: l.nativeName === l.englishName ? l.nativeName : `${l.nativeName} (${l.englishName})`,
+            })),
           },
           {
             id: 'proxy',
             kind: 'text',
-            label: '全局出站网络代理',
-            description: '供开启代理的数据源、浏览器引擎与外部 AI 网关使用，留空表示直连',
+            label: t('shell.settings.proxyLabel'),
+            description: t('shell.settings.proxyDesc'),
             value: settings.proxy || '',
-            placeholder: '如 http://127.0.0.1:7890',
+            placeholder: t('shell.settings.proxyPlaceholder'),
           },
         ],
       },
       {
         id: 'platform_mcp',
-        sectionTitle: '外部接入端点（MCP）',
+        sectionTitle: 'MCP Endpoints',
         rows: [
           {
             id: 'dev_mcp',
             kind: 'info',
-            label: '研发 MCP 端点（IDE / 应用开发）',
-            description: '携带 Authorization: Bearer <API_TOKEN> 接入以开发与治理平台应用',
+            label: 'Dev MCP (/mcp)',
+            description: 'Authorization: Bearer <API_TOKEN>',
             badge: `${origin}/mcp`,
           },
           {
             id: 'app_mcp',
             kind: 'info',
-            label: '业务能力 MCP 网关（外部调用）',
-            description: '供外部智能体通过 discover / read_skill / invoke 调用已公开业务方法',
+            label: 'Business MCP (/api/mcp)',
+            description: 'discover / read_skill / invoke',
             badge: `${origin}/api/mcp`,
           },
         ],
@@ -448,9 +548,13 @@ async function renderSettingsPage() {
         void navigate(r, p);
       },
       onCustomSave: async (_sec, row, nextVal) => {
-        if (row.id === 'language') {
-          await api('/settings/language', 'PUT', { language: String(nextVal) });
+        if (row.id === 'theme') {
+          setThemeMode(String(nextVal) as ThemeMode);
+        } else if (row.id === 'language') {
+          const saved = await api<{ locale: string }>('/settings/language', 'PUT', { locale: String(nextVal) });
+          setLocale(saved.locale || String(nextVal));
           await refreshSidebarContributions();
+          await renderSettingsPage();
         } else if (row.id === 'proxy') {
           await api('/settings/proxy', 'PUT', { proxyUrl: String(nextVal ?? '') });
         }
@@ -458,15 +562,16 @@ async function renderSettingsPage() {
     });
   } else if (activeSettingsTab === 'vault') {
     body.classList.remove('is-iframe');
+    const dtFmt = new Intl.DateTimeFormat(getLocaleState().locale, { dateStyle: 'medium', timeStyle: 'short' });
     body.innerHTML = `
       <div class="settings-builtin-wrap">
         <div class="card">
-          <div class="card-title">加密凭据保险箱（Vault）</div>
-          <p class="card-desc">凭据采用对称加密存储在 <code>public.platform_secrets</code> 中，运行时按应用所有权命名空间（<code>&lt;应用ID&gt;:*</code> 或 <code>&lt;应用ID&gt;_*</code>）严格隔离。</p>
+          <div class="card-title">${esc(t('shell.settings.vaultTitle'))}</div>
+          <p class="card-desc">${esc(t('shell.settings.vaultDesc'))}</p>
           <div class="form-row" style="flex-wrap:wrap;margin-top:4px;margin-bottom:4px;">
-            <input class="input" id="secret-key" placeholder="命名空间键名，如 notify:feishu_webhook" style="min-width:200px;flex:1;" />
-            <input class="input" id="secret-val" type="password" placeholder="凭据明文值（保存后不可回读明文）" style="min-width:220px;flex:1.4;" />
-            <button type="button" class="btn primary" id="save-secret">加密存入</button>
+            <input class="input" id="secret-key" placeholder="${esc(t('shell.settings.vaultKeyPlaceholder'))}" style="min-width:200px;flex:1;" />
+            <input class="input" id="secret-val" type="password" placeholder="${esc(t('shell.settings.vaultValPlaceholder'))}" style="min-width:220px;flex:1.4;" />
+            <button type="button" class="btn primary" id="save-secret">${esc(t('shell.settings.vaultAdd'))}</button>
           </div>
           <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:10px;">${
             secrets.items.length
@@ -475,11 +580,11 @@ async function renderSettingsPage() {
                     (s) =>
                       `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed var(--border);gap:8px;flex-wrap:wrap;">` +
                       `<span class="card-meta" style="color:var(--text);font-weight:500;">🔑 ${esc(s.key)}</span>` +
-                      `<span class="card-meta">更新于 ${esc(new Date(s.updatedAt).toLocaleString('zh-CN'))}</span>` +
+                      `<span class="card-meta">${esc(t('shell.settings.vaultUpdated'))}: ${esc(dtFmt.format(new Date(s.updatedAt)))}</span>` +
                       `</div>`,
                   )
                   .join('')
-              : '<p class="card-desc">暂无已存加密凭据。</p>'
+              : `<p class="card-desc">${esc(t('shell.settings.vaultEmpty'))}</p>`
           }</div>
         </div>
       </div>
@@ -490,7 +595,7 @@ async function renderSettingsPage() {
       if (!key || !value) return;
       try {
         await api('/secrets', 'POST', { key, value });
-        showToast(`✓ 已加密保存凭据 ${key}`);
+        showToast(t('shell.settings.vaultSaved'));
         await renderSettingsPage();
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
@@ -526,7 +631,7 @@ async function renderSettingsPage() {
 
     // Declarative action-based sections (merged seamlessly into ONE Apple/Linear settings flow!) + optional studio iframes
     body.classList.remove('is-iframe');
-    body.innerHTML = '<div class="canvas-loading">正在加载设置项…</div>';
+    body.innerHTML = `<div class="canvas-loading">${esc(t('common.loading'))}</div>`;
 
     const renderGroupContent = async () => {
       const container = document.createElement('div');
@@ -547,9 +652,9 @@ async function renderSettingsPage() {
                     {
                       id: `${sec.id}_err`,
                       kind: 'info' as const,
-                      label: '配置加载失败',
+                      label: t('common.loadFailed'),
                       description: err instanceof Error ? err.message : String(err),
-                      badge: '错误',
+                      badge: t('common.error'),
                       tone: 'danger' as const,
                     },
                   ],
@@ -605,7 +710,7 @@ async function navigate(
   updateNavActive();
 
   if (route === 'apps') {
-    mobileTitle.textContent = '应用管理';
+    mobileTitle.textContent = t('shell.nav.apps');
     const detailAppId = typeof params.detail === 'string' && params.detail ? params.detail : undefined;
     if (!options?.fromPopState) syncBrowserHistory('apps', {}, options?.replaceHistory);
     return renderAppsPage(detailAppId);
@@ -621,7 +726,7 @@ async function navigate(
     return renderAppTablePage(appId, table);
   }
   if (route === 'settings') {
-    mobileTitle.textContent = '系统设置';
+    mobileTitle.textContent = t('shell.nav.settings');
     if (typeof params.tab === 'string' && params.tab) activeSettingsTab = params.tab;
     if (!options?.fromPopState) {
       syncBrowserHistory('settings', { ...params, tab: activeSettingsTab }, options?.replaceHistory);
@@ -689,19 +794,8 @@ window.addEventListener('message', (ev: MessageEvent) => {
 
   void (async () => {
     try {
-      const p = msg.params ?? {};
       if (msg.method === 'host_info') {
         reply({ ok: true, result: { origin: window.location.origin, route: activeRoute } });
-        return;
-      }
-      if (msg.method === 'navigate' && typeof p.route === 'string') {
-        await navigate(
-          p.route,
-          p.params && typeof p.params === 'object' && !Array.isArray(p.params)
-            ? (p.params as Record<string, unknown>)
-            : {},
-        );
-        reply({ ok: true, result: { navigated: true } });
         return;
       }
       reply({ ok: false, error: `Unsupported method: ${String(msg.method)}` });

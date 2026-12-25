@@ -1,0 +1,72 @@
+{
+  "extName": {
+    "message": "OmniWeaver 账号一键连接助手"
+  },
+  "extDesc": {
+    "message": "免手动查找 Cookie，一键将当前浏览器已登录的网站账号（X / 雪球 / 抖音 / 微信读书 / 微博 / Reddit 等）安全同步至您的 OmniWeaver 工作台。"
+  },
+  "actionTitle": {
+    "message": "OmniWeaver 账号一键连接助手"
+  },
+  "statusChecking": {
+    "message": "检测中…"
+  },
+  "statusOnline": {
+    "message": "工作台在线"
+  },
+  "statusOffline": {
+    "message": "工作台离线"
+  },
+  "openWorkspace": {
+    "message": "打开工作台 ↗"
+  },
+  "workspaceLabel": {
+    "message": "工作台："
+  },
+  "editOrigin": {
+    "message": "修改地址"
+  },
+  "saveOrigin": {
+    "message": "保存"
+  },
+  "originUpdated": {
+    "message": "已更新工作台地址"
+  },
+  "originInvalid": {
+    "message": "请输入合法的网址（如 http://localhost:5173）"
+  },
+  "commError": {
+    "message": "扩展通信失败"
+  },
+  "opFailed": {
+    "message": "操作失败"
+  },
+  "missingSiteCfg": {
+    "message": "缺少目标站点 loginUrl 或 cookieDomains 配置"
+  },
+  "unknownPopupCmd": {
+    "message": "未知弹窗指令: $CMD$",
+    "placeholders": {
+      "cmd": {
+        "content": "$1"
+      }
+    }
+  },
+  "unknownHelperCmd": {
+    "message": "未知助手指令: $CMD$",
+    "placeholders": {
+      "cmd": {
+        "content": "$1"
+      }
+    }
+  },
+  "bgCommErr": {
+    "message": "扩展后台通信异常"
+  },
+  "extReloaded": {
+    "message": "浏览器扩展刚完成更新，请刷新一次当前页面"
+  },
+  "wsTimeout": {
+    "message": "工作台页面响应超时"
+  }
+}

@@ -33,6 +33,6 @@
 | `GET` | `/api/audit` | 查询定义变更与删除审计日志 |
 | `GET` | `/api/contributions` | 聚合当前语言下的侧边栏分组、合并设置 Tab 与界面扩展点 |
 | `POST` | `/api/extensions/:point/blocks` | 拉取挂载在指定 `blocks` 扩展点上的增强数据积木 |
-| `POST` | `/api/actions` | 调用后端 `App Action`（`{ actionId, input }`） |
+| `POST` | `/api/actions/:appId/:actionName` | 调用后端 `App Action`（请求体为方法入参 JSON） |
 | `GET` | `/api/events/stream` | 多路复用 SSE 8 字段标准信封实时事件流 |
 | `ANY` | `/hooks/:appId/:hookId` | 入站应用 HTTP Webhook 触发器 |

@@ -10,6 +10,7 @@ import { createFileService } from './kernel/files.ts';
 import { createGraphService } from './kernel/graph.ts';
 import { ConfirmationTokenStore } from './kernel/ids.ts';
 import { createRecordService } from './kernel/records.ts';
+import { createTelemetryService } from './kernel/telemetry.ts';
 import { createAppService, parseManifest } from './apps/service.ts';
 import { createApiServer } from './http/server.ts';
 
@@ -60,6 +61,12 @@ export async function bootstrap(
     const confirmTokens = new ConfirmationTokenStore();
     const audit = createAuditService(db);
     const graph = createGraphService(db);
+    const telemetry = createTelemetryService({
+      secretValues: [
+        config.apiToken,
+        ...(config.secretsKey ? [config.secretsKey] : []),
+      ],
+    });
     const files = createFileService({
       rootDir: config.filesRoot,
       signingSecret: config.secretsKey ?? config.apiToken,
@@ -97,6 +104,7 @@ export async function bootstrap(
       confirmTokens,
       vault,
       settings,
+      telemetry,
       defaultProxyUrl: config.proxyUrl,
       localEmbeddingUrl: config.localEmbeddingUrl,
     });
@@ -115,6 +123,7 @@ export async function bootstrap(
       vault,
       settings,
       mcpStore,
+      telemetry,
       onError: (err) => console.error('[server]', err),
     });
 
@@ -138,6 +147,7 @@ export async function bootstrap(
       audit,
       vault,
       settings,
+      telemetry,
       async close() {
         apps.close();
         await eventBus.drain(3000);

@@ -13,6 +13,7 @@ import type {
 } from './contracts.ts';
 import type { AppCompiler } from './compiler.ts';
 import { declarativeTableSchema, pgIdentifier, type DbService } from '../db/service.ts';
+import { baseLanguageOf, createTranslator, loadAppLocaleBundles, normalizeLocaleTag, resolveLocalizedText, type LocalizedText } from './i18n.ts';
 import type { EventBus, EventEnvelope, EventSubscriptionFilter } from '../events/bus.ts';
 import type { Database } from '../persistence/database.ts';
 import type { FileService, ScopedFileApi } from '../kernel/files.ts';
@@ -62,7 +63,7 @@ export type AppRuntimeDeps = {
   vault?: SecretApi;
   getProxyUrl?: () => Promise<string | null>;
   getLocalEmbeddingUrl?: () => string | null;
-  getLanguage?: () => Promise<'zh' | 'en'>;
+  getLanguage?: () => Promise<string>;
   callAction?: (actionId: string, input: JsonValue, depth: number, callerPrincipal?: Principal) => Promise<JsonValue>;
   listActions?: (filter?: { appId?: string; publicOnly?: boolean; query?: string }) => Promise<ActionDescriptor[]>;
   listSkills?: (filter?: { appId?: string; query?: string }) => Promise<SkillDescriptor[]>;
@@ -229,7 +230,13 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
   ) {
     const proxyUrl = (await deps.getProxyUrl?.()) ?? null;
     const localEmbeddingUrl = deps.getLocalEmbeddingUrl?.() ?? null;
-    const language = (await deps.getLanguage?.()) ?? 'zh';
+    const locale = normalizeLocaleTag((await deps.getLanguage?.()) ?? 'zh-CN', 'zh-CN');
+    const language = baseLanguageOf(locale);
+    const defaultLocale = app.manifest.defaultLocale;
+    const appBundles = loadAppLocaleBundles(app.files, app.manifest.locales);
+    const t = createTranslator(appBundles, locale, defaultLocale);
+    const localize = (text: LocalizedText | undefined, fallback = '') =>
+      resolveLocalizedText(text, locale, { defaultLocale, fallback });
 
     const filesApi: ScopedFileApi =
       principal.kind === 'app' && principal.library
@@ -256,16 +263,43 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
       return await contextSwitchAls.run(targetCtx.__omniSwitchApp, () => Promise.resolve(fn(targetCtx)));
     };
 
+    const caller =
+      callerPrincipal && callerPrincipal.kind !== 'system'
+        ? callerPrincipal.kind === 'record'
+          ? {
+              kind: 'record' as const,
+              id: `record:${callerPrincipal.recordId}`,
+              appId: callerPrincipal.appId,
+              recordId: callerPrincipal.recordId,
+              hostApp: callerPrincipal.hostApp,
+            }
+          : callerPrincipal.kind === 'page'
+            ? {
+                kind: 'page' as const,
+                id: `page:${callerPrincipal.pageId}`,
+                appId: callerPrincipal.appId,
+              }
+            : {
+                kind: 'app' as const,
+                id: `app:${callerPrincipal.appId}`,
+                appId: callerPrincipal.appId,
+              }
+        : undefined;
+
     const ctxObj = {
       __omniCtx: true as const,
       __omniSwitchApp: switchToTargetApp,
       appId: app.id,
       ownerAppId: principal.kind === 'record' ? principal.appId : app.id,
+      caller,
       input,
       signal,
       proxyUrl,
       localEmbeddingUrl,
       language,
+      locale,
+      t,
+      localize,
       log(message: string) {
         if (logs.length < 200) logs.push(String(message ?? '').slice(0, 2000));
       },
@@ -469,6 +503,11 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
           return deps.evaluateBlockExtensions(point, payload);
         },
       },
+      graph: {
+        async dependents(options?: { includeOwnedRecords?: boolean; includeContainment?: boolean }) {
+          return deps.graph.listDependentsForApp(app.id, options);
+        },
+      },
       secrets: {
         async get(key: string) {
           assertCanAccessSecret(principal, key);
@@ -595,6 +634,7 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
             logs,
             depth + 1,
             scriptOpts?.signal ?? signal,
+            principal,
           );
           return contextSwitchAls.run(scriptCtx.__omniSwitchApp, () => fn(scriptCtx, scriptInput) as Promise<T>);
         },
@@ -652,9 +692,7 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
     const fn =
       typeof exportsObj[action.name] === 'function'
         ? (exportsObj[action.name] as (ctx: unknown, input: unknown) => Promise<unknown>)
-        : typeof (exportsObj.actions as Record<string, unknown> | undefined)?.[action.name] === 'function'
-          ? ((exportsObj.actions as Record<string, unknown>)[action.name] as (ctx: unknown, input: unknown) => Promise<unknown>)
-          : undefined;
+        : undefined;
     if (!fn) {
       throw new AppRuntimeError(
         'ACTION_HANDLER_MISSING',

@@ -76,7 +76,7 @@
                 source: 'omniweaver-extension',
                 reqId: msg.reqId,
                 ok: false,
-                error: runtimeErr.message || '扩展后台通信异常',
+                error: runtimeErr.message || ((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('bgCommErr')) || 'Extension background communication error'),
               },
               window.location.origin,
             );
@@ -100,7 +100,7 @@
           source: 'omniweaver-extension',
           reqId: msg.reqId,
           ok: false,
-          error: err && err.message ? err.message : '浏览器扩展刚完成更新，请刷新一次当前页面',
+          error: err && err.message ? err.message : ((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('extReloaded')) || 'Extension was updated. Please refresh this page.'),
         },
         window.location.origin,
       );
@@ -122,7 +122,7 @@
       if (settled) return;
       settled = true;
       window.removeEventListener('message', onReply);
-      sendResponse({ ok: false, error: '工作台页面响应超时' });
+      sendResponse({ ok: false, error: ((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getMessage('wsTimeout')) || 'Workspace page timed out') });
     }, 12000);
 
     function onReply(ev) {

@@ -1,4 +1,5 @@
 import type { ApiClient } from './bridge';
+import { t } from './locale';
 
 export type SettingCondition = {
   field: string;
@@ -136,7 +137,7 @@ export function evalConditions(
 
 type DurationUnit = 'sec' | 'min' | 'hour' | 'day';
 const UNIT_SECONDS: Record<DurationUnit, number> = { sec: 1, min: 60, hour: 3600, day: 86400 };
-const UNIT_LABELS: Record<DurationUnit, string> = { sec: '秒', min: '分钟', hour: '小时', day: '天' };
+const getUnitLabel = (u: DurationUnit) => t(`unit.${u}`);
 
 function splitSeconds(sec: number, allowed: DurationUnit[]): { val: number; unit: DurationUnit } {
   const s = Math.max(1, Math.round(sec || 60));
@@ -159,15 +160,15 @@ async function callAppAction(
   input: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const dot = actionRef.indexOf('.');
-  if (dot <= 0) throw new Error(`无效的方法标识: ${actionRef}`);
-  const modId = actionRef.slice(0, dot);
+  if (dot <= 0) throw new Error(t('bridge.invalidActionId', { id: actionRef }));
+  const appId = actionRef.slice(0, dot);
   const actName = actionRef.slice(dot + 1);
-  const res = await api<{ output?: Record<string, unknown>; result?: Record<string, unknown> }>(
-    `/actions/${encodeURIComponent(modId)}/${encodeURIComponent(actName)}`,
+  const res = await api<{ output?: Record<string, unknown> }>(
+    `/actions/${encodeURIComponent(appId)}/${encodeURIComponent(actName)}`,
     'POST',
     { input },
   );
-  return (res.output ?? res.result ?? res ?? {}) as Record<string, unknown>;
+  return (res.output ?? res ?? {}) as Record<string, unknown>;
 }
 
 export async function fetchDeclarativeSettingsSections(
@@ -215,7 +216,7 @@ export function renderDeclarativeSettingsGroup(
         <span class="oset-status" data-status></span>
       </div>
       <div class="oset-head-right">
-        ${section.refreshable ? '<button type="button" class="oset-link-btn" data-refresh>↻ 刷新</button>' : ''}
+        ${section.refreshable ? `<button type="button" class="oset-link-btn" data-refresh>↻ ${esc(t('common.refresh'))}</button>` : ''}
         ${section.sectionLink ? `<button type="button" class="oset-link-btn" data-sec-link>${esc(section.sectionLink.label)}</button>` : ''}
       </div>
     `;
@@ -252,7 +253,7 @@ export function renderDeclarativeSettingsGroup(
     });
     head.querySelector<HTMLButtonElement>('[data-refresh]')?.addEventListener('click', async () => {
       if (!options.onReloadAll) return;
-      setStatus('刷新中…', 'muted');
+      setStatus(t('common.loading'), 'muted');
       try {
         await options.onReloadAll();
       } catch (e) {
@@ -276,13 +277,13 @@ export function renderDeclarativeSettingsGroup(
     const persistField = async (row: DeclarativeSettingRow, nextValue: unknown, prevValue: unknown, rollback: () => void) => {
       values[row.id] = nextValue;
       syncConditions();
-      setStatus('保存中…', 'muted');
+      setStatus(t('common.saving'), 'muted');
       try {
         if (options.onCustomSave && !row.action && !section.saveAction) {
           await options.onCustomSave(section, row, nextValue, values);
         } else {
           const act = row.action || section.saveAction;
-          if (!act) throw new Error('未配置保存动作');
+          if (!act) throw new Error('saveAction not configured');
           const paramName = row.valueParam || row.id;
           let payload: Record<string, unknown>;
           if (row.action) {
@@ -300,7 +301,7 @@ export function renderDeclarativeSettingsGroup(
           }
           await callAppAction(options.api, act, payload);
         }
-        setStatus('✓ 已保存', 'ok', true);
+        setStatus(`✓ ${t('common.saved')}`, 'ok', true);
         if (row.reloadSection && options.onReloadAll) {
           await options.onReloadAll();
         }
@@ -326,7 +327,7 @@ export function renderDeclarativeSettingsGroup(
           : ''
       }${
         row.details
-          ? `<details class="oset-details"><summary>${esc(row.detailsTitle || '查看规则说明')}</summary><div>${esc(row.details)}</div></details>`
+          ? `<details class="oset-details"><summary>${esc(row.detailsTitle || t('settings.viewRules'))}</summary><div>${esc(row.details)}</div></details>`
           : ''
       }</div>`;
 
@@ -453,7 +454,7 @@ export function renderDeclarativeSettingsGroup(
         rowEl.innerHTML = `${infoHtml}<div class="oset-ctrl oset-dur-ctrl">
           <input type="number" class="oset-num" min="1" max="9999" step="any" value="${esc(initParts.val)}" />
           <select class="oset-select oset-unit-sel">${allowed
-            .map((u) => `<option value="${u}" ${u === initParts.unit ? 'selected' : ''}>${UNIT_LABELS[u]}</option>`)
+            .map((u) => `<option value="${u}" ${u === initParts.unit ? 'selected' : ''}>${esc(getUnitLabel(u))}</option>`)
             .join('')}</select>
         </div>`;
         const numEl = rowEl.querySelector<HTMLInputElement>('input')!;
@@ -533,8 +534,8 @@ export function renderDeclarativeSettingsGroup(
           const orig = btn.textContent || row.buttonLabel || row.label;
           btn.disabled = true;
           btn.dataset.busy = '1';
-          btn.textContent = row.pendingLabel || '执行中…';
-          setStatus('执行中…', 'muted');
+          btn.textContent = row.pendingLabel || t('common.running');
+          setStatus(t('common.running'), 'muted');
           try {
             const out = await callAppAction(options.api, row.action!, row.input || {});
             const msg = typeof out.message === 'string' && out.message ? out.message : '';
@@ -551,22 +552,22 @@ export function renderDeclarativeSettingsGroup(
                 cbtn.type = 'button';
                 cbtn.className = 'oset-btn danger';
                 cbtn.dataset.confirmBtn = '1';
-                cbtn.textContent = row.confirmLabel || '确认执行';
+                cbtn.textContent = row.confirmLabel || t('common.confirm');
                 cbtn.onclick = async () => {
                   cbtn.disabled = true;
-                  cbtn.textContent = '执行中…';
+                  cbtn.textContent = t('common.running');
                   try {
                     const cOut = await callAppAction(options.api, row.confirmAction!, { confirmToken: token });
                     cbtn.remove();
                     setStatus(
-                      typeof cOut.message === 'string' && cOut.message ? `✓ ${cOut.message}` : '✓ 已完成清理',
+                      typeof cOut.message === 'string' && cOut.message ? `✓ ${cOut.message}` : `✓ ${t('settings.executed')}`,
                       'ok',
                       true,
                     );
                     if (options.onReloadAll) await options.onReloadAll();
                   } catch (ce) {
                     cbtn.disabled = false;
-                    cbtn.textContent = row.confirmLabel || '确认执行';
+                    cbtn.textContent = row.confirmLabel || t('common.confirm');
                     setStatus(`❌ ${ce instanceof Error ? ce.message : String(ce)}`, 'err');
                   }
                 };
@@ -581,7 +582,7 @@ export function renderDeclarativeSettingsGroup(
             if (row.reloadSection && options.onReloadAll) {
               await options.onReloadAll();
             } else {
-              btn.textContent = '✓ 完成';
+              btn.textContent = `✓ ${t('common.ok')}`;
               window.setTimeout(() => {
                 btn.textContent = orig;
                 btn.disabled = false;
@@ -616,7 +617,7 @@ export function renderDeclarativeSettingsGroup(
       if (advancedRows.length) {
         const det = document.createElement('details');
         det.className = 'oset-adv';
-        det.innerHTML = `<summary>高级选项（${advancedRows.length} 项）</summary>`;
+        det.innerHTML = `<summary>${esc(t('common.advanced'))} (${advancedRows.length})</summary>`;
         const advBody = document.createElement('div');
         advBody.className = 'oset-adv-body';
         for (const r of advancedRows) advBody.appendChild(buildRowEl(r));
@@ -653,12 +654,12 @@ export function renderDeclarativeSettingsGroup(
       const table = document.createElement('table');
       table.className = 'oset-tbl';
       table.innerHTML = `<thead><tr>${tbl.columns.map((c) => `<th>${esc(c.label)}</th>`).join('')}${
-        hasRowAction ? '<th>操作</th>' : ''
+        hasRowAction ? `<th>${esc(t('common.action'))}</th>` : ''
       }</tr></thead><tbody></tbody>`;
       const tbody = table.querySelector('tbody')!;
       if (!tbl.rows.length) {
         tbody.innerHTML = `<tr><td colspan="${tbl.columns.length + (hasRowAction ? 1 : 0)}" class="oset-tbl-empty">${esc(
-          tbl.emptyText || '暂无数据',
+          tbl.emptyText || t('common.empty'),
         )}</td></tr>`;
       } else {
         for (const r of tbl.rows) {

@@ -21,6 +21,20 @@ export type StoredEdge = {
   updatedAt: string;
 };
 
+export type DependentRef = {
+  fromKind: SourceNodeKind;
+  fromId: string;
+  appId: string;
+  title: string;
+  description: string;
+  hostApp?: string;
+  recordType?: string;
+  recordKey?: string;
+  targetKind: 'app' | 'record';
+  targetId: string;
+  via: string;
+};
+
 export class GraphError extends Error {
   code: string;
   details?: unknown;
@@ -59,7 +73,7 @@ export function createGraphService(db: Database) {
 
   /**
    * Detects dependency cycles across `app` and `record` nodes.
-   * Containment / membership edges (`via IN ('uses', 'contains')`) are ownership links, not code dependencies,
+   * Containment / membership edges (`via = 'contains'`) are ownership links, not code dependencies,
    * so an app containing a record hosted in its own table never forms a false self-cycle.
    */
   async function assertNoCycle(runner: SqlSession, startKind: SourceNodeKind, startId: string): Promise<void> {
@@ -71,7 +85,7 @@ export function createGraphService(db: Database) {
          FROM public.platform_edges e
          WHERE e.from_kind = $1 AND e.from_id = $2
            AND e.to_kind IN ('app', 'record')
-           AND e.via NOT IN ('uses', 'contains')
+           AND e.via <> 'contains'
          UNION ALL
          SELECT e.to_kind, e.to_id,
                 r.path || (e.to_kind || ':' || e.to_id),
@@ -81,7 +95,7 @@ export function createGraphService(db: Database) {
            ON e.from_kind = r.kind AND e.from_id = r.id
          WHERE NOT r.is_cycle
            AND e.to_kind IN ('app', 'record')
-           AND e.via NOT IN ('uses', 'contains')
+           AND e.via <> 'contains'
            AND array_length(r.path, 1) < 32
        )
        SELECT path FROM reach WHERE is_cycle AND kind = $1 AND id = $2 LIMIT 1`,
@@ -304,6 +318,72 @@ export function createGraphService(db: Database) {
         dependsOn: outRes.rows.map(rowToEdge),
         dependedBy: inRes.rows.map(rowToEdge),
       };
+    },
+
+    async listDependentsForApp(
+      appId: string,
+      options?: { includeOwnedRecords?: boolean; includeContainment?: boolean },
+    ): Promise<DependentRef[]> {
+      const includeOwnedRecords = Boolean(options?.includeOwnedRecords);
+      const includeContainment = Boolean(options?.includeContainment);
+      const { rows } = await db.query(
+        `SELECT e.from_kind, e.from_id, e.to_kind, e.to_id, e.via,
+                a.id AS app_exists, a.name AS app_name, a.description AS app_desc,
+                r.id AS rec_exists, r.host_app, r.record_type, r.record_key, r.title AS rec_title
+         FROM public.platform_edges e
+         LEFT JOIN public.platform_apps a
+           ON e.from_kind = 'app' AND a.id = e.from_id
+         LEFT JOIN public.platform_records r
+           ON e.from_kind = 'record' AND r.id = e.from_id
+         WHERE (
+           (e.to_kind = 'app' AND e.to_id = $1)
+           OR ($2::boolean AND e.to_kind = 'record' AND e.to_id LIKE $1 || ':%')
+         )
+           AND e.via <> 'host'
+           AND ($3::boolean OR e.via <> 'contains')
+           AND NOT (e.from_kind = 'app' AND e.from_id = $1)
+           AND (
+             (e.from_kind = 'app' AND a.id IS NOT NULL)
+             OR (e.from_kind = 'record' AND r.id IS NOT NULL)
+           )
+         ORDER BY e.from_kind ASC, e.from_id ASC, e.to_id ASC`,
+        [appId, includeOwnedRecords, includeContainment],
+      );
+      return rows.map((row) => {
+        const fromKind = String(row.from_kind) as SourceNodeKind;
+        const fromId = String(row.from_id);
+        const targetKind = String(row.to_kind) as 'app' | 'record';
+        const targetId = String(row.to_id);
+        const via = String(row.via ?? '');
+        if (fromKind === 'app') {
+          return {
+            fromKind,
+            fromId,
+            appId: fromId,
+            title: String(row.app_name || fromId),
+            description: String(row.app_desc || ''),
+            targetKind,
+            targetId,
+            via,
+          };
+        }
+        const hostApp = String(row.host_app || fromId.split(':')[0] || '');
+        const recordType = String(row.record_type || '');
+        const recordKey = String(row.record_key || '');
+        return {
+          fromKind,
+          fromId,
+          appId: hostApp,
+          title: String(row.rec_title || recordKey || fromId),
+          description: '',
+          hostApp,
+          recordType,
+          recordKey,
+          targetKind,
+          targetId,
+          via,
+        };
+      });
     },
 
     /**

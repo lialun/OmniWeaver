@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <style>
@@ -169,22 +169,22 @@
         </svg>
         <div class="brand-title">OmniWeaver</div>
       </div>
-      <div class="ws-pill" id="ws-pill"><span class="dot"></span><span id="ws-status-text">检测中…</span></div>
+      <div class="ws-pill" id="ws-pill"><span class="dot"></span><span id="ws-status-text" data-i18n="statusChecking">Checking…</span></div>
     </div>
 
     <div class="toast" id="toast"></div>
 
-    <button type="button" class="btn-open" id="btn-open-ws">打开工作台 ↗</button>
+    <button type="button" class="btn-open" id="btn-open-ws" data-i18n="openWorkspace">Open Workspace ↗</button>
   </div>
 
   <div class="foot">
     <div class="foot-row">
-      <span class="origin-text">工作台：<strong id="ws-origin-label" style="color:var(--text);">http://localhost:5173</strong></span>
-      <button type="button" class="link-btn" id="btn-toggle-origin">修改地址</button>
+      <span class="origin-text"><span data-i18n="workspaceLabel">Workspace:</span> <strong id="ws-origin-label" style="color:var(--text);">http://localhost:5173</strong></span>
+      <button type="button" class="link-btn" id="btn-toggle-origin" data-i18n="editOrigin">Edit URL</button>
     </div>
     <div class="origin-edit" id="origin-edit">
       <input id="origin-input" type="url" placeholder="http://localhost:5173" />
-      <button type="button" class="btn-save" id="btn-save-origin">保存</button>
+      <button type="button" class="btn-save" id="btn-save-origin" data-i18n="saveOrigin">Save</button>
     </div>
   </div>
 
