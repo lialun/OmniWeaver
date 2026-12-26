@@ -93,7 +93,7 @@ export function scanTypeScriptSource(
     specifiers.add(text);
     if (!options?.allowSystemDriver && FORBIDDEN_HOST_MODULES.has(text)) {
       violations.push(
-        `${locPrefix(node)} [FORBIDDEN_HOST_IMPORT] 禁止直接导入底层宿主模块 "${text}"（文件操作请使用 ctx.files，数据库操作请使用 ctx.db 或虚拟 import 应用）。`,
+        `${locPrefix(node)} [FORBIDDEN_HOST_IMPORT] Direct import of host module "${text}" is forbidden (use ctx.files for files, ctx.db for SQL, or virtual @omniweaver/apps/* imports).`,
       );
       return;
     }
@@ -109,7 +109,7 @@ export function scanTypeScriptSource(
       const parts = rest.split('/');
       if (parts.length < 3 || !parts[0] || !parts[1] || !parts.slice(2).join('/')) {
         violations.push(
-          `${locPrefix(node)} [RECORD_IMPORT_INVALID] 无效的配置虚拟导入 "${text}"（格式必须为 @omniweaver/records/<应用ID>/<配置类型>/<配置ID>）。`,
+          `${locPrefix(node)} [RECORD_IMPORT_INVALID] Invalid virtual record import "${text}" (expected @omniweaver/records/<appId>/<recordType>/<recordKey>).`,
         );
         return;
       }
@@ -121,7 +121,7 @@ export function scanTypeScriptSource(
     }
     if (text.startsWith('@omniweaver/') && text !== APP_SDK_NAME) {
       violations.push(
-        `${locPrefix(node)} [INVALID_OMNIWEAVER_IMPORT] 无效的平台虚拟导入 "${text}"（仅支持 "${APP_SDK_NAME}"、"${APP_IMPORT_PREFIX}<应用ID>" 与 "${RECORD_IMPORT_PREFIX}<应用ID>/<配置类型>/<配置ID>"）。`,
+        `${locPrefix(node)} [INVALID_OMNIWEAVER_IMPORT] Invalid virtual import "${text}" (only "${APP_SDK_NAME}", "${APP_IMPORT_PREFIX}<appId>", and "${RECORD_IMPORT_PREFIX}<appId>/<recordType>/<recordKey>" are supported).`,
       );
     }
   }
@@ -136,7 +136,7 @@ export function scanTypeScriptSource(
         const arg = node.arguments[0];
         if (!arg || !ts.isStringLiteral(arg)) {
           violations.push(
-            `${locPrefix(node)} [DYNAMIC_IMPORT_FORBIDDEN] 禁止使用动态拼接或变量参数的 import()，所有依赖必须为静态字符串字面量虚拟 import。`,
+            `${locPrefix(node)} [DYNAMIC_IMPORT_FORBIDDEN] Non-literal dynamic import() is forbidden; all dependencies must use static string literal virtual imports.`,
           );
         } else {
           recordSpecifier(arg.text, arg);
@@ -144,7 +144,7 @@ export function scanTypeScriptSource(
       } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
         const arg = node.arguments[0];
         if (!arg || !ts.isStringLiteral(arg)) {
-          violations.push(`${locPrefix(node)} [DYNAMIC_IMPORT_FORBIDDEN] 禁止动态 require() 调用。`);
+          violations.push(`${locPrefix(node)} [DYNAMIC_IMPORT_FORBIDDEN] Non-literal dynamic require() is forbidden.`);
         } else {
           recordSpecifier(arg.text, arg);
         }
@@ -156,7 +156,7 @@ export function scanTypeScriptSource(
       node.expression.text === 'process'
     ) {
       violations.push(
-        `${locPrefix(node)} [FORBIDDEN_PROCESS_ENV] 禁止直接读取 process.env（敏感密钥请使用 ctx.secrets，配置请使用应用配置表）。`,
+        `${locPrefix(node)} [FORBIDDEN_PROCESS_ENV] Direct access to process.env is forbidden (use ctx.secrets for credentials and owned tables for configuration).`,
       );
     } else if (
       ts.isElementAccessExpression(node) &&
@@ -166,7 +166,7 @@ export function scanTypeScriptSource(
       ts.isStringLiteral(node.argumentExpression) &&
       node.argumentExpression.text === 'env'
     ) {
-      violations.push(`${locPrefix(node)} [FORBIDDEN_PROCESS_ENV] 禁止直接读取 process['env']。`);
+      violations.push(`${locPrefix(node)} [FORBIDDEN_PROCESS_ENV] Direct access to process['env'] is forbidden.`);
     }
     ts.forEachChild(node, visit);
   }
@@ -225,7 +225,7 @@ function scanScriptCrossAppUiViolations(code: string, ownerAppId: string, script
           if (targetApp !== ownerAppId) {
             const pos = sf.getLineAndCharacterOfPosition(arg0.getStart(sf));
             violations.push(
-              `(${scriptLabel} L${pos.line + 1}:${pos.character + 1}) [CROSS_APP_UI_ACTION_FORBIDDEN] 应用 "${ownerAppId}" 的前端禁止硬编码调用其他应用动作 "${actionId}"！跨应用 UI 协作必须使用声明式扩展点（window.omni.extensionBlocks / mountSections）、统一弹窗（window.omni.openModal），或在 <script type="module"> 中通过虚拟 import "@omniweaver/apps/${targetApp}" 声明依赖。`,
+              `(${scriptLabel} L${pos.line + 1}:${pos.character + 1}) [CROSS_APP_UI_ACTION_FORBIDDEN] App "${ownerAppId}" UI must not hardcode calls to cross-app action "${actionId}". Use declarative extension points (window.omni.mountControls / extensionBlocks / mountSections), window.omni.openModal, or a virtual import "@omniweaver/apps/${targetApp}" inside <script type="module">.`,
             );
           }
         }
@@ -235,7 +235,7 @@ function scanScriptCrossAppUiViolations(code: string, ownerAppId: string, script
         if (appRoute && appRoute[1] !== ownerAppId) {
           const pos = sf.getLineAndCharacterOfPosition(arg0.getStart(sf));
           violations.push(
-            `(${scriptLabel} L${pos.line + 1}:${pos.character + 1}) [CROSS_APP_UI_NAVIGATE_FORBIDDEN] 应用 "${ownerAppId}" 的前端禁止硬编码跳转其他应用路由 "${routeStr}"！若其他应用（如 "${appRoute[1]}"）需要在此界面提供入口，必须由该应用通过声明式扩展点（extensionBlocks 返回 navigate/sectionLink）动态注入，卸载后自动消失。`,
+            `(${scriptLabel} L${pos.line + 1}:${pos.character + 1}) [CROSS_APP_UI_NAVIGATE_FORBIDDEN] App "${ownerAppId}" UI must not hardcode navigation to cross-app route "${routeStr}". Have "${appRoute[1]}" contribute declarative navigation via extension points so uninstalling it leaves zero dead links.`,
           );
         }
       }
@@ -247,9 +247,29 @@ function scanScriptCrossAppUiViolations(code: string, ownerAppId: string, script
   return violations;
 }
 
+function resolveLocalAppFile(
+  appFiles: Record<string, string> | undefined,
+  entryPath: string | undefined,
+  spec: string,
+): string | undefined {
+  if (!appFiles) return undefined;
+  const cleanSpec = spec.split(/[?#]/)[0]?.trim() ?? '';
+  if (!cleanSpec || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/)/i.test(cleanSpec)) return undefined;
+  const baseDir = entryPath ? posix.dirname(entryPath) : '.';
+  const norm = posix.normalize(baseDir === '.' ? cleanSpec : posix.join(baseDir, cleanSpec)).replace(/^\.\//, '');
+  if (norm.startsWith('..')) return undefined;
+  if (appFiles[norm] !== undefined) return norm;
+  for (const ext of ['.js', '.ts', '.mjs']) {
+    if (appFiles[`${norm}${ext}`] !== undefined) return `${norm}${ext}`;
+  }
+  return undefined;
+}
+
+const HTML_LOCAL_STYLESHEET_RE = /<link\b([^>]*\brel\s*=\s*["']stylesheet["'][^>]*)>/gi;
+
 export function scanHtmlDependencies(
   html: string,
-  options?: { ownerAppId?: string },
+  options?: { ownerAppId?: string; appFiles?: Record<string, string>; entryPath?: string },
 ): {
   appDeps: string[];
   recordDeps: string[];
@@ -258,12 +278,44 @@ export function scanHtmlDependencies(
   const appDeps = new Set<string>();
   const recordDeps = new Set<string>();
   const violations: string[] = [];
+  const visitedLocal = new Set<string>();
+
+  const walkLocalModule = (filePath: string, code: string, label: string) => {
+    const scan = scanTypeScriptSource(code, label);
+    for (const a of scan.appDeps) appDeps.add(a);
+    for (const r of scan.recordDeps) recordDeps.add(r);
+    for (const v of scan.securityViolations) violations.push(`(${label}) ${v}`);
+    if (options?.ownerAppId) {
+      for (const v of scanScriptCrossAppUiViolations(code, options.ownerAppId, label)) {
+        violations.push(v);
+      }
+    }
+    if (!options?.appFiles) return;
+    for (const spec of scan.specifiers) {
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const targetPath = resolveLocalAppFile(options.appFiles, filePath, spec);
+      if (!targetPath || visitedLocal.has(targetPath)) continue;
+      visitedLocal.add(targetPath);
+      walkLocalModule(targetPath, options.appFiles[targetPath]!, `UI module ${targetPath}`);
+    }
+  };
+
   const scripts = extractHtmlModuleScripts(html);
   scripts.forEach((blk, idx) => {
+    const label = `HTML <script #${idx + 1}>`;
     const scan = scanTypeScriptSource(blk.code, `script_${idx + 1}.ts`);
     for (const a of scan.appDeps) appDeps.add(a);
     for (const r of scan.recordDeps) recordDeps.add(r);
-    for (const v of scan.securityViolations) violations.push(`(HTML <script #${idx + 1}>) ${v}`);
+    for (const v of scan.securityViolations) violations.push(`(${label}) ${v}`);
+    if (options?.appFiles) {
+      for (const spec of scan.specifiers) {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+        const targetPath = resolveLocalAppFile(options.appFiles, options.entryPath, spec);
+        if (!targetPath || visitedLocal.has(targetPath)) continue;
+        visitedLocal.add(targetPath);
+        walkLocalModule(targetPath, options.appFiles[targetPath]!, `UI module ${targetPath}`);
+      }
+    }
   });
 
   if (options?.ownerAppId) {
@@ -377,7 +429,7 @@ export function createAppCompiler(deps: CompilerDeps) {
           if (!exists) {
             throw new CompilerError(
               'RECORD_IMPORT_NOT_FOUND',
-              `引用的配置记录不存在: ${spec} (未找到已登记配置 ${parsed.id})`,
+              `Referenced configuration record not found: ${spec} (missing registered record ${parsed.id})`,
             );
           }
           virtualRecords.set(spec, parsed);
@@ -395,12 +447,12 @@ export function createAppCompiler(deps: CompilerDeps) {
 
         const target = targetId === app.id ? app : await deps.loadApp(targetId);
         if (!target) {
-          throw new CompilerError('APP_IMPORT_NOT_FOUND', `引用的应用不存在: ${spec}`);
+          throw new CompilerError('APP_IMPORT_NOT_FOUND', `Referenced application not found: ${spec}`);
         }
         const targetPath = filePath ?? target.manifest.entry ?? 'index.ts';
         const code = target.files[targetPath];
         if (typeof code !== 'string') {
-          throw new CompilerError('APP_FILE_MISSING', `应用 ${targetId} 中不存在文件 ${targetPath}`);
+          throw new CompilerError('APP_FILE_MISSING', `File "${targetPath}" does not exist in application "${targetId}"`);
         }
         virtualApps.set(spec, {
           code,
@@ -413,7 +465,7 @@ export function createAppCompiler(deps: CompilerDeps) {
 
     const entrySource = app.files[entryFile];
     if (typeof entrySource !== 'string') {
-      throw new CompilerError('APP_FILE_MISSING', `应用 ${app.id} 缺少代码文件 ${entryFile}`);
+      throw new CompilerError('APP_FILE_MISSING', `Application "${app.id}" is missing source file "${entryFile}"`);
     }
     await walk(entrySource, app, true, entryFile);
     return {
@@ -433,7 +485,7 @@ export function createAppCompiler(deps: CompilerDeps) {
     const source = app.files[filePath];
     if (typeof source !== 'string') {
       return {
-        diagnostics: [`应用 ${app.id} 缺少代码文件 ${filePath}`],
+        diagnostics: [`Application "${app.id}" is missing source file "${filePath}"`],
         appDeps: [],
         recordDeps: [],
       };
@@ -831,45 +883,89 @@ export function createAppCompiler(deps: CompilerDeps) {
 
   /**
    * Transforms `<script type="module">` blocks inside UI / Pages HTML using in-process `esbuild`,
-   * resolving `@omniweaver/records/*` to frozen RecordHandles and `@omniweaver/apps/*` to `window.omni.action` RPC stubs.
+   * inlines local `<link rel="stylesheet" href="./...">` stylesheets, bundles relative `./` / `../`
+   * local JS/TS modules from `options.appFiles`, and resolves `@omniweaver/records/*` to frozen
+   * RecordHandles and `@omniweaver/apps/*` to `window.omni.action` RPC stubs.
    */
-  async function compileHtmlPage(html: string, cacheTag = ''): Promise<{
+  async function compileHtmlPage(
+    html: string,
+    cacheTag = '',
+    options?: { appFiles?: Record<string, string>; entryPath?: string },
+  ): Promise<{
     html: string;
     appDeps: string[];
     recordDeps: string[];
   }> {
-    const scan = scanHtmlDependencies(html);
+    const appFiles = options?.appFiles;
+    const entryPath = options?.entryPath;
+    const scan = scanHtmlDependencies(html, { appFiles, entryPath });
     if (scan.securityViolations.length > 0) {
       throw new CompilerError('HTML_SCRIPT_SECURITY_VIOLATION', scan.securityViolations.join('\n'));
     }
-    const scripts = extractHtmlModuleScripts(html);
+
+    // Resolve and inline local relative stylesheets (`<link rel="stylesheet" href="./...">`)
+    const inlinedStyles: string[] = [];
+    let htmlWithStyles = html;
+    if (appFiles) {
+      HTML_LOCAL_STYLESHEET_RE.lastIndex = 0;
+      const replacements: Array<{ full: string; css: string; path: string }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = HTML_LOCAL_STYLESHEET_RE.exec(html)) !== null) {
+        const attrs = m[1] ?? '';
+        const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
+        const href = hrefMatch ? (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '').trim() : '';
+        if (!href || /^(?:https?:|data:|\/\/|\/)/i.test(href)) continue;
+        const resolvedCss = resolveLocalAppFile(appFiles, entryPath, href);
+        if (resolvedCss && typeof appFiles[resolvedCss] === 'string') {
+          replacements.push({ full: m[0], css: appFiles[resolvedCss]!, path: resolvedCss });
+          inlinedStyles.push(`${resolvedCss}:${appFiles[resolvedCss]!}`);
+        }
+      }
+      for (const rep of replacements) {
+        const styleTag = `<style data-omni-inlined="${rep.path.replace(/"/g, '&quot;')}">\n${rep.css}\n</style>`;
+        htmlWithStyles = htmlWithStyles.replace(rep.full, () => styleTag);
+      }
+    }
+
+    const scripts = extractHtmlModuleScripts(htmlWithStyles);
     if (!scripts.length) {
-      return { html, appDeps: [], recordDeps: [] };
+      return { html: htmlWithStyles, appDeps: [], recordDeps: [] };
     }
 
     const targetApps = new Map<string, CompileSourceApp>();
     for (const aId of scan.appDeps) {
       const a = await deps.loadApp(aId);
       if (!a) {
-        throw new CompilerError('APP_IMPORT_NOT_FOUND', `页面脚本引用的应用不存在: @omniweaver/apps/${aId}`);
+        throw new CompilerError('APP_IMPORT_NOT_FOUND', `Page script references unknown application: @omniweaver/apps/${aId}`);
       }
       targetApps.set(aId, a);
     }
     for (const rId of scan.recordDeps) {
       if (!(await deps.recordExists(rId))) {
-        throw new CompilerError('RECORD_IMPORT_NOT_FOUND', `页面脚本引用的配置记录不存在: ${rId}`);
+        throw new CompilerError('RECORD_IMPORT_NOT_FOUND', `Page script references missing configuration record: ${rId}`);
       }
     }
 
+    const localFilesHashPart = appFiles
+      ? Object.entries(appFiles)
+          .filter(([k]) => !k.endsWith('.html') && /\.(?:js|mjs|ts|css)$/i.test(k))
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => `${k}\0${v}`)
+          .join('\0')
+      : '';
     const cacheKey = createHash('sha256')
-      .update(`${cacheTag}\0${html}\0${[...targetApps.values()].map((a) => `${a.id}:${(a.manifest.actions ?? []).map((act) => act.name).join(',')}`).join('|')}`)
+      .update(
+        `${cacheTag}\0${html}\0${inlinedStyles.join('\0')}\0${localFilesHashPart}\0${[...targetApps.values()]
+          .map((a) => `${a.id}:${(a.manifest.actions ?? []).map((act) => act.name).join(',')}`)
+          .join('|')}`,
+      )
       .digest('hex');
     const cached = htmlCompileCache.get(cacheKey);
     if (cached !== undefined) {
       return { html: cached, appDeps: scan.appDeps, recordDeps: scan.recordDeps };
     }
 
-    let transformedHtml = html;
+    let transformedHtml = htmlWithStyles;
     for (const blk of scripts) {
       const browserPlugin: esbuild.Plugin = {
         name: 'omniweaver-virtual-browser',
@@ -913,6 +1009,27 @@ export function createAppCompiler(deps: CompilerDeps) {
             );
             return { contents: lines.join('\n'), loader: 'js' };
           });
+          if (appFiles) {
+            build.onResolve({ filter: /^\.\.?\// }, (args) => {
+              const importerPath =
+                args.namespace === 'omni-browser-local' ? args.importer : entryPath;
+              const resolved = resolveLocalAppFile(appFiles, importerPath, args.path);
+              if (!resolved) {
+                return { errors: [{ text: `Local UI module not found: "${args.path}" (imported from "${importerPath ?? 'inline'}")` }] };
+              }
+              return { path: resolved, namespace: 'omni-browser-local' };
+            });
+            build.onLoad({ filter: /.*/, namespace: 'omni-browser-local' }, (args) => {
+              const contents = appFiles[args.path];
+              if (typeof contents !== 'string') {
+                return { errors: [{ text: `Local UI module missing: "${args.path}"` }] };
+              }
+              return {
+                contents,
+                loader: args.path.endsWith('.ts') ? 'ts' : 'js',
+              };
+            });
+          }
         },
       };
 
@@ -920,7 +1037,7 @@ export function createAppCompiler(deps: CompilerDeps) {
         stdin: {
           contents: blk.code,
           loader: 'ts',
-          sourcefile: 'page-script.ts',
+          sourcefile: entryPath ? `${entryPath}.inline.ts` : 'page-script.ts',
         },
         bundle: true,
         format: 'esm',

@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     paths:
-      - 'registry/system/**'
       - 'registry/apps/**'
       - 'scripts/registry-index.ts'
   workflow_dispatch:

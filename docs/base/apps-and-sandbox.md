@@ -31,7 +31,7 @@
 - `tables`：声明式原生 PostgreSQL 表定义数组（保存应用时自动幂等同步并登记表所有权）；
 - `recordTypes`：声明本应用托管的配置记录类型（指定 `table`、`keyColumn`、`codeColumns`、`refFields`、`subscriptionColumn` 与关联子表 `childTables`，如 `pipelines` + `pipeline_nodes`）；
 - `extensionPoints` & `contributes`：声明扩展点与向侧边栏、系统设置或其他应用扩展点贡献的积木/区块；
-- `actions` & `skills`：应用方法契约（默认 `public: false`；`public: true` 暴露给业务 MCP `/api/mcp` 与 AI 助手）及配套 Markdown 规范文档（纯 Skill 应用可以只包含 `manifest.json` 和 `skills/*.md`）。
+- `actions` & `skills`：应用方法契约（默认 `public: false` 供内部前端/扩展点回调；`public: true` 标记为语义化领域方法供内置 AI 助手发现与外部 `/mcp` `app_actions_list({ publicOnly: true })` 检索）及配套 Markdown 规范文档（纯 Skill 应用可以只包含 `manifest.json` 和 `skills/*.md`）。
 
 ## 3. 配置指针登记、修订快照回滚与出边原子替换
 

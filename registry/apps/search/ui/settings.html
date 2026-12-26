@@ -1,0 +1,997 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title data-i18n="pageTitle">Search Engines · OmniWeaver</title>
+<style>
+  :root {
+    --bg: var(--omni-bg, #f8fafc);
+    --surface: var(--omni-surface, #ffffff);
+    --surface-2: var(--omni-surface-2, #f1f5f9);
+    --border: var(--omni-border, #e2e8f0);
+    --text: var(--omni-text, #0f172a);
+    --text-2: var(--omni-text-2, #334155);
+    --muted: var(--omni-muted, #64748b);
+    --on-solid: var(--omni-on-solid, #ffffff);
+    --accent: var(--omni-accent, #2563eb);
+    --accent-solid: var(--omni-accent-solid, #2563eb);
+    --accent-solid-hover: var(--omni-accent-solid-hover, #1d4ed8);
+    --accent-soft: var(--omni-accent-soft, #eff6ff);
+    --ring: var(--omni-ring, rgba(37, 99, 235, 0.16));
+    --ok: var(--omni-ok, #15803d);
+    --ok-soft: var(--omni-ok-soft, #dcfce7);
+    --warn: var(--omni-warn, #b45309);
+    --warn-soft: var(--omni-warn-soft, #fef3c7);
+    --warn-border: var(--omni-warn-border, #fcd34d);
+    --danger: var(--omni-danger, #b91c1c);
+    --danger-soft: var(--omni-danger-soft, #fee2e2);
+    --shadow-sm: var(--omni-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.05));
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--omni-font, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100dvh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: var(--omni-page-max, 1080px); margin: 0 auto; width: 100%; padding: 22px 28px 44px; }
+  .top-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { margin: 0; font-size: 16px; font-weight: 650; }
+  .sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 13px 15px; }
+  .kpi-lbl { font-size: 12px; color: var(--muted); }
+  .kpi-val { margin-top: 4px; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+  .kpi-sub { font-size: 11.5px; font-weight: 400; color: var(--muted); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .card-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; }
+  .card-sub { margin: 3px 0 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface);
+    outline: none;
+    font-family: inherit;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+  .btn {
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-sm { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+  .btn-primary { background: var(--accent-solid); color: var(--on-solid); border-color: var(--accent-solid); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+  .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); font-weight: 600; }
+  .test-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .test-bar .q-inp { flex: 1 1 260px; min-width: 180px; }
+  .chk-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .res-box { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 12px 14px; font-size: 12.5px; display: none; }
+  .res-box.show { display: block; }
+  .trace-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding-bottom: 9px; margin-bottom: 10px; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .hit-item { padding: 8px 0; border-top: 1px solid var(--border); }
+  .hit-item:first-child { border-top: 0; padding-top: 0; }
+  .hit-title { font-weight: 600; color: var(--accent); text-decoration: none; font-size: 13px; word-break: break-word; }
+  .hit-title:hover { text-decoration: underline; }
+  .hit-meta { font-size: 11.5px; color: var(--muted); margin-left: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .hit-snip { margin-top: 3px; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+  .hit-content { margin-top: 6px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); padding: 7px 10px; font-size: 11.5px; }
+  .hit-content pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); max-height: 180px; overflow-y: auto; }
+  .flt-bar { display: inline-flex; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 8px; }
+  .flt-btn { border: 0; background: transparent; color: var(--muted); padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer; }
+  .flt-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+  .prov-list { display: flex; flex-direction: column; gap: 9px; }
+  .prov-item { border: 1px solid var(--border); border-radius: 11px; background: var(--bg); padding: 12px 14px; container-type: inline-size; }
+  .prov-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .prov-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 280px; }
+  .rank-badge {
+    width: 28px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .rank-badge.on { background: var(--accent-solid); color: var(--on-solid); }
+  .rank-badge.off { border: 1px solid var(--border); color: var(--muted); }
+  .prov-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .prov-name { font-size: 13.5px; font-weight: 650; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .pill-muted { background: var(--surface-2); color: var(--muted); }
+  .pill-ok { background: var(--ok-soft); color: var(--ok); }
+  .pill-warn { background: var(--warn-soft); color: var(--warn); }
+  .pill-danger { background: var(--danger-soft); color: var(--danger); }
+  .pill-quota { background: var(--accent-soft); color: var(--accent); font-variant-numeric: tabular-nums; }
+  .prov-hint { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
+  .prov-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .err-strip {
+    margin-top: 9px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    word-break: break-all;
+  }
+  .err-link { color: var(--danger); text-decoration: underline; cursor: pointer; font-family: var(--omni-font, sans-serif); font-weight: 600; }
+  .drawer { margin-top: 11px; padding-top: 11px; border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+  .field input, .field select, .field textarea { width: 100%; background: var(--surface); }
+  .key-pool-box { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; }
+  .key-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .key-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11.5px;
+    color: var(--text);
+  }
+  .key-chip-idx { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .key-chip-mask { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .key-chip-del {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0 3px;
+    font-size: 13px;
+    line-height: 1;
+    border-radius: 4px;
+  }
+  .key-chip-del:hover { color: var(--danger); background: var(--danger-soft); }
+  .chk-col { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--text); justify-content: center; }
+  .drawer-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; grid-column: 1 / -1; padding-top: 4px; }
+  .status-msg { font-size: 12px; margin-right: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 10px 8px 0; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  @media (max-width: 900px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 767px) {
+    .wrap { padding: 14px 12px 36px; }
+    .card { padding: 14px; }
+    .test-bar { flex-direction: column; align-items: stretch; }
+    .test-bar select, .test-bar .btn, .test-bar .chk-pill { width: 100%; justify-content: center; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top-head">
+    <div>
+      <h1 data-i18n="title">Search Infrastructure</h1>
+      <p class="sub" data-i18n="sub"></p>
+    </div>
+    <div id="studio-ext-controls"></div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-lbl" data-i18n="kpiActive"></div>
+      <div class="kpi-val"><span id="kpi-active">0</span><span class="kpi-sub" id="kpi-total"></span></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-lbl" data-i18n="kpiPrimary"></div>
+      <div class="kpi-val" style="font-size:14.5px;" id="kpi-primary">—</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-lbl" data-i18n="kpiCache"></div>
+      <div class="kpi-val"><span id="kpi-cache-size">0</span><span class="kpi-sub" id="kpi-cache-sub"></span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head" style="margin-bottom:10px;">
+      <h2 data-i18n="testTitle"></h2>
+    </div>
+    <div class="test-bar">
+      <input id="q-input" class="q-inp" type="text" value="OmniWeaver MCP architecture" data-i18n-placeholder="testPlaceholder" />
+      <select id="q-provider"></select>
+      <select id="q-time">
+        <option value="any" data-i18n="optTimeAny"></option>
+        <option value="day" data-i18n="optTimeDay"></option>
+        <option value="week" data-i18n="optTimeWeek"></option>
+        <option value="month" data-i18n="optTimeMonth"></option>
+        <option value="year" data-i18n="optTimeYear"></option>
+      </select>
+      <label class="chk-pill">
+        <input id="q-content" type="checkbox" />
+        <span data-i18n="lblIncludeContent"></span>
+      </label>
+      <button id="btn-search" type="button" class="btn btn-primary" data-i18n="btnRunSearch"></button>
+    </div>
+    <div id="search-res" class="res-box"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 data-i18n="queueTitle"></h2>
+        <p class="card-sub" data-i18n="queueSub"></p>
+      </div>
+      <div class="flt-bar" id="flt-bar">
+        <button type="button" class="flt-btn active" data-flt="all"></button>
+        <button type="button" class="flt-btn" data-flt="builtin"></button>
+        <button type="button" class="flt-btn" data-flt="api"></button>
+      </div>
+    </div>
+    <div id="prov-list" class="prov-list"></div>
+  </div>
+</div>
+
+<script>
+const i18n = (window.omni && window.omni.i18n) || {
+  locale: 'en',
+  t: (k, p) => {
+    const b = (window.__OMNI_APP_LOCALES__ && window.__OMNI_APP_LOCALES__.messages) || {};
+    let s = (b.en && b.en[k]) || k;
+    if (p) for (const [pk, pv] of Object.entries(p)) s = s.replaceAll('{' + pk + '}', String(pv));
+    return s;
+  },
+  applyDom: () => {},
+  onChange: () => () => {},
+};
+const t = (k, p) => i18n.t(k, p);
+const $ = (id) => document.getElementById(id);
+
+function esc(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+const state = {
+  items: [],
+  browserProviders: [],
+  cache: { size: 0, maxEntries: 500 },
+  filter: 'all',
+  expandedId: null,
+};
+
+function applyStaticI18n() {
+  document.documentElement.lang = i18n.locale || 'en';
+  if (typeof i18n.applyDom === 'function') i18n.applyDom(document);
+}
+
+function renderProviderSelect() {
+  const sel = $('q-provider');
+  const prev = sel.value || '';
+  const opts = ['<option value="">' + esc(t('optAuto')) + '</option>'];
+  for (const p of state.items) {
+    opts.push('<option value="' + esc(p.providerId) + '">' + esc(p.name) + ' (' + esc(p.providerId) + ')</option>');
+  }
+  sel.innerHTML = opts.join('');
+  if (prev) sel.value = prev;
+}
+
+function renderKpisAndFilters() {
+  const enabledList = state.items.filter((p) => p.enabled);
+  const primary = enabledList.find((p) => p.status !== 'cooldown' && p.status !== 'failed') || enabledList[0];
+  $('kpi-active').textContent = String(enabledList.length);
+  $('kpi-total').textContent = t('kpiTotalSuffix', { total: state.items.length });
+  $('kpi-primary').textContent = primary ? primary.name : t('kpiNone');
+  $('kpi-cache-size').textContent = String(state.cache.size || 0);
+  $('kpi-cache-sub').textContent = t('kpiCacheSub', {
+    max: state.cache.maxEntries || 500,
+  });
+
+  const builtinCnt = state.items.filter((p) => p.kind === 'builtin').length;
+  const apiCnt = state.items.filter((p) => p.kind === 'api').length;
+  $('flt-bar').querySelectorAll('[data-flt]').forEach((btn) => {
+    const f = btn.getAttribute('data-flt');
+    btn.classList.toggle('active', f === state.filter);
+    if (f === 'all') btn.textContent = t('fltAll', { n: state.items.length });
+    else if (f === 'builtin') btn.textContent = t('fltBuiltin', { n: builtinCnt });
+    else btn.textContent = t('fltApi', { n: apiCnt });
+  });
+}
+
+function statusPillHtml(p) {
+  if (!p.enabled) {
+    const label = p.requiresApiKey && !p.hasSecret ? t('stKeyNeeded') : t('stDisabled');
+    return '<span class="pill pill-muted">' + esc(label) + '</span>';
+  }
+  if (p.status === 'cooldown') {
+    return '<span class="pill pill-warn">' + esc(t('stCooldown', { sec: p.cooldownRemainingSec || 0 })) + '</span>';
+  }
+  if (p.consecutiveFailures > 0 || p.status === 'failed') {
+    return '<span class="pill pill-danger">' + esc(t('stFailed', { n: Math.max(1, p.consecutiveFailures || 1) })) + '</span>';
+  }
+  if (p.avgLatencyMs > 0) {
+    return '<span class="pill pill-ok">' + esc(t('stHealthy')) + '</span>';
+  }
+  return '<span class="pill pill-ok">' + esc(t('stReady')) + '</span>';
+}
+
+function quotaPillHtml(p) {
+  const q = p.quota;
+  const kc = Number(p.keyCount || 0);
+  if (q && typeof q.remaining === 'number') {
+    const remStr = Number(q.remaining).toLocaleString();
+    const hasLim = typeof q.limit === 'number' && q.limit > 0 && q.limit >= q.remaining;
+    let label;
+    if (kc >= 2) {
+      label = hasLim
+        ? t('quotaMultiRatio', { n: kc, rem: remStr, lim: Number(q.limit).toLocaleString() })
+        : t('quotaMultiLeft', { n: kc, rem: remStr });
+    } else {
+      label = hasLim
+        ? t('quotaRatio', { rem: remStr, lim: Number(q.limit).toLocaleString() })
+        : t('quotaLeftOnly', { rem: remStr });
+    }
+    let cls = 'pill-quota';
+    if (q.remaining <= 0) cls = 'pill-danger';
+    else if (hasLim && q.remaining / q.limit <= 0.1) cls = 'pill-warn';
+    const tip = (q.plan ? t('quotaPlanPrefix', { plan: q.plan }) : '') + label;
+    return '<span class="pill ' + cls + '" title="' + esc(tip) + '">' + esc(label) + '</span>';
+  }
+  if (kc >= 2) {
+    const stratLbl = p.keyStrategy === 'round_robin'
+      ? t('keysPoolRr', { n: kc })
+      : t('keysPoolExhaust', { n: kc });
+    return '<span class="pill pill-quota">' + esc(stratLbl) + '</span>';
+  }
+  return '';
+}
+
+function quotaFooterText(p) {
+  const q = p.quota;
+  if (!q || typeof q.remaining !== 'number') return '';
+  const kc = Number(p.keyCount || 0);
+  const remStr = Number(q.remaining).toLocaleString();
+  const hasLim = typeof q.limit === 'number' && q.limit > 0 && q.limit >= q.remaining;
+  const body = kc >= 2
+    ? (hasLim
+        ? t('quotaMultiRatio', { n: kc, rem: remStr, lim: Number(q.limit).toLocaleString() })
+        : t('quotaMultiLeft', { n: kc, rem: remStr }))
+    : (hasLim
+        ? t('quotaRatio', { rem: remStr, lim: Number(q.limit).toLocaleString() })
+        : t('quotaLeftOnly', { rem: remStr }));
+  return (q.plan ? t('quotaPlanPrefix', { plan: q.plan }) : '') + body;
+}
+
+function singleKeyQuotaHtml(kq) {
+  if (!kq || typeof kq.remaining !== 'number') return '';
+  const remStr = Number(kq.remaining).toLocaleString();
+  const hasLim = typeof kq.limit === 'number' && kq.limit > 0 && kq.limit >= kq.remaining;
+  const txt = hasLim ? (remStr + ' / ' + Number(kq.limit).toLocaleString()) : remStr;
+  let cls = 'pill-quota';
+  if (kq.remaining <= 0) cls = 'pill-danger';
+  else if (hasLim && kq.remaining / kq.limit <= 0.1) cls = 'pill-warn';
+  return '<span class="pill ' + cls + '" style="padding:1px 6px;font-size:10.5px;">' + esc(txt) + '</span>';
+}
+
+function renderCustomSchemaFields(p) {
+  const fields = Array.isArray(p.settingsSchema) ? p.settingsSchema : [];
+  const cfg = (p.config && typeof p.config === 'object') ? p.config : {};
+  return fields.map((f) => {
+    const val = cfg[f.key] !== undefined && cfg[f.key] !== null ? cfg[f.key] : (f.defaultValue ?? '');
+    if (f.kind === 'select' && Array.isArray(f.options)) {
+      return (
+        '<label class="field"><span>' + esc(f.label) + '</span>' +
+        '<select data-cfg-key="' + esc(f.key) + '">' +
+        f.options.map((o) => '<option value="' + esc(o.value) + '"' + (String(val) === String(o.value) ? ' selected' : '') + '>' + esc(o.label) + '</option>').join('') +
+        '</select></label>'
+      );
+    }
+    return (
+      '<label class="field"><span>' + esc(f.label) + '</span>' +
+      '<input type="' + (f.kind === 'number' ? 'number' : 'text') + '" data-cfg-key="' + esc(f.key) + '" placeholder="' + esc(f.placeholder || '') + '" value="' + esc(val) + '" />' +
+      '</label>'
+    );
+  }).join('');
+}
+
+function renderProviderList() {
+  const listEl = $('prov-list');
+  if (state.items.length === 0) {
+    listEl.innerHTML =
+      '<div style="padding:28px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">' +
+        '<div style="font-size:14.5px;font-weight:600;color:var(--text);">' + esc(t('emptyTitle')) + '</div>' +
+        '<div style="font-size:13px;color:var(--muted);max-width:520px;line-height:1.55;">' + esc(t('emptySub')) + '</div>' +
+        '<button type="button" class="btn btn-primary" id="btn-empty-market" style="margin-top:4px;">' + esc(t('btnGoMarket')) + '</button>' +
+      '</div>';
+    const goBtn = $('btn-empty-market');
+    if (goBtn) {
+      goBtn.onclick = () => window.omni.navigate('apps', { tab: 'market' });
+    }
+    return;
+  }
+  let rank = 0;
+  const html = state.items.map((p, idx) => {
+    if (p.enabled) rank += 1;
+    if (state.filter !== 'all' && p.kind !== state.filter) return '';
+    const isExp = state.expandedId === p.providerId;
+    const rankHtml = p.enabled
+      ? '<span class="rank-badge on">#' + rank + '</span>'
+      : '<span class="rank-badge off">—</span>';
+
+    const showHeal = p.kind === 'builtin' && (p.consecutiveFailures > 0 || p.status === 'failed' || p.lastError);
+    const healBtn = showHeal
+      ? '<button type="button" class="btn btn-sm btn-warn" data-heal="' + esc(p.providerId) + '">' + esc(t('btnAiHeal')) + '</button>'
+      : '';
+    const cdBtn = p.status === 'cooldown'
+      ? '<button type="button" class="btn btn-sm" data-uncd="' + esc(p.providerId) + '">' + esc(t('btnResetCd')) + '</button>'
+      : '';
+
+    let drawerHtml = '';
+    if (isExp) {
+      let secretField = '';
+      let strategyField = '';
+      if (p.kind === 'api' || p.requiresApiKey) {
+        const keys = Array.isArray(p.apiKeys) ? p.apiKeys : [];
+        let poolListHtml = '';
+        if (keys.length > 0) {
+          const chips = keys.map((k, kIdx) => {
+            const cdBadge = k.cooldownRemainingSec > 0
+              ? '<span class="pill pill-warn" style="padding:1px 6px;font-size:10.5px;" title="' + esc(k.lastError || '') + '">' + esc(t('keyCooldownTag', { sec: k.cooldownRemainingSec })) + '</span>'
+              : '';
+            return (
+              '<span class="key-chip">' +
+                '<span class="key-chip-idx">#' + (kIdx + 1) + '</span>' +
+                '<span class="key-chip-mask">' + esc(k.mask) + '</span>' +
+                singleKeyQuotaHtml(k.quota) +
+                cdBadge +
+                '<button type="button" class="key-chip-del" data-del-key="' + esc(k.id) + '" data-del-prov="' + esc(p.providerId) + '" title="' + esc(t('btnRemoveOneKey')) + '">×</button>' +
+              '</span>'
+            );
+          }).join('');
+          poolListHtml =
+            '<div class="key-pool-box">' +
+              '<span style="font-size:12px;color:var(--muted);">' + esc(t('lblSavedKeys', { n: keys.length })) + '</span>' +
+              '<div class="key-chip-list">' + chips + '</div>' +
+            '</div>';
+        }
+
+        secretField =
+          poolListHtml +
+          '<label class="field"><span>' + esc(keys.length > 0 ? t('lblAddApiKey') : t('lblApiKey')) + '</span>' +
+            '<textarea rows="1" data-secret-inp="' + esc(p.providerId) + '" placeholder="' + esc(keys.length > 0 ? t('phAddMoreKeys') : t('phApiKeyFirst')) + '" style="resize:vertical;min-height:35px;line-height:1.45;"></textarea>' +
+          '</label>';
+
+        const showStrat = keys.length >= 2;
+        const curStrat = p.keyStrategy === 'round_robin' ? 'round_robin' : 'exhaust_first';
+        strategyField =
+          '<label class="field" data-strat-wrap="' + esc(p.providerId) + '"' + (showStrat ? '' : ' style="display:none;"') + '>' +
+            '<span>' + esc(t('lblKeyStrategy')) + '</span>' +
+            '<select data-strat-sel="' + esc(p.providerId) + '">' +
+              '<option value="exhaust_first"' + (curStrat === 'exhaust_first' ? ' selected' : '') + '>' + esc(t('optStrategyExhaust')) + '</option>' +
+              '<option value="round_robin"' + (curStrat === 'round_robin' ? ' selected' : '') + '>' + esc(t('optStrategyRr')) + '</option>' +
+            '</select>' +
+          '</label>';
+      }
+      let browserField = '';
+      if (p.browserCapability !== 'none') {
+        const bpOpts = [];
+        if (p.browserCapability !== 'required') {
+          bpOpts.push('<option value=""' + (!p.browserProvider ? ' selected' : '') + '>' + esc(t('optHttpOnly')) + '</option>');
+        }
+        for (const bp of state.browserProviders) {
+          const sel = p.browserProvider === bp.id ? ' selected' : '';
+          bpOpts.push('<option value="' + esc(bp.id) + '"' + sel + '>' + esc(bp.label || bp.id) + (bp.available === false ? ' (N/A)' : '') + '</option>');
+        }
+        browserField =
+          '<label class="field"><span>' + esc(t('lblBrowser')) + '</span>' +
+          '<select data-bp-sel="' + esc(p.providerId) + '">' + bpOpts.join('') + '</select></label>';
+      }
+
+      drawerHtml =
+        '<div class="drawer" data-drawer="' + esc(p.providerId) + '">' +
+          secretField +
+          strategyField +
+          browserField +
+          renderCustomSchemaFields(p) +
+          '<div class="chk-col">' +
+            '<label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;">' +
+              '<input type="checkbox" data-proxy-chk="' + esc(p.providerId) + '"' + (p.useProxy ? ' checked' : '') + ' />' +
+              '<span>' + esc(t('lblUseProxy')) + '</span>' +
+            '</label>' +
+            (p.kind === 'builtin'
+              ? '<label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;">' +
+                  '<input type="checkbox" data-heal-chk="' + esc(p.providerId) + '"' + (p.autoHeal ? ' checked' : '') + ' />' +
+                  '<span>' + esc(t('lblAutoHeal')) + '</span>' +
+                '</label>'
+              : '') +
+          '</div>' +
+          '<div class="drawer-foot">' +
+            '<span class="status-msg" data-st-msg="' + esc(p.providerId) + '" style="color:var(--muted);">' + esc(quotaFooterText(p)) + '</span>' +
+            (p.kind === 'api' && p.hasSecret
+              ? '<button type="button" class="btn btn-sm" data-clr-key="' + esc(p.providerId) + '">' + esc(t('btnClearKey')) + '</button>'
+              : '') +
+            (p.supportsQuotaCheck && p.hasSecret
+              ? '<button type="button" class="btn btn-sm" data-quota-btn="' + esc(p.providerId) + '">' + esc(t('btnCheckQuota')) + '</button>'
+              : '') +
+            '<button type="button" class="btn btn-sm" data-test-btn="' + esc(p.providerId) + '">' + esc(t('btnTestSingle')) + '</button>' +
+            '<button type="button" class="btn btn-sm btn-primary" data-save-btn="' + esc(p.providerId) + '">' + esc(t('btnSaveCfg')) + '</button>' +
+          '</div>' +
+        '</div>';
+    }
+
+    const errHtml = p.lastError
+      ? '<div class="err-strip"><span>' + esc(p.lastError) + '</span>' +
+        (p.healNavigate
+          ? '<span class="err-link" data-jump-heal="' + esc(p.providerId) + '">' + esc(t('lnkLastHeal')) + '</span>'
+          : '') +
+        '</div>'
+      : '';
+
+    return (
+      '<div class="prov-item">' +
+        '<div class="prov-top">' +
+          '<div class="prov-left">' +
+            rankHtml +
+            '<div style="min-width:0;">' +
+              '<div class="prov-title-row">' +
+                '<span class="prov-name">' + esc(p.name) + '</span>' +
+                (p.badge ? '<span class="pill pill-muted">' + esc(p.badge) + '</span>' : '') +
+                quotaPillHtml(p) +
+                statusPillHtml(p) +
+              '</div>' +
+              (p.quotaHint ? '<div class="prov-hint">' + esc(p.quotaHint) + '</div>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="prov-actions">' +
+            healBtn +
+            cdBtn +
+            '<button type="button" class="btn btn-sm" data-move-up="' + idx + '"' + (idx === 0 ? ' disabled' : '') + ' title="' + esc(t('btnMoveUp')) + '">↑</button>' +
+            '<button type="button" class="btn btn-sm" data-move-dn="' + idx + '"' + (idx === state.items.length - 1 ? ' disabled' : '') + ' title="' + esc(t('btnMoveDown')) + '">↓</button>' +
+            '<button type="button" class="btn btn-sm" data-exp-btn="' + esc(p.providerId) + '">' + esc(isExp ? t('btnConfigClose') : t('btnConfigOpen')) + '</button>' +
+            '<input type="checkbox" data-en-chk="' + esc(p.providerId) + '"' + (p.enabled ? ' checked' : '') + ' style="cursor:pointer;width:15px;height:15px;" />' +
+          '</div>' +
+        '</div>' +
+        errHtml +
+        drawerHtml +
+      '</div>'
+    );
+  }).join('');
+
+  const activeKeyPid =
+    document.activeElement && document.activeElement.getAttribute
+      ? document.activeElement.getAttribute('data-secret-inp')
+      : null;
+  const savedDrafts = {};
+  listEl.querySelectorAll('[data-secret-inp]').forEach((el) => {
+    if (el.value) savedDrafts[el.getAttribute('data-secret-inp')] = el.value;
+  });
+
+  listEl.innerHTML = html || '<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">' + esc(t('emptyFilter')) + '</div>';
+
+  Object.keys(savedDrafts).forEach((pid) => {
+    const inp = listEl.querySelector('[data-secret-inp="' + pid + '"]');
+    if (inp) {
+      inp.value = savedDrafts[pid];
+      const wrap = listEl.querySelector('[data-strat-wrap="' + pid + '"]');
+      const item = state.items.find((x) => x.providerId === pid);
+      if (wrap && item) {
+        const existingCnt = Array.isArray(item.apiKeys) ? item.apiKeys.length : 0;
+        const typedCnt = inp.value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean).length;
+        wrap.style.display = (existingCnt + typedCnt >= 2) ? '' : 'none';
+      }
+    }
+  });
+  if (activeKeyPid) {
+    const focusEl = listEl.querySelector('[data-secret-inp="' + activeKeyPid + '"]');
+    if (focusEl) focusEl.focus();
+  }
+
+  listEl.querySelectorAll('[data-exp-btn]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.getAttribute('data-exp-btn');
+      state.expandedId = state.expandedId === id ? null : id;
+      renderProviderList();
+    };
+  });
+
+  listEl.querySelectorAll('[data-move-up]').forEach((btn) => {
+    btn.onclick = async () => {
+      const idx = Number(btn.getAttribute('data-move-up'));
+      if (idx <= 0) return;
+      const tmp = state.items[idx - 1];
+      state.items[idx - 1] = state.items[idx];
+      state.items[idx] = tmp;
+      renderKpisAndFilters();
+      renderProviderList();
+      await window.omni.action('search.reorder_providers', { orderedIds: state.items.map((x) => x.providerId) });
+      await loadAll();
+    };
+  });
+
+  listEl.querySelectorAll('[data-move-dn]').forEach((btn) => {
+    btn.onclick = async () => {
+      const idx = Number(btn.getAttribute('data-move-dn'));
+      if (idx >= state.items.length - 1) return;
+      const tmp = state.items[idx + 1];
+      state.items[idx + 1] = state.items[idx];
+      state.items[idx] = tmp;
+      renderKpisAndFilters();
+      renderProviderList();
+      await window.omni.action('search.reorder_providers', { orderedIds: state.items.map((x) => x.providerId) });
+      await loadAll();
+    };
+  });
+
+  listEl.querySelectorAll('[data-en-chk]').forEach((chk) => {
+    chk.onchange = async () => {
+      const pid = chk.getAttribute('data-en-chk');
+      chk.disabled = true;
+      try {
+        await window.omni.action('search.providers_save', { providerId: pid, enabled: chk.checked });
+        await loadAll();
+      } finally {
+        chk.disabled = false;
+      }
+    };
+  });
+
+  listEl.querySelectorAll('[data-uncd]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-uncd');
+      btn.disabled = true;
+      await window.omni.action('search.clear_cooldown', { providerId: pid });
+      await loadAll();
+    };
+  });
+
+  listEl.querySelectorAll('[data-heal]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-heal');
+      await window.omni.runAction(
+        {
+          action: 'search.heal_provider',
+          pendingLabel: t('btnHealing'),
+          input: { providerId: pid, async: true },
+        },
+        { button: btn },
+      );
+    };
+  });
+
+  listEl.querySelectorAll('[data-jump-heal]').forEach((el) => {
+    el.onclick = () => {
+      const pid = el.getAttribute('data-jump-heal');
+      const item = state.items.find((x) => x.providerId === pid);
+      if (item && item.healNavigate) {
+        window.omni.runAction({ navigate: item.healNavigate });
+      }
+    };
+  });
+
+  listEl.querySelectorAll('[data-clr-key]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-clr-key');
+      btn.disabled = true;
+      await window.omni.action('search.providers_save', { providerId: pid, clearApiKey: true, enabled: false });
+      await loadAll();
+    };
+  });
+
+  listEl.querySelectorAll('[data-del-key]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-del-prov');
+      const kid = btn.getAttribute('data-del-key');
+      btn.disabled = true;
+      await window.omni.action('search.providers_save', { providerId: pid, removeKeyIds: [kid] });
+      await loadAll();
+    };
+  });
+
+  listEl.querySelectorAll('[data-secret-inp]').forEach((inp) => {
+    inp.oninput = () => {
+      const pid = inp.getAttribute('data-secret-inp');
+      const item = state.items.find((x) => x.providerId === pid);
+      const wrap = listEl.querySelector('[data-strat-wrap="' + pid + '"]');
+      if (!wrap || !item) return;
+      const existingCnt = Array.isArray(item.apiKeys) ? item.apiKeys.length : 0;
+      const typedCnt = inp.value.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean).length;
+      wrap.style.display = (existingCnt + typedCnt >= 2) ? '' : 'none';
+    };
+  });
+
+  listEl.querySelectorAll('[data-save-btn]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-save-btn');
+      const item = state.items.find((x) => x.providerId === pid);
+      const drawer = listEl.querySelector('[data-drawer="' + pid + '"]');
+      const msgEl = listEl.querySelector('[data-st-msg="' + pid + '"]');
+      if (!drawer || !item) return;
+
+      const secretInp = drawer.querySelector('[data-secret-inp="' + pid + '"]');
+      const stratSel = drawer.querySelector('[data-strat-sel="' + pid + '"]');
+      const bpSel = drawer.querySelector('[data-bp-sel="' + pid + '"]');
+      const proxyChk = drawer.querySelector('[data-proxy-chk="' + pid + '"]');
+      const healChk = drawer.querySelector('[data-heal-chk="' + pid + '"]');
+      const configPatch = {};
+      drawer.querySelectorAll('[data-cfg-key]').forEach((inp) => {
+        const k = inp.getAttribute('data-cfg-key');
+        configPatch[k] = inp.type === 'number' ? Number(inp.value) : inp.value;
+      });
+
+      const payload = {
+        providerId: pid,
+        useProxy: proxyChk ? proxyChk.checked : item.useProxy,
+        configPatch,
+      };
+      if (stratSel) payload.keyStrategy = stratSel.value;
+      if (bpSel) payload.browserProvider = bpSel.value;
+      if (healChk) payload.autoHeal = healChk.checked;
+      if (secretInp && secretInp.value.trim()) {
+        payload.apiKey = secretInp.value.trim();
+        payload.enabled = true;
+      }
+
+      btn.disabled = true;
+      btn.textContent = t('btnSavingCfg');
+      try {
+        await window.omni.action('search.providers_save', payload);
+        if (payload.apiKey && item.supportsQuotaCheck) {
+          await window.omni.action('search.quotas_get', { providerId: pid, fresh: true }).catch(() => {});
+        }
+        await loadAll();
+        const nextMsg = $('prov-list').querySelector('[data-st-msg="' + pid + '"]');
+        if (nextMsg) {
+          nextMsg.style.color = 'var(--ok)';
+          nextMsg.textContent = t('msgSaved', { name: item.name });
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = err && err.message ? err.message : String(err);
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t('btnSaveCfg');
+      }
+    };
+  });
+
+  listEl.querySelectorAll('[data-test-btn]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-test-btn');
+      const drawer = listEl.querySelector('[data-drawer="' + pid + '"]');
+      const msgEl = listEl.querySelector('[data-st-msg="' + pid + '"]');
+      const bpSel = drawer ? drawer.querySelector('[data-bp-sel="' + pid + '"]') : null;
+      const proxyChk = drawer ? drawer.querySelector('[data-proxy-chk="' + pid + '"]') : null;
+      const secretInp = drawer ? drawer.querySelector('[data-secret-inp="' + pid + '"]') : null;
+      const candidateConfig = {};
+      if (drawer) {
+        drawer.querySelectorAll('[data-cfg-key]').forEach((inp) => {
+          const k = inp.getAttribute('data-cfg-key');
+          candidateConfig[k] = inp.type === 'number' ? Number(inp.value) : inp.value;
+        });
+      }
+
+      btn.disabled = true;
+      btn.textContent = t('btnTestingSingle');
+      try {
+        const res = await window.omni.action('search.test_provider', {
+          providerId: pid,
+          query: $('q-input').value.trim() || 'OpenAI announcement',
+          includeContent: $('q-content').checked,
+          ...(proxyChk ? { useProxy: proxyChk.checked } : {}),
+          ...(bpSel ? { browserProvider: bpSel.value } : {}),
+          ...(secretInp && secretInp.value.trim() ? { candidateApiKey: secretInp.value.trim() } : {}),
+          candidateConfig,
+        });
+        const out = (res && res.output) || {};
+        await loadAll({ skipAutoQuota: true });
+        const nextMsg = $('prov-list').querySelector('[data-st-msg="' + pid + '"]');
+        if (nextMsg) {
+          if (out.ok) {
+            nextMsg.style.color = 'var(--ok)';
+            nextMsg.textContent = t('msgTestOk', { n: out.validCount || 0, ms: out.latencyMs || 0 });
+          } else {
+            nextMsg.style.color = 'var(--danger)';
+            nextMsg.textContent = t('msgTestFail', { err: out.error || '0 results' });
+          }
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = t('msgTestFail', { err: err && err.message ? err.message : String(err) });
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t('btnTestSingle');
+      }
+    };
+  });
+
+  listEl.querySelectorAll('[data-quota-btn]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-quota-btn');
+      const msgEl = listEl.querySelector('[data-st-msg="' + pid + '"]');
+      btn.disabled = true;
+      btn.textContent = t('btnCheckingQuota');
+      try {
+        const res = await window.omni.action('search.quotas_get', { providerId: pid, fresh: true });
+        const out = (res && res.output) || {};
+        const errText = out.errors && out.errors[pid];
+        await loadAll({ skipAutoQuota: true });
+        if (errText) {
+          const nextMsg = $('prov-list').querySelector('[data-st-msg="' + pid + '"]');
+          if (nextMsg) {
+            nextMsg.style.color = 'var(--danger)';
+            nextMsg.textContent = t('msgQuotaFailed', { err: errText });
+          }
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = t('msgQuotaFailed', { err: err && err.message ? err.message : String(err) });
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = t('btnCheckQuota');
+      }
+    };
+  });
+}
+
+async function runLiveSearch() {
+  const q = $('q-input').value.trim();
+  if (!q) return;
+  const btn = $('btn-search');
+  const box = $('search-res');
+  btn.disabled = true;
+  btn.textContent = t('btnSearching');
+  box.classList.add('show');
+  box.innerHTML = '<div style="color:var(--muted);">' + esc(t('btnSearching')) + '</div>';
+
+  try {
+    const prov = $('q-provider').value;
+    const res = await window.omni.action('search.query', {
+      query: q,
+      timeRange: $('q-time').value,
+      includeContent: $('q-content').checked,
+      limit: 6,
+      ...(prov ? { provider: prov, fresh: true } : {}),
+    });
+    const out = (res && res.output) || {};
+    const trace = Array.isArray(out.fallbackTrace) ? out.fallbackTrace : [];
+    const traceChips = out.cached
+      ? '<span class="pill pill-ok">' + esc(t('traceCached', { ms: out.latencyMs || 0 })) + ' · ' + esc(out.providerUsed || '') + '</span>'
+      : trace.map((step) => {
+          if (step.status === 'ok') return '<span class="pill pill-ok">' + esc(t('traceOk', { id: step.providerId, ms: step.latencyMs || 0 })) + '</span>';
+          if (step.status === 'skipped_cooldown') return '<span class="pill pill-warn">' + esc(t('traceCooldown', { id: step.providerId })) + '</span>';
+          if (step.status === 'empty') return '<span class="pill pill-muted">' + esc(t('traceEmpty', { id: step.providerId })) + '</span>';
+          return '<span class="pill pill-danger" title="' + esc(step.reason || '') + '">' + esc(t('traceError', { id: step.providerId })) + '</span>';
+        }).join(' <span style="color:var(--muted);">→</span> ');
+
+    const hits = Array.isArray(out.results) ? out.results : [];
+    const hitsHtml = hits.length
+      ? hits.map((it) => (
+          '<div class="hit-item">' +
+            '<div>' +
+              '<a class="hit-title" href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.title) + '</a>' +
+              '<span class="hit-meta">' + esc(it.domain) + (it.publishedAt ? ' · ' + esc(it.publishedAt) : '') + '</span>' +
+            '</div>' +
+            (it.snippet ? '<div class="hit-snip">' + esc(it.snippet) + '</div>' : '') +
+            (it.content
+              ? '<details class="hit-content"><summary style="cursor:pointer;font-weight:500;">' +
+                  esc(t('expandContent', { len: it.content.length })) +
+                '</summary><pre>' + esc(it.content) + '</pre></details>'
+              : '') +
+          '</div>'
+        )).join('')
+      : '<div style="color:var(--muted);">' + esc(t('noResults')) + '</div>';
+
+    box.innerHTML =
+      '<div class="trace-row"><span style="color:var(--muted);">' + esc(t('tracePrefix')) + '</span>' + traceChips + '</div>' +
+      '<div>' + hitsHtml + '</div>';
+    await loadAll();
+  } catch (err) {
+    box.innerHTML = '<div style="color:var(--danger);">' + esc(err && err.message ? err.message : String(err)) + '</div>';
+    await loadAll();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('btnRunSearch');
+  }
+}
+
+let quotaHydrating = false;
+
+async function loadAll(opts) {
+  const res = await window.omni.action('search.providers_get', {});
+  const out = (res && res.output) || {};
+  state.items = Array.isArray(out.items) ? out.items : [];
+  state.browserProviders = Array.isArray(out.browserProviders) ? out.browserProviders : [];
+  state.cache = out.cache || { size: 0, maxEntries: 500 };
+  renderProviderSelect();
+  renderKpisAndFilters();
+  renderProviderList();
+
+  if (!(opts && opts.skipAutoQuota) && !quotaHydrating) {
+    const needQuota = state.items.some((p) => p.hasSecret && p.supportsQuotaCheck && !p.quota);
+    if (needQuota) {
+      quotaHydrating = true;
+      window.omni.action('search.quotas_get', {})
+        .then(() => loadAll({ skipAutoQuota: true }))
+        .catch(() => {})
+        .finally(() => { quotaHydrating = false; });
+    }
+  }
+}
+
+$('flt-bar').querySelectorAll('[data-flt]').forEach((btn) => {
+  btn.onclick = () => {
+    state.filter = btn.getAttribute('data-flt') || 'all';
+    renderKpisAndFilters();
+    renderProviderList();
+  };
+});
+$('btn-search').onclick = runLiveSearch;
+$('q-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') runLiveSearch();
+});
+
+applyStaticI18n();
+i18n.onChange(() => {
+  applyStaticI18n();
+  renderProviderSelect();
+  renderKpisAndFilters();
+  renderProviderList();
+});
+void loadAll();
+if (window.omni && typeof window.omni.mountControls === 'function') {
+  void window.omni.mountControls(
+    '#studio-ext-controls',
+    ['platform.consumer_controls', 'platform.settings_controls'],
+    {
+      group: 'search',
+      consumerKey: 'search',
+      defaultAiTier: 'smart',
+      capabilities: ['ai'],
+    },
+    { layout: 'inline' },
+  );
+}
+</script>
+</body>
+</html>

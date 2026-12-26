@@ -1,0 +1,1071 @@
+{
+  "id": "accounts",
+  "name": {
+    "en": "Site Account Framework",
+    "zh-CN": "站点账号框架"
+  },
+  "version": "2.1.1",
+  "preinstalled": true,
+  "maintainers": [
+    "lialun"
+  ],
+  "description": {
+    "en": "Encrypted site credential vault, verification, silent refresh, and sandboxed driver testing.",
+    "zh-CN": "加密站点凭据保险箱、登录态核验、静默续签与沙箱驱动测试。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "account_sites",
+      "comment": "站点账号与登录驱动配置表（每站点一条记录：包含声明式登录配置 site_config 与动态校验/续签驱动代码 driver_code）",
+      "primaryKey": [
+        "site_key"
+      ],
+      "columns": [
+        {
+          "name": "site_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "站点唯一标识，如 feishu、weread、github"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "站点展示名称"
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "站点认证方式说明"
+        },
+        {
+          "name": "login_methods",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "支持的登录方式数组，如 [\"qr\",\"cookie\",\"token\"]"
+        },
+        {
+          "name": "site_config",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "站点级非敏感配置（如 useProxy、appId）"
+        },
+        {
+          "name": "driver_code",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "站点登录驱动 TypeScript 代码（导出 verify、可选 refresh 与自定义 qr_login，保存时经 ctx.runtime.check 静态类型校验）"
+        }
+      ]
+    },
+    {
+      "table": "account_connections",
+      "comment": "用户站点账号连接与凭据引用表，敏感凭据加密存于平台 Vault（accounts_*）",
+      "primaryKey": [
+        "connection_id"
+      ],
+      "columns": [
+        {
+          "name": "connection_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "账号连接唯一标识"
+        },
+        {
+          "name": "site_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联的站点标识 account_sites.site_key"
+        },
+        {
+          "name": "remark",
+          "type": "text",
+          "nullable": false,
+          "comment": "用户备注名称"
+        },
+        {
+          "name": "identity_label",
+          "type": "text",
+          "nullable": true,
+          "comment": "校验识别出的账号用户名或昵称"
+        },
+        {
+          "name": "method",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近完成的登录方式：token、cookie、qr、oauth、device"
+        },
+        {
+          "name": "secret_name",
+          "type": "text",
+          "nullable": false,
+          "comment": "对应 Vault 中加密存储凭据 JSON 的密钥名（accounts_*）"
+        },
+        {
+          "name": "config_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "账号级非敏感配置"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "default": "'needs_login'",
+          "comment": "连接状态：valid、expired 或 needs_login"
+        },
+        {
+          "name": "last_verified_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "最近一次校验通过时间"
+        },
+        {
+          "name": "last_error",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近一次校验或刷新错误摘要"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "site_key",
+            "status"
+          ]
+        }
+      ]
+    }
+  ],
+  "recordTypes": [
+    {
+      "type": "site",
+      "title": {
+        "en": "Site Login Driver",
+        "zh-CN": "站点登录驱动配置"
+      },
+      "table": "account_sites",
+      "keyColumn": "site_key",
+      "titleColumn": "name",
+      "codeColumns": [
+        "driver_code"
+      ],
+      "inspectRoute": {
+        "route": "settings",
+        "params": {
+          "tab": "accounts"
+        },
+        "keyParam": "siteKey"
+      }
+    }
+  ],
+  "contributes": {
+    "settings": [
+      {
+        "id": "accounts",
+        "title": {
+          "zh-CN": "站点账号",
+          "en": "Accounts"
+        },
+        "group": "accounts",
+        "groupTitle": {
+          "zh-CN": "站点账号",
+          "en": "Accounts"
+        },
+        "order": 20,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ],
+    "extensions": [
+      {
+        "id": "auth_inspector",
+        "point": "platform.auth_inspector",
+        "order": 10,
+        "width": "full",
+        "action": "inspect_package_auth"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "list_sites",
+      "title": {
+        "en": "List Registered Login Sites",
+        "zh-CN": "列出已注册站点"
+      },
+      "description": "List all registered site drivers, supported login channels, and session lifecycle settings.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "get_site",
+      "title": {
+        "en": "Get Site Login Driver",
+        "zh-CN": "读取单个站点登录配置与驱动代码"
+      },
+      "description": "Read one site driver's declarative login configuration (site_config) and TypeScript driver code.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Unique site identifier, e.g. x-web, weread, feishu."
+          }
+        },
+        "required": [
+          "siteKey"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "register_site",
+      "title": {
+        "en": "Register or Update Site Login Driver",
+        "zh-CN": "注册或更新站点登录配置与驱动"
+      },
+      "description": "Create or update a site driver record with declarative siteConfig and statically validated TypeScript driverCode.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Unique site identifier (e.g. github, feishu, weread)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable site display name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Brief summary of the site authentication flow."
+          },
+          "loginMethods": {
+            "type": "array",
+            "description": "Supported login methods (e.g. [\"web\",\"cookie\"], [\"qr\",\"web\",\"cookie\"], [\"token\"]).",
+            "items": {
+              "type": "string"
+            }
+          },
+          "siteConfig": {
+            "type": "object",
+            "description": "Declarative session lifecycle config (must include sessionKind and keepaliveIntervalMinutes)."
+          },
+          "driverCode": {
+            "type": "string",
+            "description": "TypeScript driver exporting verify (and refresh/qr_login as needed). Omit when keeping existing code."
+          }
+        },
+        "required": [
+          "siteKey",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "requiresSkills": [
+        "accounts/driver-authoring"
+      ]
+    },
+    {
+      "name": "list_connections",
+      "title": {
+        "en": "List Account Connections",
+        "zh-CN": "列出站点账号连接"
+      },
+      "description": "List saved site account connections and their verification status (never returns plaintext credentials).",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Optional siteKey filter."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_connection",
+      "title": {
+        "en": "Save or Import Account Credentials",
+        "zh-CN": "保存或导入账号凭据"
+      },
+      "description": "Create or update an account connection and encrypt its Token/Cookie credentials inside the platform Vault (accounts_*).",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Optional existing connection ID; auto-generated when omitted."
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "Target site login driver key."
+          },
+          "remark": {
+            "type": "string",
+            "description": "Human-readable account remark or label."
+          },
+          "method": {
+            "type": "string",
+            "description": "Authentication method: extension, web, qr, cookie, token, or device."
+          },
+          "credentials": {
+            "type": "object",
+            "description": "Optional raw credentials object to encrypt in Vault ({ cookie, browser_cookies? } or { token } / OAuth fields)."
+          },
+          "config": {
+            "type": "object",
+            "description": "Optional non-sensitive per-connection configuration."
+          },
+          "identityLabel": {
+            "type": "string",
+            "description": "Optional verified account handle or display name."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "expired",
+              "needs_login"
+            ],
+            "description": "Optional initial connection status."
+          }
+        },
+        "required": [
+          "siteKey",
+          "remark"
+        ]
+      }
+    },
+    {
+      "name": "delete_connection",
+      "title": {
+        "en": "Delete Account Connection",
+        "zh-CN": "删除站点账号连接"
+      },
+      "description": "Delete an account connection and purge its encrypted credentials from the Vault.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to delete."
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "verify",
+      "title": {
+        "en": "Verify Account Session",
+        "zh-CN": "校验账号登录态"
+      },
+      "description": "Run the site driver verify hook against stored encrypted credentials and refresh account identity.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to verify."
+          }
+        },
+        "required": [
+          "connectionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "refresh",
+      "title": {
+        "en": "Refresh Account Session",
+        "zh-CN": "刷新账号凭据"
+      },
+      "description": "Run the site driver refresh hook to renew credentials and update the encrypted vault.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to refresh."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Optional: bypass the 15s recent-refresh cache and force renewal."
+          }
+        },
+        "required": [
+          "connectionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "start_qr_login",
+      "title": {
+        "en": "Start Browser QR Login",
+        "zh-CN": "发起浏览器扫码登录"
+      },
+      "description": "Invoke a site driver qr_login flow, stream QR updates over the event bus, and save encrypted session cookies upon scan confirmation.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to authenticate via QR scan."
+          },
+          "jobId": {
+            "type": "string",
+            "description": "Client job ID used to subscribe to accounts.qr.<jobId> events."
+          }
+        },
+        "required": [
+          "connectionId",
+          "jobId"
+        ]
+      }
+    },
+    {
+      "name": "get_credentials",
+      "title": {
+        "en": "Read Decrypted Account Credentials",
+        "zh-CN": "内部读取账号凭据"
+      },
+      "description": "Internal cross-app action returning decrypted session credentials for a connectionId.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Target account connection ID."
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "login_interact",
+      "title": {
+        "en": "Send Interactive Login Command",
+        "zh-CN": "交互式登录指令"
+      },
+      "description": "Send user confirmation commands (quick_confirm, switch_qr, cancel) to an active interactive browser login session.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "description": "Active login job ID matching start_qr_login."
+          },
+          "command": {
+            "type": "string",
+            "enum": [
+              "quick_confirm",
+              "switch_qr",
+              "cancel"
+            ],
+            "description": "Interactive command: quick_confirm, switch_qr, or cancel."
+          }
+        },
+        "required": [
+          "jobId",
+          "command"
+        ]
+      }
+    },
+    {
+      "name": "absorb_cookies",
+      "title": {
+        "en": "Merge Response Set-Cookie Headers",
+        "zh-CN": "安全吸收响应 Set-Cookie"
+      },
+      "description": "Safely merge valid response Set-Cookie headers into an account Vault entry (ignoring empty/delete directives for sliding session renewal).",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID."
+          },
+          "setCookies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Array of raw HTTP Set-Cookie header strings."
+          }
+        },
+        "required": [
+          "connectionId",
+          "setCookies"
+        ]
+      }
+    },
+    {
+      "name": "run_keepalive",
+      "title": {
+        "en": "Run Session Keepalive Sweep",
+        "zh-CN": "执行会话主动保活巡检"
+      },
+      "description": "Run scheduled silent session keepalive checks across connections according to each site keepaliveIntervalMinutes.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "Optional: ignore interval thresholds and inspect all renewable connections immediately."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "start_web_login",
+      "title": {
+        "en": "Start Remote Visual Web Login",
+        "zh-CN": "启动内置可视化远程网页登录"
+      },
+      "description": "Launch an isolated remote browser login session streamed via CDP Screencast and persist verified session cookies to Vault.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID for remote visual web login."
+          },
+          "jobId": {
+            "type": "string",
+            "description": "Client session ID used to subscribe to accounts.web.<jobId> events."
+          }
+        },
+        "required": [
+          "connectionId",
+          "jobId"
+        ]
+      }
+    },
+    {
+      "name": "web_login_interact",
+      "title": {
+        "en": "Forward Web Login Pointer & Keyboard Input",
+        "zh-CN": "转发在线网页登录鼠标与键盘交互"
+      },
+      "description": "Forward pointer clicks, scroll wheel, text input, key presses, refresh, or completion commands to an active remote web login session.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "description": "Active remote web login job ID."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "click",
+              "scroll",
+              "type",
+              "key",
+              "reload",
+              "back",
+              "switch_tab",
+              "close_tab",
+              "check_done",
+              "cancel"
+            ],
+            "description": "Interaction action type."
+          },
+          "x": {
+            "type": "number",
+            "description": "Optional horizontal click coordinate (0–1280)."
+          },
+          "y": {
+            "type": "number",
+            "description": "Optional vertical click coordinate (0–800)."
+          },
+          "deltaX": {
+            "type": "number",
+            "description": "Optional horizontal scroll delta."
+          },
+          "deltaY": {
+            "type": "number",
+            "description": "Optional vertical scroll delta."
+          },
+          "text": {
+            "type": "string",
+            "description": "Optional text to paste/type into the focused page input."
+          },
+          "submit": {
+            "type": "boolean",
+            "description": "Optional: press Enter automatically after typing text."
+          },
+          "key": {
+            "type": "string",
+            "description": "Optional keyboard key name (e.g. Enter, Tab, Backspace)."
+          },
+          "tabId": {
+            "type": "string",
+            "description": "Optional target tab ID for switch_tab or close_tab."
+          }
+        },
+        "required": [
+          "jobId",
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "sync_browser_cookies",
+      "title": {
+        "en": "Sync Browser Assistant Cookies",
+        "zh-CN": "通过浏览器助手一键同步站点登录态"
+      },
+      "description": "Validate and encrypt browser session cookies captured by the OmniWeaver Browser Assistant extension into Vault.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Optional existing connection ID to update; auto-matched or created when omitted."
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "Target registered site key."
+          },
+          "remark": {
+            "type": "string",
+            "description": "Optional account remark."
+          },
+          "cookieHeader": {
+            "type": "string",
+            "description": "Merged Cookie request header string."
+          },
+          "browserCookies": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Full browser cookie objects including HttpOnly, domain, and expiration metadata."
+          },
+          "browserUserAgent": {
+            "type": "string",
+            "description": "Optional real browser User-Agent string for UA-consistent session verification."
+          }
+        },
+        "required": [
+          "siteKey",
+          "cookieHeader"
+        ]
+      }
+    },
+    {
+      "name": "get_connection_summary",
+      "title": {
+        "en": "Get Redacted Connection Summary",
+        "zh-CN": "读取单个账号连接元数据摘要"
+      },
+      "description": "Return redacted connection status and site metadata for a connectionId without exposing plaintext credentials.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID."
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "get_pool_topology",
+      "title": {
+        "en": "Get Site Account Pool Topology",
+        "zh-CN": "读取站点账号池拓扑与单号限流健康快照"
+      },
+      "description": "Return registered sites and redacted connection pool health/cooldown metrics for upper-layer apps.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Optional filter restricting pool topology to a single siteKey."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "acquire_session",
+      "title": {
+        "en": "Acquire Session from Account Pool",
+        "zh-CN": "从站点账号池或固定连接租借可用会话凭据"
+      },
+      "description": "Lease a healthy session (anonymous, pool LRU, or pinned) while honoring per-account rate-limit cooldowns and single-flight silent refresh.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "object",
+            "description": "Optional site RecordHandle obtained via virtual import."
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "Optional target site key."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "anonymous",
+              "pool",
+              "pinned"
+            ],
+            "description": "Session lease mode: anonymous, pool, or pinned."
+          },
+          "connectionId": {
+            "type": "string",
+            "description": "Optional bound connection ID when mode is pinned."
+          },
+          "preferredConnectionId": {
+            "type": "string",
+            "description": "Optional preferred connection ID to reuse when healthy."
+          },
+          "excludeConnectionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional list of connection IDs to exclude during failover."
+          },
+          "allowAnonymous": {
+            "type": "boolean",
+            "description": "Whether falling back to anonymous execution is allowed when no valid account is available."
+          },
+          "respectCooldown": {
+            "type": "boolean",
+            "description": "Whether to return a cooling signal when accounts are in rate-limit cooldown."
+          },
+          "reserve": {
+            "type": "boolean",
+            "description": "Whether to record the lease and advance per-account minimum request spacing."
+          },
+          "spacingFloorMs": {
+            "type": "integer",
+            "description": "Optional caller-requested minimum inter-request spacing in milliseconds."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "report_session_outcome",
+      "title": {
+        "en": "Report Session Execution Outcome",
+        "zh-CN": "上报会话执行结果以驱动单飞续签与单号限流冷却"
+      },
+      "description": "Record session execution outcome (ok, auth_error, rate_limit, hard_block) to absorb sliding cookies, trigger single-flight refresh, or apply per-account backoff.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Executed account connection ID."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "auth_error",
+              "rate_limit",
+              "hard_block"
+            ],
+            "description": "Outcome classification: ok, auth_error, rate_limit, or hard_block."
+          },
+          "error": {
+            "type": "string",
+            "description": "Optional error summary on failure."
+          },
+          "retryAfterSeconds": {
+            "type": "number",
+            "description": "Optional upstream Retry-After duration in seconds."
+          },
+          "baseSpacingMs": {
+            "type": "integer",
+            "description": "Optional baseline pacing interval in milliseconds."
+          },
+          "setCookies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional Set-Cookie headers returned by a successful response."
+          },
+          "isManual": {
+            "type": "boolean",
+            "description": "Whether this execution was manually triggered by a user."
+          }
+        },
+        "required": [
+          "connectionId",
+          "outcome"
+        ]
+      }
+    },
+    {
+      "name": "reset_connection_cooldown",
+      "title": {
+        "en": "Reset Account Rate-Limit Cooldown",
+        "zh-CN": "重置单个账号连接的运行期限流冷却状态"
+      },
+      "description": "Clear in-memory rate-limit cooldown timer and pace multiplier for a single account connection.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID whose cooldown state should be reset."
+          },
+          "onlyIfKind": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "auth_error",
+              "rate_limit",
+              "hard_block"
+            ],
+            "description": "Optional filter resetting cooldown only if the last outcome matches this kind."
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "inspect_connection_meta",
+      "title": {
+        "en": "Inspect Redacted Credential Metadata",
+        "zh-CN": "检查账号凭据脱敏元信息"
+      },
+      "public": true,
+      "uiHint": "card",
+      "description": "Read-only metadata check of session policy, allowed domains, cookie names/domains/httpOnly/expiry/lengths, and long-lived refresh credential presence (zero plaintext secrets).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to inspect."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "probe_endpoint",
+      "title": {
+        "en": "Probe Endpoint with Bound Session",
+        "zh-CN": "携带账号凭据进行同域只读对照探测"
+      },
+      "public": true,
+      "description": "Read-only (GET/HEAD) domain-locked endpoint probe using stored credentials. Optionally chains verifyWithUrl after merging Set-Cookie in memory (redacted, zero DB writes).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId",
+          "url"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID."
+          },
+          "url": {
+            "type": "string",
+            "description": "Same-domain HTTP/HTTPS URL to probe."
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "GET",
+              "HEAD"
+            ],
+            "description": "Read-only HTTP method (default GET)."
+          },
+          "verifyWithUrl": {
+            "type": "string",
+            "description": "Optional second same-domain URL probed after merging Set-Cookie in memory."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Optional: route through the platform proxy."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "description": "Optional timeout in ms (3000–60000)."
+          },
+          "includeHtml": {
+            "type": "boolean",
+            "description": "Optional: include a redacted HTML snippet."
+          },
+          "htmlQuery": {
+            "type": "string",
+            "description": "Optional keyword to center the HTML snippet around."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_driver",
+      "title": {
+        "en": "Sandbox Dry-Run Site Login Driver",
+        "zh-CN": "内存沙箱只读试跑站点登录驱动"
+      },
+      "public": true,
+      "description": "Sandbox-test the current or candidate driverCodeOverride verify/refresh function in memory with real credentials (no vault or DB writes; returns redacted outcome).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID used for sandbox testing."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "refresh",
+              "verify"
+            ],
+            "description": "Driver function to test (default refresh)."
+          },
+          "driverCodeOverride": {
+            "type": "string",
+            "description": "Optional candidate TypeScript driver code patch (in-memory only)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "inspect_package_auth",
+      "title": {
+        "en": "Inspect Package Auth Dependencies",
+        "zh-CN": "检查应用包站点鉴权依赖与登录入口"
+      },
+      "description": "Resolve site login status, connect-modal descriptors, and connected OAuth tokens for platform.auth_inspector.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "check_sites",
+              "resolve_oauth_token"
+            ],
+            "description": "Auth inspection operation requested by the microkernel."
+          },
+          "refs": {
+            "type": "array",
+            "description": "Referenced record targets extracted from bundled records.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "Target site key for resolve_oauth_token."
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "skills": [
+    {
+      "id": "driver-authoring",
+      "title": "Site Login Driver Authoring Guide",
+      "whenToUse": "Read before creating or updating site drivers (site_config / driver_code) via accounts.register_site. Covers allowAnonymous and secret safety.",
+      "file": "skills/driver-authoring.md"
+    }
+  ],
+  "triggers": {
+    "cron": [
+      {
+        "id": "keepalive",
+        "intervalSeconds": 1800,
+        "entry": "keepalive.ts",
+        "input": {
+          "trigger": "cron"
+        }
+      }
+    ],
+    "webhooks": [
+      {
+        "id": "assistant_zip",
+        "entry": "assistant_webhook.ts",
+        "auth": "none"
+      }
+    ]
+  },
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

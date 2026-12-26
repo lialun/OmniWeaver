@@ -1,0 +1,14 @@
+{
+  "recordId": "ingest:adapter:rss_articles",
+  "hostApp": "ingest",
+  "recordType": "adapter",
+  "recordKey": "rss_articles",
+  "row": {
+    "adapter_id": "rss_articles",
+    "code": {
+      "$file": "rss_articles.code.ts"
+    },
+    "description": "Standard RSS 2.0 & Atom feed subscription adapter with HTTP ETag/Last-Modified conditional polling, optional browser rendering, and automatic Readability full-text + image archiving.",
+    "name": "RSS / Atom Feed (标准订阅)"
+  }
+}

@@ -16,19 +16,17 @@ const REGISTRY_DIR = resolve(process.argv[2] ? resolve(process.cwd(), process.ar
 
 async function collectRecordSpecs(root: string): Promise<Map<string, AppRecordType>> {
   const specs = new Map<string, AppRecordType>();
-  for (const sub of ['system', 'apps']) {
-    const dir = join(root, sub);
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-      const appDir = join(dir, entry.name);
-      const mst = await stat(join(appDir, 'manifest.json')).catch(() => undefined);
-      if (!mst?.isFile()) continue;
-      const bundle = await readBundleFromDir(appDir);
-      const manifest = parseManifest(bundle.files);
-      for (const rt of manifest.recordTypes ?? []) {
-        specs.set(`${manifest.id}:${rt.type}`, rt);
-      }
+  const dir = join(root, 'apps');
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const appDir = join(dir, entry.name);
+    const mst = await stat(join(appDir, 'manifest.json')).catch(() => undefined);
+    if (!mst?.isFile()) continue;
+    const bundle = await readBundleFromDir(appDir);
+    const manifest = parseManifest(bundle.files);
+    for (const rt of manifest.recordTypes ?? []) {
+      specs.set(`${manifest.id}:${rt.type}`, rt);
     }
   }
   return specs;
@@ -101,7 +99,6 @@ function extractBundleDependencies(
   return [...deps].sort();
 }
 
-await mkdir(join(REGISTRY_DIR, 'system'), { recursive: true });
 await mkdir(join(REGISTRY_DIR, 'apps'), { recursive: true });
 
 const specMap = await collectRecordSpecs(REGISTRY_DIR);
@@ -115,5 +112,5 @@ const index = await buildRegistryIndexFromDir(
 const indexPath = join(REGISTRY_DIR, 'index.json');
 await writeFile(indexPath, `${JSON.stringify(index, null, 2)}\n`, 'utf8');
 console.log(
-  `Wrote ${indexPath} (${index.items.length} packages: ${index.items.filter((i) => i.tier === 'system').length} system, ${index.items.filter((i) => i.tier === 'app').length} community/topic)`,
+  `Wrote ${indexPath} (${index.items.length} packages: ${index.items.filter((i) => i.preinstalled).length} preinstalled, ${index.items.filter((i) => !i.preinstalled).length} optional)`,
 );

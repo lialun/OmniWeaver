@@ -2,7 +2,7 @@
 
 **OmniWeaver 是 AI 时代，数据驱动的个人定制应用工作台。**
 
-平台采用经典的**微内核模式（Microkernel Pattern）+ 对象能力安全模型（Object-Capability Model）+ 类 Linux `apt` 单一软件包有向无环图（DAG）**：底座微内核零业务代码、近乎不可变；账号、浏览器、采集、AI、工作流、结构化数据仓库、消息推送、独立站点页面、纯无状态公共库、纯 Skill 扩展包与用户专题全部作为平权的一等**应用（App）**运行在微内核之上，由 AI 通过双 MCP 网关一站式构建与演进。
+平台采用经典的**微内核模式（Microkernel Pattern）+ 对象能力安全模型（Object-Capability Model）+ 类 Linux `apt` 单一软件包有向无环图（DAG）**：底座微内核零业务代码、近乎不可变；账号、浏览器、采集、AI、工作流、结构化数据仓库、消息推送、独立站点页面、纯无状态公共库、纯 Skill 扩展包与用户专题全部作为平权的一等**应用（App）**运行在微内核之上，由 AI 通过统一 `/mcp` 网关一站式构建与演进。
 
 ---
 
@@ -12,7 +12,7 @@
    - 同一类职责全平台只保留**唯一一套正交机制**，历史遗留的双轨接口或兼容垫片彻底清零；
    - 单一非特权 Docker 容器 + 原生 PostgreSQL + 内存 `esbuild` 热编译 + 真实操作系统文件目录树，绝不引入 ORM、外部消息队列（Kafka/Redis）、重型嵌套容器沙箱或死板的前端共享组件库。
 2. **微内核模式（Microkernel Pattern，同 VS Code / Linux）**：
-   - 底座微内核（`apps/server/src/kernel/`）只负责主体身份（`principal`）、统一依赖图（`graph`）、配置指针与修订回滚（`records`）、所有者隔离文件树（`files`）、变更审计（`audit`）、标准事件总线与双 MCP 网关（研发态 `/mcp` + 业务态 `/api/mcp`）。
+   - 底座微内核（`apps/server/src/kernel/`）只负责主体身份（`principal`）、统一依赖图（`graph`）、配置指针与修订回滚（`records`）、所有者隔离文件树（`files`）、变更审计（`audit`）、标准事件总线与统一 MCP 网关（`/mcp`）。
 3. **对象能力模式（Object-Capability Model：虚拟 `import` 三位一体）**：
    - **虚拟 `import` 同时完成「代码调用 + 依赖图建边 + 运行时/独立页权限授予」三件事**：
      - 调应用：`import { query, upsert } from '@omniweaver/apps/datasets'`

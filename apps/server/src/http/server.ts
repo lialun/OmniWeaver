@@ -721,21 +721,37 @@ export function createApiServer(deps: ServerDeps) {
       const publicPageMatch = /^\/p\/([a-z][a-z0-9_-]{0,63})\/([a-zA-Z0-9_-]{1,80})$/.exec(path);
       if (publicPageMatch && method === 'GET') {
         const [, appId, pageKey] = publicPageMatch;
-        const pageRecordId = `pages:page:${pageKey}`;
-        const exists = await deps.records.exists(pageRecordId);
-        if (!exists) {
-          sendJson(res, 404, { error: 'PAGE_NOT_FOUND', message: `页面不存在: ${appId}/${pageKey}` });
+        const extItems = await deps.apps.evaluateBlockExtensions('platform.page_host', {
+          appId,
+          pageKey,
+        });
+        let resolvedPage: { recordId: string; html: string } | null = null;
+        for (const item of extItems) {
+          const b = item.blocks;
+          if (
+            b &&
+            typeof b === 'object' &&
+            !Array.isArray(b) &&
+            typeof (b as { recordId?: unknown }).recordId === 'string' &&
+            typeof (b as { html?: unknown }).html === 'string'
+          ) {
+            resolvedPage = {
+              recordId: (b as { recordId: string }).recordId,
+              html: (b as { html: string }).html,
+            };
+            break;
+          }
+        }
+        if (!resolvedPage) {
+          sendJson(res, 404, { error: 'PAGE_NOT_FOUND', message: `Page not found: ${appId}/${pageKey}` });
           return;
         }
-        const rec = await deps.records.get(pageRecordId);
-        const recAppId = String(rec.snapshot.row.app_id ?? 'workspace');
-        if (recAppId !== appId) {
-          sendJson(res, 404, { error: 'PAGE_APP_MISMATCH', message: '页面所属应用不匹配。' });
-          return;
-        }
-        const rawHtml = String(rec.snapshot.row.html ?? '');
-        const compiled = await deps.apps.compiler.compileHtmlPage(rawHtml, `${pageRecordId}@${rec.meta.revision}`);
-        const pageToken = signPageToken(appId, pageRecordId);
+        const htmlDigest = createHash('sha256').update(resolvedPage.html).digest('hex').slice(0, 16);
+        const compiled = await deps.apps.compiler.compileHtmlPage(
+          resolvedPage.html,
+          `${resolvedPage.recordId}@${htmlDigest}`,
+        );
+        const pageToken = signPageToken(appId, resolvedPage.recordId);
         const injected = `${STANDALONE_PAGE_STYLE}${buildStandalonePageBridge(appId, pageKey, pageToken)}`;
         const finalHtml = /<head[^>]*>/i.test(compiled.html)
           ? compiled.html.replace(/<head[^>]*>/i, (m) => `${m}\n<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n${injected}`)

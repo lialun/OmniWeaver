@@ -142,7 +142,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
             <span class="tv-crumb-sep">/</span>
             <span class="tv-crumb-table" id="tv-crumb-table">${esc(tableName)}</span>
           </div>
-          <select class="input tv-table-select" id="tv-table-select" hidden aria-label="切换同应用下的其他数据表"></select>
+          <select class="input tv-table-select" id="tv-table-select" hidden aria-label="${esc(t('table.switchTableAria'))}"></select>
         </div>
         <div class="tv-toolbar-right">
           <input type="search" class="input tv-search" id="tv-search" placeholder="${esc(t('table.searchPlaceholder'))}" autocomplete="off" />
@@ -160,13 +160,13 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
       <div class="tv-footer" id="tv-footer">
         <div class="tv-footer-left" id="tv-footer-info">${esc(t('common.loading'))}</div>
         <div class="tv-footer-right">
-          <label class="tv-pagesize-label">每页
+          <label class="tv-pagesize-label">${esc(t('table.perPagePrefix'))}
             <select class="input tv-pagesize" id="tv-pagesize">
               <option value="20">20</option>
               <option value="50" selected>50</option>
               <option value="100">100</option>
             </select>
-            条
+            ${esc(t('table.perPageSuffix'))}
           </label>
           <div class="tv-pager">
             <button type="button" class="btn" id="tv-prev" disabled>${esc(t('common.prev'))}</button>
@@ -236,7 +236,8 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
         wrapMap.set(fieldName, wrapped);
         renderCodeModal();
       };
-      dialogBody.querySelector<HTMLButtonElement>('#cm-copy')!.onclick = () => void copyText(content, `已复制 ${fieldName}`);
+      dialogBody.querySelector<HTMLButtonElement>('#cm-copy')!.onclick = () =>
+        void copyText(content, t('table.copiedField', { field: fieldName }));
       dialogBody.querySelector<HTMLButtonElement>('#cm-close')!.onclick = () => {
         dialogBody.classList.remove('code-modal');
         closeDialog();
@@ -305,7 +306,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
                   <div class="tv-code-title">
                     <span class="tv-kv-name">${esc(col.name)}</span>
                     ${col.comment ? `<span class="tv-field-comment">${esc(col.comment)}</span>` : ''}
-                    ${lineCount > 1 ? `<span class="tv-line-count">${lineCount} 行</span>` : ''}
+                    ${lineCount > 1 ? `<span class="tv-line-count">${esc(t('table.lineCount', { n: lineCount }))}</span>` : ''}
                   </div>
                   <div class="tv-code-tools">
                     <button type="button" class="tv-mini-btn" data-toggle-wrap="${esc(col.name)}">${wrapped ? t('table.unwrap') : t('table.wrap')}</button>
@@ -327,11 +328,11 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
       <div class="tv-insp-head">
         <div class="tv-insp-title-wrap">
           <div class="tv-insp-title" title="${esc(rowLabel)}">${esc(rowLabel)}</div>
-          <div class="tv-insp-pos">第 ${(page - 1) * pageSize + selectedIndex + 1} / ${data.total} 条</div>
+          <div class="tv-insp-pos">${esc(t('table.inspPos', { pos: (page - 1) * pageSize + selectedIndex + 1, total: data.total }))}</div>
         </div>
         <div class="tv-insp-actions">
-          <button type="button" class="tv-mini-btn" id="insp-prev" ${selectedIndex <= 0 ? 'disabled' : ''} title="上一行 (↑)">↑</button>
-          <button type="button" class="tv-mini-btn" id="insp-next" ${selectedIndex >= data.rows.length - 1 ? 'disabled' : ''} title="下一行 (↓)">↓</button>
+          <button type="button" class="tv-mini-btn" id="insp-prev" ${selectedIndex <= 0 ? 'disabled' : ''} title="${esc(t('table.prevRow'))}">↑</button>
+          <button type="button" class="tv-mini-btn" id="insp-next" ${selectedIndex >= data.rows.length - 1 ? 'disabled' : ''} title="${esc(t('table.nextRow'))}">↓</button>
           <button type="button" class="tv-mini-btn" id="insp-copy-row">${esc(t('table.copyJson'))}</button>
           <button type="button" class="icon-close-btn" id="insp-close" aria-label="${esc(t('common.close'))}">✕</button>
         </div>
@@ -346,7 +347,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
     inspectorEl.querySelector<HTMLButtonElement>('#insp-prev')!.onclick = () => selectRow(selectedIndex - 1, focusField);
     inspectorEl.querySelector<HTMLButtonElement>('#insp-next')!.onclick = () => selectRow(selectedIndex + 1, focusField);
     inspectorEl.querySelector<HTMLButtonElement>('#insp-copy-row')!.onclick = () =>
-      void copyText(JSON.stringify(row, null, 2), '已复制整行 JSON');
+      void copyText(JSON.stringify(row, null, 2), t('table.copiedRowJson'));
 
     inspectorEl.querySelectorAll<HTMLButtonElement>('[data-toggle-wrap]').forEach((btn) => {
       btn.onclick = () => {
@@ -359,7 +360,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
       btn.onclick = () => {
         const f = btn.dataset.copyField!;
         const found = longFields.find((x) => x.col.name === f);
-        if (found) void copyText(found.fullText, `已复制 ${f}`);
+        if (found) void copyText(found.fullText, t('table.copiedField', { field: f }));
       };
     });
     inspectorEl.querySelectorAll<HTMLButtonElement>('[data-expand-field]').forEach((btn) => {
@@ -425,8 +426,8 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
 
     const totalPages = Math.max(1, Math.ceil(data.total / pageSize));
     footerInfo.textContent = searchQuery.trim()
-      ? `筛选出 ${data.total} 条记录 · 点击任意行查看完整内容（支持 ↑↓ 切换）`
-      : `共 ${data.total} 条记录 · 点击任意行查看完整内容（支持 ↑↓ 切换）`;
+      ? t('table.filteredSummary', { n: data.total })
+      : t('table.totalSummary', { n: data.total });
     pageNumEl.textContent = `${page} / ${totalPages}`;
     prevBtn.disabled = page <= 1;
     nextBtn.disabled = page >= totalPages;
@@ -492,7 +493,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
       if (destroyed) return;
       data = res;
       if (res.comment) {
-        subbarEl.textContent = `${res.comment}（app_data.${res.table}）`;
+        subbarEl.textContent = `${res.comment} (app_data.${res.table})`;
         subbarEl.hidden = false;
       } else {
         subbarEl.hidden = true;
@@ -559,7 +560,7 @@ export async function mountTableViewer(deps: TableViewerDeps): Promise<() => voi
 
   backBtn.onclick = () => onBackToApps(appId);
   crumbAppEl.onclick = () => onBackToApps(appId);
-  crumbAppEl.title = '返回应用详情';
+  crumbAppEl.title = t('table.backToAppDetail');
   refreshBtn.onclick = () => void loadRows();
 
   searchInput.oninput = () => {

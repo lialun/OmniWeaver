@@ -1,6 +1,6 @@
-# 搜索引擎基建（`search`）与驱动套件（`search_engines`）
+# 搜索引擎基建（`search`）
 
-`search` 是 OmniWeaver 内置的统一联网搜索调度网关底座（`origin = 'builtin'`、`protected = true`，冷启动**零预装具体站点驱动**），对内通过虚拟模块 `@omniweaver/apps/search` 向信源发现（`discover`）、搜索订阅协议（`ingest:adapter:web_search`）与上层专题应用提供零耦合的搜索底座，对外通过研发与业务双 MCP 网关暴露标准的 `search.query` 联网检索与正文提取工具。具体的 12 款搜索引擎驱动与 `web_search` 采集适配器封装为官方开源市场应用包 **`search_engines`（联网与 AI 搜索引擎套件）**，用户可在「应用管理 → 应用市场」一键安装或独立升级。
+`search` 是 OmniWeaver 官方预装的一体化联网搜索应用包（位于 `registry/apps/search/`，`preinstalled: true`、`protected: false`，与其他市场应用完全同构对等：支持按反向依赖图安全卸载，亦可随时从应用市场重新安装）。它内置完整的搜索调度引擎、前端配置工作台、浏览器诊断 AI 自愈能力以及 12 款随包搜索引擎驱动（4 款内置免密浏览器/HTTP 引擎 + 8 款外部商业/开源搜索 API 连接器），对内通过虚拟模块 `@omniweaver/apps/search` 向信源发现（`discover`）、数据采集搜索协议适配器（`ingest:adapter:web_search`）与上层专题应用提供统一检索能力，对外通过统一 `/mcp` 网关暴露标准的 `search.query` 联网检索与正文提取工具。
 
 ---
 
@@ -20,14 +20,14 @@
    - 默认 `includeContent: false` 仅执行毫秒级标题/链接/摘要检索（供 `ingest` 轮询与快速探源使用）；
    - 开启 `includeContent: true` 时，AI 原生搜索接口（Tavily、Exa、Firecrawl、LangSearch）直接返回随路清洗正文，传统 SERP 引擎自动对前 `extractTopN`（默认 3 条）并发调用 `ingest_sdk.fetchFullArticle` 完成本地 Readability 正文抽取，**全程 0 LLM Token 消耗**；
    - 内置 500 条容量、15 分钟 TTL 的内存 LRU 查询缓存（容量满时优先清理过期项），保护内置浏览器引擎免受高频重复请求限流并节约外部 API 免费额度。
-5. **内置引擎 AI 自动诊断与沙箱修复**：
-   - 当免密内置引擎（`google`、`baidu`、`bing`、`duckduckgo`）因目标站点 DOM 改版连续异常（排除网络抖动与验证码挑战）且开启 `auto_heal` 时，直接通过 `@omniweaver/apps/agent` 拉起 AI 助手会话，遵循 `search/provider-authoring` 规范先在 `search.test_provider` 内存沙箱实测验证 `validCount > 0` 后再持久化保存（对 `repair` 模块零耦合）。
+5. **内置引擎浏览器诊断与 AI 自动修复**：
+   - 当免密内置引擎（`google`、`baidu`、`bing`、`duckduckgo`）因内置浏览器渲染状态异常或目标站点 DOM 改版连续失败且开启 `auto_heal` 时，通过 `agent.channel`（`🔎 搜索引擎修复`）与 `agent.ai_consumer` 拉起 AI 助手会话，自动调用 `browser.list_providers` 检查可用浏览器引擎并在 `search.test_provider` 内存沙箱实测切换 `browserProvider` 或修复 SERP 选择器，确认 `validCount > 0` 后再持久化保存（对 `repair` 模块零耦合）。
 
 ---
 
-## 二、官方驱动套件（`search_engines`：4 大免密引擎 + 8 大外部连接器）
+## 二、随包内置的 12 款搜索引擎驱动（4 大免密引擎 + 8 大外部连接器）
 
-通过「应用管理 → 应用市场」安装 `search_engines` 应用包后，即可获得以下 12 款搜索引擎驱动与 `ingest:adapter:web_search` 采集协议适配器：
+`search` 应用包随包预置以下 12 款 `search:provider:*` 驱动记录：
 
 | 引擎 ID | 类别 | 默认渲染 / 接入方式 | 特点与额度概览 |
 | --- | --- | --- | --- |
@@ -55,4 +55,4 @@
   - `search.providers_save`：创建或更新引擎配置、多 Key 密钥池与轮询策略、代理/浏览器绑定或 TS 驱动代码（受 `search/provider-authoring` SkillGate 保护）；
   - `search.quotas_get`：主动刷新已配置外部搜索 API 的剩余额度。
 - **搜索订阅采集协议适配器（`ingest:adapter:web_search`）**：
-  - 随 `search_engines` 应用包作为 `origin = 'package'` 记录自动挂载至 `ingest`，让任何关键词或 `site:domain` 表达式都能直接配置为定时轮询、自动去重与正文归档的常规采集数据源。
+  - `ingest` 应用依赖 `search` 并内置 `web_search` 标准采集协议适配器，让任何关键词或 `site:domain` 表达式都能直接配置为定时轮询、自动去重与正文归档的常规采集数据源。

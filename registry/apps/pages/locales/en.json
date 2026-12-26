@@ -1,0 +1,6 @@
+{
+  "errInvalidId": "pageId may only contain letters, digits, underscores, and hyphens (2–80 chars): {id}",
+  "errNotFound": "Page not found: {id}",
+  "errEmptyHtml": "Page HTML cannot be empty.",
+  "errEmptyTitle": "Page title cannot be empty."
+}

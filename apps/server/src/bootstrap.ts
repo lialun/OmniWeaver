@@ -116,7 +116,7 @@ export async function bootstrap(
     });
 
     if (config.seedSystemApps !== false) {
-      await apps.bootstrapSystemRegistry(config.registryDir);
+      await apps.bootstrapPreinstalledRegistry(config.registryDir);
     }
 
     await apps.syncTriggers();

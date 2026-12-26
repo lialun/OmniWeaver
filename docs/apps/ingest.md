@@ -58,7 +58,7 @@
    - 单阶段源默认导出 `list` 逻辑，两阶段源按 `input.phase === 'list' | 'enrich'` 分派；保存时由底座 `ctx.runtime.check(code)` 静态校验，运行时由 `ctx.runtime.run(code, input)` 热编译落盘缓存执行。
 2. **可复用协议适配器记录（`app_data.ingest_adapters` · 通过 `ingest.adapters_save` 或界面「🧩 协议适配器」维护）**
    - 唯一正当理由是「多个数据源真正共享同一套协议或同一站点的抓取机制」，合法形态只有两类（**不新建顶层应用，严禁按业务形态创建 `hotlist` / `aggregator` 这类跨站 `switch(site)` 大杂烩适配器**）：
-     - **跨站通用标准/泛化协议**：不按站点名分支、可直接适用于任意合规站点，如 `rss_articles`、`web_articles`；
+     - **跨站通用标准通信协议**：不耦合任何具体商业站点、直接基于开放协议或平台搜索依赖工作的标准适配器，随 `ingest` 仅预置 `rss_articles`（标准 RSS 2.0 / Atom / JSON Feed）与 `web_search`（基于 `search` 依赖的关键词 / `site:` 搜索订阅）；
      - **单一站点 / 单一平台的通用协议模型**：同一网站或平台下通过频道/账号/群聊/话题参数复用同一套签名、认证、接口结构或实时流协议，如 `cls`、`wallstreetcn`、`fastbull`、`kr36`、`x_public_profiles`、`github`、`douyin_content`、`weread_public_accounts`、`xueqiu_user`、`reddit`、`wechat_public_articles`、`telegram`、`feishu`、`jin10_ws`。
 3. **自然演进原则**
    - 单站只有 1 个数据源且使用该站独有接口/DOM 时（如知乎、IT之家、稀土掘金、格隆汇、MKTNews、Product Hunt 等），直接写成数据源内联 `ingest_sources.code` 保持轻量自治；只有当**同一网站**出现第二个需要复用站点协议的数据源时，再通过 `ingest.adapters_save` 抽离为该站点专属的 `ingest_adapters` 记录并一步更新 `adapter_id`，不留兼容层。

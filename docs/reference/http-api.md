@@ -1,8 +1,8 @@
 # HTTP API、`/files` 流式媒体网关与 `/p/:appId/:pageId` 独立站参考
 
-OmniWeaver 在**同一端口**上统一承载 Web 工作台外壳、HTTP 管理 API、双通道 MCP 网关、流式文件网关与独立公开专题站：
-- `/mcp`（研发 MCP）与 `/api/mcp`（业务 MCP）强制要求 `Authorization: Bearer <ow_mcp_token>` 鉴权（在工作台「系统设置 → AI 与 MCP 接入」按作用域签发与吊销，或使用可选无头环境变量 `API_TOKEN`）；
-- `/api/*` 管理接口允许工作台同源请求（校验 `Host` 白名单、`Origin`/`Sec-Fetch-Site` 与 `X-OmniWeaver-UI: 1`）或 `dev` 作用域 Bearer 令牌访问；
+OmniWeaver 在**同一端口**上统一承载 Web 工作台外壳、HTTP 管理 API、统一 MCP 网关、流式文件网关与独立公开专题站：
+- `/mcp` 强制要求 `Authorization: Bearer <ow_mcp_token>` 鉴权（在工作台「系统设置 → MCP 接入」按客户端签发与吊销，或使用可选无头环境变量 `API_TOKEN`）；
+- `/api/*` 管理接口允许工作台同源请求（校验 `Host` 白名单、`Origin`/`Sec-Fetch-Site` 与 `X-OmniWeaver-UI: 1`）或有效 MCP Bearer 令牌访问；
 - `/p/:appId/:pageId` 独立公开专题页（及其受静态虚拟 `import` 白名单令牌约束的 `/p/_rpc/*`）、`/api/health` 与声明 `auth: "none"` 的入站 Webhook 免工作台鉴权。
 
 ## 一、MCP、流式文件网关与独立专题站
@@ -10,8 +10,7 @@ OmniWeaver 在**同一端口**上统一承载 Web 工作台外壳、HTTP 管理 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康检查与底座版本，返回 `{ "ok": true, "version": "0.1.0" }` |
-| `POST` | `/mcp` | 研发态 Streamable HTTP MCP 网关（需 `dev` 作用域令牌） |
-| `POST` | `/api/mcp` | 业务态 Streamable HTTP MCP 网关（`discover / read_skill / invoke`，支持 `dev` 或 `app` 作用域令牌） |
+| `POST` | `/mcp` | 统一 Streamable HTTP MCP 网关（需 Bearer 令牌） |
 | `GET / POST / DELETE` | `/api/mcp-clients` / `/api/mcp-clients/:id` | 列出、创建（仅创建时单次返回明文令牌）与吊销外部 MCP 客户端令牌 |
 | `GET / HEAD` | `/files/apps/:appId/*` | 零内存堆积流式文件与富媒体网关（按应用物理隔离，完整支持 `HTTP 206 Range` 视频拖拽与 `ETag` 304 缓存） |
 | `GET` | `/p/:appId/:pageId` | 无平台外壳的独立专题/应用全屏页面（`esbuild` 实时编译 `<script type="module">` 虚拟 `import`） |

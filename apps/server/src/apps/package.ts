@@ -47,9 +47,17 @@ export type RegistryFileEntry = {
   bytes: number;
 };
 
+export type RegistryRecordGroup = {
+  hostApp: string;
+  recordType: string;
+  count: number;
+  titles: string[];
+  createsDynamicTable?: boolean;
+};
+
 export type RegistryCatalogItem = {
   id: string;
-  tier: 'system' | 'app';
+  preinstalled: boolean;
   name: JsonValue;
   description: JsonValue;
   version: string;
@@ -61,7 +69,10 @@ export type RegistryCatalogItem = {
   tablesCount: number;
   skillsCount: number;
   actionsCount: number;
+  publicActionsCount?: number;
   recordsCount: number;
+  totalBytes?: number;
+  recordGroups?: RegistryRecordGroup[];
   files: RegistryFileEntry[];
 };
 
@@ -151,7 +162,7 @@ export function sanitizeAppFilesForPackage(files: Record<string, string>): Recor
 
 /**
  * Expands a normalized `AppPackageBundle` into a deterministic pure-text file tree
- * suitable for both `registry/{system,apps}/<appId>/` Git directories and `.zip` archives.
+ * suitable for both `registry/apps/<appId>/` Git directories and `.zip` archives.
  * Non-empty `codeColumns` on configuration records are extracted as sibling `.ts` / `.html` files.
  */
 export function expandBundleToFileTree(
@@ -1045,57 +1056,83 @@ export async function buildRegistryIndexFromDir(
   const root = resolve(registryRootDir);
   const items: RegistryCatalogItem[] = [];
 
-  for (const tierDir of [
-    { dir: 'system', tier: 'system' as const },
-    { dir: 'apps', tier: 'app' as const },
-  ]) {
-    const base = join(root, tierDir.dir);
-    let entries;
-    try {
-      entries = await readdir(base, { withFileTypes: true });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw err;
-    }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-      const appDir = join(base, entry.name);
-      const mst = await stat(join(appDir, 'manifest.json')).catch(() => undefined);
-      if (!mst?.isFile()) continue;
+  const base = join(root, 'apps');
+  const entries = await readdir(base, { withFileTypes: true }).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  });
 
-      const bundle = await readBundleFromDir(appDir);
-      const manifest = parseAppManifest(bundle.files);
-      const tree = expandBundleToFileTree(bundle, resolveRecordTypeSpec);
-      const fileEntries: RegistryFileEntry[] = Object.keys(tree)
-        .sort()
-        .map((rel) => {
-          const val = tree[rel]!;
-          const buf = typeof val === 'string' ? Buffer.from(val, 'utf8') : Buffer.from(val);
-          return {
-            path: rel,
-            sha256: sha256Hex(buf),
-            bytes: buf.length,
-          };
-        });
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const appDir = join(base, entry.name);
+    const mst = await stat(join(appDir, 'manifest.json')).catch(() => undefined);
+    if (!mst?.isFile()) continue;
 
-      items.push({
-        id: manifest.id,
-        tier: tierDir.tier,
-        name: manifest.name as JsonValue,
-        description: manifest.description as JsonValue,
-        version: manifest.version,
-        ...(manifest.defaultLocale ? { defaultLocale: manifest.defaultLocale } : {}),
-        ...(manifest.minPlatformVersion ? { minPlatformVersion: manifest.minPlatformVersion } : {}),
-        ...(manifest.maintainers?.length ? { maintainers: manifest.maintainers } : {}),
-        library: Boolean(manifest.library),
-        dependencies: extractDependencies(bundle, manifest),
-        tablesCount: manifest.tables?.length ?? 0,
-        skillsCount: manifest.skills?.length ?? 0,
-        actionsCount: manifest.actions?.length ?? 0,
-        recordsCount: bundle.records.length,
-        files: fileEntries,
+    const bundle = await readBundleFromDir(appDir);
+    const manifest = parseAppManifest(bundle.files);
+    const tree = expandBundleToFileTree(bundle, resolveRecordTypeSpec);
+    const fileEntries: RegistryFileEntry[] = Object.keys(tree)
+      .sort()
+      .map((rel) => {
+        const val = tree[rel]!;
+        const buf = typeof val === 'string' ? Buffer.from(val, 'utf8') : Buffer.from(val);
+        return {
+          path: rel,
+          sha256: sha256Hex(buf),
+          bytes: buf.length,
+        };
       });
+
+    const totalBytes = fileEntries.reduce((sum, f) => sum + f.bytes, 0);
+    const publicActionsCount = (manifest.actions ?? []).filter((a) => Boolean(a.public)).length;
+    const groupsMap = new Map<string, RegistryRecordGroup>();
+    for (const rec of bundle.records) {
+      const gKey = `${rec.hostApp}:${rec.recordType}`;
+      const spec = resolveRecordTypeSpec?.(rec.hostApp, rec.recordType);
+      const titleCol = spec?.titleColumn;
+      const rawTitle =
+        (titleCol && typeof rec.row[titleCol] === 'string' ? rec.row[titleCol] : null) ??
+        (typeof rec.row.title === 'string' ? rec.row.title : null) ??
+        (typeof rec.row.name === 'string' ? rec.row.name : null) ??
+        rec.recordKey;
+      let grp = groupsMap.get(gKey);
+      if (!grp) {
+        grp = {
+          hostApp: rec.hostApp,
+          recordType: rec.recordType,
+          count: 0,
+          titles: [],
+          ...(spec?.dynamicTable ? { createsDynamicTable: true } : {}),
+        };
+        groupsMap.set(gKey, grp);
+      }
+      grp.count += 1;
+      grp.titles.push(String(rawTitle));
     }
+    const recordGroups = [...groupsMap.values()].sort(
+      (a, b) => b.count - a.count || a.recordType.localeCompare(b.recordType),
+    );
+
+    items.push({
+      id: manifest.id,
+      preinstalled: Boolean(manifest.preinstalled),
+      name: manifest.name as JsonValue,
+      description: manifest.description as JsonValue,
+      version: manifest.version,
+      ...(manifest.defaultLocale ? { defaultLocale: manifest.defaultLocale } : {}),
+      ...(manifest.minPlatformVersion ? { minPlatformVersion: manifest.minPlatformVersion } : {}),
+      ...(manifest.maintainers?.length ? { maintainers: manifest.maintainers } : {}),
+      library: Boolean(manifest.library),
+      dependencies: extractDependencies(bundle, manifest),
+      tablesCount: manifest.tables?.length ?? 0,
+      skillsCount: manifest.skills?.length ?? 0,
+      actionsCount: manifest.actions?.length ?? 0,
+      publicActionsCount,
+      recordsCount: bundle.records.length,
+      totalBytes,
+      ...(recordGroups.length > 0 ? { recordGroups } : {}),
+      files: fileEntries,
+    });
   }
 
   return {
@@ -1176,7 +1213,7 @@ export async function fetchRegistryAppBundle(options: {
   githubToken?: string | null;
 }): Promise<AppPackageBundle> {
   const { item } = options;
-  const subDir = item.tier === 'system' ? `system/${item.id}` : `apps/${item.id}`;
+  const subDir = `apps/${item.id}`;
   const baseUrl = (options.registryBaseUrl?.trim() || DEFAULT_REGISTRY_RAW_BASE).replace(/\/+$/, '');
 
   if (baseUrl.startsWith('file://')) {

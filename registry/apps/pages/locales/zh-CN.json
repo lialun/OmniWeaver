@@ -1,0 +1,6 @@
+{
+  "errInvalidId": "pageId 仅允许字母、数字、下划线与短横线（2~80 字符）: {id}",
+  "errNotFound": "页面不存在: {id}",
+  "errEmptyHtml": "页面 HTML 不能为空",
+  "errEmptyTitle": "页面标题不能为空"
+}

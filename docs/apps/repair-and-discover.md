@@ -37,7 +37,7 @@
    - 自动比对全平台已有 `ingest_sources` 与历史已排除域名（`rejected`）去重；
    - 从平台已采集高价值文章中提取未接入的一手外部机构/专栏域名（零搜索成本、高信噪比），并通过虚拟导入 `import { query } from '@omniweaver/apps/search'` 统一调用搜索引擎基建（自动按优先级在内置引擎与外部搜索 API 间降级）收集全新一手候选站点。
 2. **Step 2 · 原生 RSS / Atom 协议优先嗅探与代理自适应**：
-   - 自动兼容直连与平台代理访问候选站点，优先探测 `<link rel="alternate">` 与 `/feed`、`/rss.xml`、`/atom.xml` 等原生结构化订阅流（优先绑定轻量稳定的 `rss_articles`，无原生订阅流时匹配 `web_articles`）。
+   - 自动兼容直连与平台代理访问候选站点，优先探测 `<link rel="alternate">` 与 `/feed`、`/rss.xml`、`/atom.xml` 等原生结构化订阅流（优先绑定轻量稳定的 `rss_articles`，无原生订阅流时回退绑定站点限定 `site:` 的 `web_search` 适配器）。
 3. **Step 3 · `ingest.preview_candidate` 内存沙箱真抓样硬门禁**：
    - 每个候选源必须在内存沙箱中**真实抓回 `>= 2` 条带有效标题与正文的样本**，任何空壳页、登录墙或幻觉链接在此步直接淘汰。
 4. **Step 4 · 真实样本一手性与相关性评分 + 一键/自动接入**：

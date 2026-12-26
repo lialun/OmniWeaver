@@ -1,14 +1,14 @@
-# 系统应用目录与架构规范
+# 官方预装应用目录与架构规范
 
-在 OmniWeaver 微内核底座之上，平台内置 **14 个职责正交的核心系统应用**（`origin = 'builtin'`、`protected = true`），严格遵循 **「应用（Application）→ 配置记录（Record）」** 极简两层架构本体与 **对象能力虚拟 `import`** 协作模型。
+在 OmniWeaver 微内核底座之上，`registry/apps/*` 统一托管 **14 个职责正交的官方预装应用包**（`preinstalled: true`、`protected: false`，与社区/专题应用完全同构对等，按 `platform_edges` 反向依赖图支持安全卸载与市场重装），严格遵循 **「应用（Application）→ 配置记录（Record）」** 极简两层架构本体与 **对象能力虚拟 `import`** 协作模型。
 
-## 内置核心应用全景
+## 官方预装应用全景
 
 | 应用 | 类型 | 拥有的专属表 (`manifest.tables`) | 托管的配置记录类型 (`recordTypes`) | 核心职责 |
 | --- | --- | --- | --- | --- |
-| [`agent`](/apps/agent) | 系统应用 | `agent_models`、`agent_usage`、`embedding_calibrations`、`agent_conversations`、`agent_messages` | —（模型配置为本机环境凭据） | `smart / fast / embedding` 逻辑槽位路由、按端点并发舱壁与 `429` 退避重试、向量空间自动校准、AI 助手及 `agent.channel` / `agent.tool_ui` 富交互流程扩展点 |
+| [`agent`](/apps/agent) | 预装应用 | `agent_models`、`agent_usage`、`embedding_calibrations`、`agent_conversations`、`agent_messages` | —（模型配置为本机环境凭据） | `smart / fast / embedding` 逻辑槽位路由、按端点并发舱壁与 `429` 退避重试、向量空间自动校准、AI 助手及 `agent.channel` / `agent.tool_ui` 富交互流程扩展点 |
 | [`browser`](/apps/browser) | 系统驱动 | `browser_config` | — | 独立多引擎无头浏览器池（`obscura` / `chrome` / `cdp`）、`ctx.files` 隔离临时目录与引擎兼容性实测台 |
-| [`search`](/apps/search) | 系统基建 | `search_providers`、`search_provider_states` | `search:provider`（引擎驱动配置类型；具体驱动包 `search_engines` 按需自应用市场安装） | 统一联网搜索调度网关：支持按顺位自动降级、多 Key 加密密钥池与额度巡检、15m 结果缓存、按需零 Token 正文抽取与内置引擎 AI 自动修复（底座零预装驱动） |
+| [`search`](/apps/search) | 预装应用 | `search_providers`、`search_provider_states` | `search:provider`（随包内置 12 款免密/API 搜索引擎驱动） | 一体化联网搜索调度网关：支持按顺位自动降级、多 Key 加密密钥池与额度巡检、15m 结果缓存、按需零 Token 正文抽取与浏览器/SERP AI 自动修复 |
 | [`accounts`](/apps/accounts) | 系统应用 | `account_sites`、`account_connections` | `accounts:site`（站点登录驱动） | 通用会话生命周期引擎、Single-Flight 静默续签与全平台唯一四通道登录工作台（`accounts/ui/connect.html`） |
 | [`ingest`](/apps/ingest) | 系统应用 | `ingest_adapters`、`ingest_sources`、`ingest_source_states`、`ingest_items`、`ingest_runs`、`ingest_config` | `ingest:adapter`、`ingest:source` | 统一拉取（Pull）、实时流（Stream）与通用主动推送（`type=push`）、按源按日隔离物理媒体目录（`data/files/apps/ingest/sources/<sourceId>/<YYYY-MM-DD>/`）与两级超期 O(1) 直删回收、内存沙箱试跑（`preview_candidate`）及多态阅读台 |
 | `ingest_sdk` | 纯无状态库 (`library: true`) | 零数据表（100% 纯无状态） | — | Readability 正文提取、白名单富文本清洗、按源按日媒体归档与 WebSocket 状态机（供 `ingest`、`search` 与动态采集脚本单向复用） |

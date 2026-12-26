@@ -1,0 +1,685 @@
+{
+  "id": "notify",
+  "name": {
+    "en": "Notification Center",
+    "zh-CN": "消息推送中心"
+  },
+  "version": "1.1.1",
+  "preinstalled": true,
+  "maintainers": [
+    "lialun"
+  ],
+  "description": {
+    "en": "Outbound notification channels (Feishu, Webhook, Email, Apprise, custom TS) with retries, routing, and delivery logs.",
+    "zh-CN": "飞书、Webhook、邮件、Apprise 及自定义 TS 通知渠道、路由与投递回执。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "notify_channels",
+      "comment": "消息推送渠道配置定义表（敏感 URL/Token/密钥一律存于本地加密 Vault，此表仅存纯粹可打包配置与驱动代码）",
+      "primaryKey": [
+        "channel_id"
+      ],
+      "columns": [
+        {
+          "name": "channel_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "推送渠道唯一标识（snake_case，如 feishu_ai_daily）"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "推送渠道展示名称"
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "推送渠道用途说明"
+        },
+        {
+          "name": "kind",
+          "type": "text",
+          "nullable": false,
+          "default": "'feishu_bot'",
+          "comment": "渠道类型：feishu_bot、webhook、email_http、apprise 或 custom"
+        },
+        {
+          "name": "enabled",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "是否启用投递"
+        },
+        {
+          "name": "config_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "非敏感推送参数（如 maxRetries、useProxy、cardColor、from、to）"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "comment": "经静态校验的渠道发送 TypeScript 代码（导出 send 函数）"
+        },
+        {
+          "name": "app_id",
+          "type": "text",
+          "nullable": false,
+          "default": "'workspace'",
+          "comment": "归属应用或专题 ID"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "enabled",
+            "kind"
+          ]
+        },
+        {
+          "columns": [
+            "app_id"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "notify_deliveries",
+      "comment": "消息推送投递回执、幂等去重与重试审计表",
+      "primaryKey": [
+        "delivery_id"
+      ],
+      "columns": [
+        {
+          "name": "delivery_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "单次推送回执唯一标识"
+        },
+        {
+          "name": "channel_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "目标推送渠道 ID"
+        },
+        {
+          "name": "idempotency_key",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选业务幂等去重键（防止同一日报或告警重复推送）"
+        },
+        {
+          "name": "trace_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "全链路事件追踪 ID"
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "nullable": true,
+          "comment": "推送消息标题"
+        },
+        {
+          "name": "body_preview",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "推送正文前 500 字摘要"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "default": "'succeeded'",
+          "comment": "投递状态：succeeded 或 failed"
+        },
+        {
+          "name": "attempts",
+          "type": "integer",
+          "nullable": false,
+          "default": "1",
+          "comment": "实际尝试请求次数"
+        },
+        {
+          "name": "response_status",
+          "type": "integer",
+          "nullable": true,
+          "comment": "远端 HTTP 响应状态码"
+        },
+        {
+          "name": "response_preview",
+          "type": "text",
+          "nullable": true,
+          "comment": "远端响应摘要"
+        },
+        {
+          "name": "error_message",
+          "type": "text",
+          "nullable": true,
+          "comment": "失败诊断信息"
+        },
+        {
+          "name": "delivered_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "投递完成时间"
+        },
+        {
+          "name": "caller_key",
+          "type": "text",
+          "nullable": true,
+          "comment": "自动透传的调用方主体标识（app:<id> 或 pipeline:<id>）"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "channel_id",
+            "idempotency_key",
+            "status"
+          ]
+        },
+        {
+          "columns": [
+            "channel_id",
+            "created_at"
+          ]
+        },
+        {
+          "columns": [
+            "trace_id"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "notify_routes",
+      "comment": "按调用模块/流水线存储的通知推送渠道路由覆写表（未覆写则跟随调用方默认渠道）",
+      "primaryKey": [
+        "consumer_key"
+      ],
+      "columns": [
+        {
+          "name": "consumer_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "调用方唯一标识，如 pipeline:topic_stock_intel_realtime"
+        },
+        {
+          "name": "channel_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "覆写后的目标推送渠道 ID（指向 notify_channels.channel_id）"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "更新时间"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "channel_id"
+          ]
+        }
+      ]
+    }
+  ],
+  "recordTypes": [
+    {
+      "type": "channel",
+      "title": {
+        "en": "Notification Channel",
+        "zh-CN": "消息推送渠道"
+      },
+      "table": "notify_channels",
+      "keyColumn": "channel_id",
+      "titleColumn": "name",
+      "codeColumns": [
+        "code"
+      ],
+      "inspectRoute": {
+        "route": "settings",
+        "params": {
+          "tab": "notify"
+        },
+        "keyParam": "channelId"
+      }
+    }
+  ],
+  "contributes": {
+    "settings": [
+      {
+        "id": "channels",
+        "title": {
+          "zh-CN": "消息推送渠道",
+          "en": "Notification Channels"
+        },
+        "group": "notify",
+        "groupTitle": {
+          "zh-CN": "消息推送",
+          "en": "Notifications"
+        },
+        "order": 50,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ],
+    "extensions": [
+      {
+        "id": "consumer_controls",
+        "point": "platform.consumer_controls",
+        "order": 25,
+        "width": "full",
+        "action": "consumer_controls"
+      },
+      {
+        "id": "object_settings",
+        "point": "platform.object_settings",
+        "order": 45,
+        "width": "full",
+        "action": "object_settings"
+      }
+    ]
+  },
+  "triggers": {
+    "events": [
+      {
+        "id": "on_record_deleted",
+        "filter": {
+          "type": "notify.record_deleted"
+        },
+        "entry": "on_record_deleted.ts"
+      }
+    ]
+  },
+  "skills": [
+    {
+      "id": "channel-authoring",
+      "title": "Notification Channel & Routing Guide",
+      "whenToUse": "Read before creating, updating, or sending through notification channels via notify.channels_save or notify.send.",
+      "file": "skills/channel-authoring.md"
+    }
+  ],
+  "actions": [
+    {
+      "name": "channels_list",
+      "title": {
+        "en": "List Notification Channels",
+        "zh-CN": "列出全部消息推送渠道"
+      },
+      "description": "List configured notification channels, vault key readiness, and recent delivery counts (no plaintext secrets).",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "description": "Optional owning app ID filter."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "channels_get",
+      "title": {
+        "en": "Inspect Notification Channel",
+        "zh-CN": "读取单个推送渠道配置与驱动代码"
+      },
+      "description": "Read one channel configuration, driver code, and configured vault secret key names (masked).",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "description": "Unique channel ID."
+          }
+        },
+        "required": [
+          "channelId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "channels_save",
+      "title": {
+        "en": "Create or Update Notification Channel",
+        "zh-CN": "创建或更新消息推送渠道"
+      },
+      "description": "Create or update a Feishu bot, Webhook, HTTP email, Apprise, or custom TypeScript notification channel; secrets go to the local vault.",
+      "public": true,
+      "uiHint": "card",
+      "requiresSkills": [
+        "notify/channel-authoring"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "description": "Lowercase snake_case channel ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional purpose summary."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "feishu_bot",
+              "webhook",
+              "email_http",
+              "apprise",
+              "custom"
+            ],
+            "description": "Channel type: feishu_bot, webhook, email_http, apprise, or custom."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable or disable the channel."
+          },
+          "config": {
+            "type": "object",
+            "description": "Optional non-secret settings JSON."
+          },
+          "secrets": {
+            "type": "object",
+            "description": "Optional secret values encrypted into the vault."
+          },
+          "code": {
+            "type": "string",
+            "description": "Optional custom TypeScript sender driver."
+          },
+          "appId": {
+            "type": "string",
+            "description": "Optional owning app ID (default workspace)."
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "package",
+              "local"
+            ],
+            "description": "Optional origin label."
+          }
+        },
+        "required": [
+          "channelId",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "channels_delete",
+      "title": {
+        "en": "Delete Notification Channel",
+        "zh-CN": "删除消息推送渠道"
+      },
+      "description": "Delete a notification channel and its vault secrets after confirming no dependent workflows remain.",
+      "public": true,
+      "uiHint": "status",
+      "requiresSkills": [
+        "notify/channel-authoring"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "description": "Channel ID to delete."
+          }
+        },
+        "required": [
+          "channelId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "send",
+      "title": {
+        "en": "Send Idempotent Notification Message",
+        "zh-CN": "通过推送渠道发送消息（含幂等去重与自动重试）"
+      },
+      "description": "Send a Markdown/text/card notification via a controlled RecordHandle with idempotency and retry support.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "object",
+            "description": "RecordHandle from virtual import."
+          },
+          "channelId": {
+            "type": "string",
+            "description": "Optional channel ID for admin/MCP usage."
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional message title."
+          },
+          "body": {
+            "type": "string",
+            "description": "Message body (Markdown, plain text, or HTML)."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "text",
+              "html"
+            ],
+            "default": "markdown",
+            "description": "Body format (default markdown)."
+          },
+          "url": {
+            "type": "string",
+            "description": "Optional detail link URL."
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "description": "Optional deduplication key preventing duplicate sends."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional distributed trace ID."
+          },
+          "meta": {
+            "type": "object",
+            "description": "Optional extra key/value metadata."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Optional: validate channel & credentials without sending."
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "test_channel",
+      "title": {
+        "en": "Send Channel Connectivity Test",
+        "zh-CN": "发送渠道连通性测试消息"
+      },
+      "description": "Send a connectivity test message to one channel and return the live delivery receipt.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "description": "Channel ID to test."
+          }
+        },
+        "required": [
+          "channelId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "deliveries_list",
+      "title": {
+        "en": "List Notification Delivery Receipts",
+        "zh-CN": "查询消息推送投递回执记录"
+      },
+      "description": "List recent delivery receipts and failure errors filtered by channel, status, or traceId.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channelId": {
+            "type": "string",
+            "description": "Optional channel ID filter."
+          },
+          "status": {
+            "type": "string",
+            "description": "Optional status filter (succeeded or failed)."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional trace ID filter."
+          },
+          "limit": {
+            "type": "integer",
+            "default": 30,
+            "description": "Max rows (1–100)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_routes",
+      "title": {
+        "en": "List Notification Channel Routes",
+        "zh-CN": "查询各模块/流水线通知渠道路由"
+      },
+      "description": "Summarize pipelines and modules referencing notify capabilities, their default channel, override, and options.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "save_route",
+      "title": {
+        "en": "Save Notification Channel Route",
+        "zh-CN": "保存单个模块/流水线的通知渠道路由"
+      },
+      "description": "Override the notification channel for a consumerKey, or pass \"default\" to clear the override.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "consumerKey": {
+            "type": "string",
+            "description": "Consumer identifier (e.g. pipeline:topic_stock_intel_realtime)."
+          },
+          "value": {
+            "type": "string",
+            "description": "\"default\" or target channel_id."
+          }
+        },
+        "required": [
+          "consumerKey",
+          "value"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "consumer_controls",
+      "title": {
+        "en": "Universal Consumer Notification Route Control",
+        "zh-CN": "通用消费方通知路由控件"
+      },
+      "description": "Contribute domain-free notification delivery channel selectors to platform.consumer_controls for any dependent app or record.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "consumerKey": {
+            "type": "string",
+            "description": "Canonical consumer key in the platform dependency graph."
+          },
+          "capabilities": {
+            "type": "array",
+            "description": "Optional capability filter list; when present, renders only if 'notify' is included.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    },
+    {
+      "name": "object_settings",
+      "title": {
+        "en": "Universal Object-Level Notification Settings",
+        "zh-CN": "通用单对象通知路由设置"
+      },
+      "description": "Contribute domain-free notification channel routing rows to platform.object_settings for dependent consumers.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "consumerKey": {
+            "type": "string",
+            "description": "Canonical consumer key in the platform dependency graph."
+          },
+          "capabilities": {
+            "type": "array",
+            "description": "Optional capability filter list.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [],
+        "additionalProperties": true
+      }
+    }
+  ],
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

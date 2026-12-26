@@ -68,11 +68,23 @@ type SettingsGroup = {
   sections: SettingsSection[];
 };
 
+type ExtensionContributionDescriptor = {
+  id: string;
+  appId: string;
+  appName: string;
+  title: string;
+  width: 'half' | 'full';
+  order: number;
+  entry?: string;
+  action?: string;
+  fullscreenRoute?: string;
+};
+
 type ContributionsResponse = {
   language: string;
   sidebarGroups: SidebarGroup[];
   settingsGroups: SettingsGroup[];
-  extensions: Record<string, unknown[]>;
+  extensions: Record<string, ExtensionContributionDescriptor[]>;
 };
 
 const api: ApiClient = async <T = unknown>(
@@ -369,7 +381,7 @@ async function refreshSidebarContributions() {
                 <span class="nav-label">${esc(item.title)}</span>
                 ${
                   item.targetAppId && item.pageId
-                    ? `<a class="nav-ext-link" href="/p/${encodeURIComponent(item.targetAppId)}/${encodeURIComponent(item.pageId)}" target="_blank" rel="noopener" title="独立站点打开" onclick="event.stopPropagation()">↗</a>`
+                    ? `<a class="nav-ext-link" href="/p/${encodeURIComponent(item.targetAppId)}/${encodeURIComponent(item.pageId)}" target="_blank" rel="noopener" title="${esc(t('shell.nav.openStandalone'))}" onclick="event.stopPropagation()">↗</a>`
                     : ''
                 }
               </button>`;
@@ -418,6 +430,16 @@ async function renderAppsPage(initialDetailAppId?: string, initialTab?: 'install
       void navigate(route, params);
     },
     getShellState,
+    getPackageCopilotUi: () => {
+      const ext = (contributions.extensions['platform.package_copilot_ui'] ?? [])[0];
+      if (!ext || !ext.entry) return null;
+      return {
+        appId: ext.appId,
+        entry: ext.entry,
+        title: ext.title,
+        fullscreenRoute: ext.fullscreenRoute,
+      };
+    },
     initialDetailAppId,
     initialTab,
   });
@@ -469,9 +491,12 @@ async function renderSettingsPage() {
   const activeLocale = settings.locale || settings.language || localeInfo.locale || getLocaleState().locale;
   if (activeLocale && activeLocale !== getLocaleState().locale) setLocale(activeLocale);
 
+  const BUILTIN_SETTINGS_TAB_IDS = new Set(['general', 'mcp', 'vault']);
   const allTabs = [
     { key: 'general', title: t('shell.settings.generalTab') },
-    ...contributions.settingsGroups.map((g) => ({ key: g.id, title: g.title })),
+    ...contributions.settingsGroups
+      .filter((g) => !BUILTIN_SETTINGS_TAB_IDS.has(g.id))
+      .map((g) => ({ key: g.id, title: g.title })),
     { key: 'mcp', title: t('shell.settings.mcpTab') },
     { key: 'vault', title: t('shell.settings.vaultTab') },
   ];
@@ -504,6 +529,104 @@ async function renderSettingsPage() {
   });
 
   const body = document.getElementById('settings-body')!;
+
+  type SettingsGroupSectionItem = SettingsGroup['sections'][number];
+  const fetchActionSectionCluster = async (secs: SettingsGroupSectionItem[]): Promise<DeclarativeSettingsSection[]> => {
+    const fetched = await Promise.all(
+      secs.map(async (sec) => {
+        try {
+          const list = await fetchDeclarativeSettingsSections(api, sec.action!);
+          return list.map((item, idx) => ({
+            ...item,
+            order: typeof item.order === 'number' ? item.order : sec.order * 100 + idx,
+          }));
+        } catch (err) {
+          return [
+            {
+              sectionTitle: sec.title,
+              rows: [
+                {
+                  id: `${sec.id}_err`,
+                  kind: 'info' as const,
+                  label: t('common.loadFailed'),
+                  description: err instanceof Error ? err.message : String(err),
+                  badge: t('common.error'),
+                  tone: 'danger' as const,
+                },
+              ],
+              order: sec.order * 100,
+            },
+          ];
+        }
+      }),
+    );
+    return fetched.flat().sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+  };
+
+  const appendOrderedSettingsSections = async (
+    targetContainer: HTMLElement,
+    sections: SettingsGroupSectionItem[],
+    onReloadAll: () => Promise<void>,
+  ) => {
+    const sorted = [...sections].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    type Cluster =
+      | { kind: 'actions'; items: SettingsGroupSectionItem[] }
+      | { kind: 'iframes'; items: SettingsGroupSectionItem[] };
+    const clusters: Cluster[] = [];
+    for (const sec of sorted) {
+      if (sec.action) {
+        const last = clusters[clusters.length - 1];
+        if (last && last.kind === 'actions') last.items.push(sec);
+        else clusters.push({ kind: 'actions', items: [sec] });
+      } else if (sec.entry) {
+        const last = clusters[clusters.length - 1];
+        if (last && last.kind === 'iframes') last.items.push(sec);
+        else clusters.push({ kind: 'iframes', items: [sec] });
+      }
+    }
+
+    for (const cl of clusters) {
+      if (cl.kind === 'actions') {
+        const merged = await fetchActionSectionCluster(cl.items);
+        if (merged.length > 0) {
+          const declHost = document.createElement('div');
+          renderDeclarativeSettingsGroup(declHost, merged, {
+            api,
+            onNavigate: (r, p) => { void navigate(r, p); },
+            onReloadAll,
+          });
+          targetContainer.appendChild(declHost);
+        }
+      } else {
+        const allFull = cl.items.every((s) => s.width === 'full');
+        const wrap = document.createElement('div');
+        wrap.className = allFull ? 'settings-sections-stack' : 'settings-sections-grid';
+        targetContainer.appendChild(wrap);
+        for (const sec of cl.items) {
+          const cell = document.createElement('div');
+          cell.className = allFull
+            ? 'settings-section-full-bleed'
+            : sec.width === 'half'
+              ? 'settings-section-cell half'
+              : 'settings-section-cell full';
+          wrap.appendChild(cell);
+          const unmount = await mountAppCanvas(cell, sec.appId, sec.entry!, api, {
+            slot: 'settings',
+            autoHeight: true,
+            navParams: activeNavParams,
+            getShellState,
+            onNavigate: (r, p) => { void navigate(r, p); },
+            onSyncRoute: (subParams, replace) => {
+              activeNavParams = { ...activeNavParams, ...subParams };
+              syncBrowserHistory('settings', { ...activeNavParams, tab: activeSettingsTab }, replace);
+            },
+          });
+          activeUnmountList.push(unmount);
+        }
+      }
+    }
+  };
+
   if (activeSettingsTab === 'general') {
     body.classList.remove('is-iframe');
     const generalSections: DeclarativeSettingsSection[] = [
@@ -565,7 +688,8 @@ async function renderSettingsPage() {
         ],
       },
     ];
-    renderDeclarativeSettingsGroup(body, generalSections, {
+    const generalHost = document.createElement('div');
+    renderDeclarativeSettingsGroup(generalHost, generalSections, {
       api,
       onNavigate: (r, p) => {
         void navigate(r, p);
@@ -585,6 +709,13 @@ async function renderSettingsPage() {
         }
       },
     });
+    const generalExtGrp = contributions.settingsGroups.find((g) => g.id === 'general');
+    if (generalExtGrp && generalExtGrp.sections.length > 0) {
+      await appendOrderedSettingsSections(generalHost, generalExtGrp.sections, async () => {
+        await renderSettingsPage();
+      });
+    }
+    body.replaceChildren(generalHost);
   } else if (activeSettingsTab === 'mcp') {
     body.classList.remove('is-iframe');
     const mcpUrl = `${window.location.origin}/mcp`;
@@ -736,6 +867,14 @@ async function renderSettingsPage() {
         }
       };
     });
+    const mcpExtGrp = contributions.settingsGroups.find((g) => g.id === 'mcp');
+    if (mcpExtGrp && mcpExtGrp.sections.length > 0) {
+      const extHost = document.createElement('div');
+      body.appendChild(extHost);
+      await appendOrderedSettingsSections(extHost, mcpExtGrp.sections, async () => {
+        await renderSettingsPage();
+      });
+    }
   } else if (activeSettingsTab === 'vault') {
     body.classList.remove('is-iframe');
     const dtFmt = new Intl.DateTimeFormat(getLocaleState().locale, { dateStyle: 'medium', timeStyle: 'short' });
@@ -835,6 +974,14 @@ async function renderSettingsPage() {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     };
+    const vaultExtGrp = contributions.settingsGroups.find((g) => g.id === 'vault');
+    if (vaultExtGrp && vaultExtGrp.sections.length > 0) {
+      const extHost = document.createElement('div');
+      body.appendChild(extHost);
+      await appendOrderedSettingsSections(extHost, vaultExtGrp.sections, async () => {
+        await renderSettingsPage();
+      });
+    }
   } else {
     const grp = contributions.settingsGroups.find((g) => g.id === activeSettingsTab);
     if (!grp || grp.sections.length === 0) return;
@@ -842,7 +989,7 @@ async function renderSettingsPage() {
     const actionSections = grp.sections.filter((s) => Boolean(s.action));
     const iframeSections = grp.sections.filter((s) => Boolean(s.entry));
 
-    // Pure single full-width interactive studio (e.g. accounts / agent / browser / notify) mounts full-viewport directly
+    // Pure single full-width interactive studio with zero sibling sections mounts full-viewport directly
     if (actionSections.length === 0 && iframeSections.length === 1 && iframeSections[0].width === 'full') {
       body.classList.add('is-iframe');
       const sec = iframeSections[0];
@@ -863,69 +1010,13 @@ async function renderSettingsPage() {
       return;
     }
 
-    // Declarative action-based sections (merged seamlessly into ONE Apple/Linear settings flow!) + optional studio iframes
+    // Order-preserving multi-module composition (declarative sections + studio iframes compose in `order`)
     body.classList.remove('is-iframe');
     body.innerHTML = `<div class="canvas-loading">${esc(t('common.loading'))}</div>`;
 
     const renderGroupContent = async () => {
       const container = document.createElement('div');
-      if (actionSections.length > 0) {
-        const fetched = await Promise.all(
-          actionSections.map(async (sec) => {
-            try {
-              const list = await fetchDeclarativeSettingsSections(api, sec.action!);
-              return list.map((item, idx) => ({
-                ...item,
-                order: typeof item.order === 'number' ? item.order : sec.order * 100 + idx,
-              }));
-            } catch (err) {
-              return [
-                {
-                  sectionTitle: sec.title,
-                  rows: [
-                    {
-                      id: `${sec.id}_err`,
-                      kind: 'info' as const,
-                      label: t('common.loadFailed'),
-                      description: err instanceof Error ? err.message : String(err),
-                      badge: t('common.error'),
-                      tone: 'danger' as const,
-                    },
-                  ],
-                  order: sec.order * 100,
-                },
-              ];
-            }
-          }),
-        );
-        const merged = fetched.flat().sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
-        const declHost = document.createElement('div');
-        renderDeclarativeSettingsGroup(declHost, merged, {
-          api,
-          onNavigate: (r, p) => { void navigate(r, p); },
-          onReloadAll: async () => { await renderGroupContent(); },
-        });
-        container.appendChild(declHost);
-      }
-
-      if (iframeSections.length > 0) {
-        const wrap = document.createElement('div');
-        wrap.className = 'settings-sections-grid';
-        container.appendChild(wrap);
-        for (const sec of iframeSections) {
-          const cell = document.createElement('div');
-          cell.className = sec.width === 'half' ? 'settings-section-cell half' : 'settings-section-cell full';
-          wrap.appendChild(cell);
-          const unmount = await mountAppCanvas(cell, sec.appId, sec.entry!, api, {
-            slot: 'settings',
-            autoHeight: true,
-            navParams: activeNavParams,
-            getShellState,
-            onNavigate: (r, p) => { void navigate(r, p); },
-          });
-          activeUnmountList.push(unmount);
-        }
-      }
+      await appendOrderedSettingsSections(container, grp.sections, renderGroupContent);
       body.replaceChildren(container);
     };
 
@@ -946,7 +1037,8 @@ async function navigate(
   if (route === 'apps') {
     mobileTitle.textContent = t('shell.nav.apps');
     const detailAppId = typeof params.detail === 'string' && params.detail ? params.detail : undefined;
-    const tabParam = params.tab === 'market' ? 'market' : 'installed';
+    const tabParam =
+      params.tab === 'market' ? 'market' : 'installed';
     if (!options?.fromPopState) syncBrowserHistory('apps', {}, options?.replaceHistory);
     return renderAppsPage(detailAppId, tabParam);
   }

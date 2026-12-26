@@ -90,6 +90,9 @@ jobs:
             if (incomingManifest.id !== appId) {
               throw new Error(`APP_ID_MISMATCH: Directory registry/apps/${appId} has manifest.id="${incomingManifest.id}".`);
             }
+            if (!isRepoOwner && incomingManifest.preinstalled) {
+              throw new Error(`PREINSTALLED_FORBIDDEN: External marketplace PRs must not declare preinstalled: true.`);
+            }
 
             let baseManifestRaw = null;
             try {
@@ -176,8 +179,8 @@ jobs:
           const apps = createAppService({ db, dbService, eventBus, graph, files, records, audit, confirmTokens });
 
           try {
-            const seeded = await apps.bootstrapSystemRegistry(join(process.cwd(), "registry"));
-            console.log("Seeded system registry in sandbox:", seeded.installed.length, "apps");
+            const seeded = await apps.bootstrapPreinstalledRegistry(join(process.cwd(), "registry"));
+            console.log("Seeded preinstalled registry in sandbox:", seeded.installed.length, "apps");
 
             for (const appId of touchedApps) {
               const appDir = join(process.cwd(), "registry", "apps", appId);

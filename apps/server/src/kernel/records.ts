@@ -582,13 +582,16 @@ export function createRecordService(deps: {
       if (!appCheck.rows[0]) {
         throw new RecordError('APP_NOT_FOUND', `归属应用 "${opts.appId}" 不存在。`);
       }
-      if (opts.appId !== hostApp) {
+      if (opts.appId !== hostApp || opts.origin === 'package') {
         await graph.upsertEdge(tx, 'app', opts.appId, {
           toKind: 'record',
           toId: recordId,
           via: 'contains',
           origin: opts.origin ?? 'local',
         });
+        if (opts.appId !== 'workspace' && opts.origin === 'package') {
+          await graph.removeEdge(tx, 'app', 'workspace', 'record', recordId);
+        }
       }
     } else {
       const anyApp = await tx.query(

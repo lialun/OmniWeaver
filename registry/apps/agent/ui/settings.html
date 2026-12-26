@@ -1,0 +1,2018 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<style>
+  :root {
+    --bg: var(--omni-bg, #f8fafc);
+    --surface: var(--omni-surface, #ffffff);
+    --surface-subtle: var(--omni-surface-subtle, #fafbfc);
+    --surface-2: var(--omni-surface-2, #f1f5f9);
+    --surface-3: var(--omni-surface-3, #e2e8f0);
+    --backdrop: var(--omni-backdrop, rgba(15, 23, 42, 0.45));
+    --border: var(--omni-border, #e2e8f0);
+    --border-strong: var(--omni-border-strong, #cbd5e1);
+    --text: var(--omni-text, #0f172a);
+    --text-2: var(--omni-text-2, #334155);
+    --text-3: var(--omni-text-3, #475569);
+    --muted: var(--omni-muted, #64748b);
+    --muted-weak: var(--omni-muted-weak, #94a3b8);
+    --on-solid: var(--omni-on-solid, #ffffff);
+    --ring: var(--omni-ring, rgba(37, 99, 235, 0.16));
+    --accent: var(--omni-accent, #2563eb);
+    --accent-solid: var(--omni-accent-solid, #2563eb);
+    --accent-solid-hover: var(--omni-accent-solid-hover, #1d4ed8);
+    --accent-soft: var(--omni-accent-soft, #eff6ff);
+    --accent-border: var(--omni-accent-border, #bfdbfe);
+    --ok: var(--omni-ok, #15803d);
+    --ok-solid: var(--omni-ok-solid, #16a34a);
+    --ok-soft: var(--omni-ok-soft, #dcfce7);
+    --warn: var(--omni-warn, #b45309);
+    --warn-solid: var(--omni-warn-solid, #b45309);
+    --warn-soft: var(--omni-warn-soft, #fef3c7);
+    --danger: var(--omni-danger, #b91c1c);
+    --danger-solid: var(--omni-danger-solid, #dc2626);
+    --danger-soft: var(--omni-danger-soft, #fee2e2);
+    --danger-border: var(--omni-danger-border, #fecaca);
+    --ai: var(--omni-ai, #6d28d9);
+    --ai-soft: var(--omni-ai-soft, #f5f3ff);
+    --shadow-sm: var(--omni-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.05));
+    --shadow-lg: var(--omni-shadow-lg, 0 20px 44px rgba(15, 23, 42, 0.22));
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--omni-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100dvh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page-wrap {
+    max-width: var(--omni-page-max, 1080px);
+    width: 100%;
+    margin: 0 auto;
+    padding: 22px 28px 48px;
+  }
+
+  /* Secondary Segmented Navigation & Context Actions */
+  .top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .seg-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--surface-3);
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-3);
+    font-size: 13px;
+    font-weight: 550;
+    padding: 6px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all .14s ease;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active {
+    background: var(--surface);
+    color: var(--text);
+    font-weight: 650;
+    box-shadow: var(--shadow-sm);
+  }
+  .seg-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .seg-count[hidden] { display: none; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .top-actions[hidden] { display: none; }
+
+  .view-pane { display: none; }
+  .view-pane.active { display: block; }
+
+  /* Buttons & Badges */
+  .btn {
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--text);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+  .btn-xs { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
+  .btn-primary { background: var(--accent-solid); color: var(--on-solid); border-color: var(--accent-solid); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+  .btn-ghost-danger { color: var(--muted); border-color: transparent; background: transparent; }
+  .btn-ghost-danger:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border); }
+  .btn-danger-solid { background: var(--danger-solid); color: var(--on-solid); border-color: var(--danger-solid); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface-2);
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+  .badge-accent { background: var(--accent-soft); color: var(--accent); }
+  .badge-fast { background: var(--warn-soft); color: var(--warn); }
+  .badge-embed { background: var(--ai-soft); color: var(--ai); }
+  .badge-ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-err { background: var(--danger-soft); color: var(--danger); }
+
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot-ok { background: var(--ok-solid); }
+  .dot-warn { background: var(--warn-solid); }
+  .dot-off { background: var(--muted-weak); }
+
+  /* Section Headers */
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 4px 0 10px;
+  }
+  .sec-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text-2);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .sec-hint { font-size: 12px; color: var(--muted); }
+
+  /* 3 Global Capability Slot Cards */
+  .slots-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 22px;
+  }
+  .slot-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    box-shadow: var(--shadow-sm);
+    container-type: inline-size;
+  }
+  .slot-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .slot-name { font-size: 14.5px; font-weight: 650; color: var(--text); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .slot-desc { font-size: 12px; color: var(--muted); line-height: 1.45; margin-top: 3px; }
+  .slot-select {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 13px;
+    font-weight: 550;
+    color: var(--text);
+    outline: none;
+    cursor: pointer;
+  }
+  .slot-select:focus { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--ring); }
+  .slot-foot {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* Embedding Checkable List inside Vector Slot Card */
+  .embed-choices { display: flex; flex-direction: column; gap: 7px; }
+  .embed-choice {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    cursor: pointer;
+    transition: border-color .14s, background .14s;
+  }
+  .embed-choice:hover:not(.is-disabled) { border-color: var(--border-strong); background: var(--surface); }
+  .embed-choice.is-active { border-color: var(--accent); background: var(--accent-soft); }
+  .embed-choice.is-disabled { opacity: .66; cursor: not-allowed; background: var(--surface-2); }
+  .embed-choice input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 2px 0 0;
+    accent-color: var(--accent-solid);
+    cursor: inherit;
+    flex-shrink: 0;
+  }
+  .embed-choice-body { flex: 1; min-width: 0; }
+  .embed-choice-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .embed-choice-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  /* Provider-Grouped Gateway Cards */
+  .providers-stack { display: flex; flex-direction: column; gap: 14px; }
+  .provider-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+  .provider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .provider-title-group { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
+  .provider-name { font-size: 14px; font-weight: 650; color: var(--text); }
+  .provider-url {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 2px 8px;
+    border-radius: 6px;
+    max-width: 380px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .model-rows { display: flex; flex-direction: column; }
+  .model-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .model-row:last-child { border-bottom: 0; }
+  .model-main { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 220px; }
+  .model-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .model-disp-name { font-size: 14px; font-weight: 600; color: var(--text); }
+  .model-id-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--text-2);
+    background: var(--surface-2);
+    padding: 1px 7px;
+    border-radius: 5px;
+  }
+  .model-cap-line { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .model-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; flex-shrink: 0; }
+  .probe-feedback { font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .probe-feedback.ok { color: var(--ok); font-weight: 550; }
+  .probe-feedback.err { color: var(--danger); }
+
+  /* Empty State */
+  .empty-card {
+    background: var(--surface);
+    border: 1px dashed var(--border-strong);
+    border-radius: 13px;
+    padding: 32px 22px;
+    text-align: center;
+  }
+  .empty-title { font-size: 15px; font-weight: 650; color: var(--text); margin: 0 0 6px; }
+  .empty-sub { font-size: 13px; color: var(--muted); margin: 0 auto 16px; max-width: 540px; line-height: 1.55; }
+  .quick-presets { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; }
+
+  /* View 2: Module Routing Banner & Matrix */
+  .routes-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    margin-bottom: 14px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+  }
+  .routes-banner-text {
+    flex: 1;
+    min-width: 240px;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  .routes-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+  }
+  .routes-group-hd {
+    padding: 8px 16px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    letter-spacing: 0.02em;
+  }
+  .route-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .route-row:last-child { border-bottom: 0; }
+  .route-main { flex: 1; min-width: 0; }
+  .route-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .route-title { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .route-desc { margin-top: 3px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .route-eff {
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .route-eff strong { color: var(--text); font-weight: 550; }
+  .route-warn { color: var(--warn); font-size: 11.5px; }
+  .route-ctrl { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
+  .route-select {
+    min-width: 256px;
+    max-width: 340px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--text);
+    font-size: 12.5px;
+    outline: none;
+    cursor: pointer;
+  }
+  .route-select:focus { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--ring); }
+
+  /* View 3: Usage Dashboard */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .card-head h3 { margin: 0; font-size: 14.5px; font-weight: 650; }
+  .kpi-grid-5 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .split-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .bar-item { display: flex; flex-direction: column; gap: 5px; padding: 8px 0; border-bottom: 1px dashed var(--border); }
+  .bar-item:last-child { border-bottom: 0; }
+  .bar-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; }
+  .bar-track { height: 7px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--text-3); font-weight: 600; font-size: 11.5px; background: var(--surface-subtle); white-space: nowrap; }
+
+  /* Add / Edit Modal */
+  .modal-mask {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 300;
+    background: var(--backdrop);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-mask.open { display: flex; }
+  .modal-dialog {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    width: 100%;
+    max-width: 620px;
+    max-height: min(88dvh, 780px);
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 15px 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+  .modal-close {
+    border: 0;
+    background: transparent;
+    font-size: 20px;
+    line-height: 1;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 6px;
+  }
+  .modal-close:hover { background: var(--surface-2); color: var(--text); }
+  .modal-body {
+    padding: 18px 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .modal-foot {
+    padding: 13px 20px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .kind-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kind-opt {
+    border: 1.5px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    cursor: pointer;
+    background: var(--surface);
+    transition: all .12s;
+  }
+  .kind-opt:hover { border-color: var(--border-strong); }
+  .kind-opt.active { border-color: var(--accent); background: var(--accent-soft); }
+  .kind-opt-title { font-size: 13px; font-weight: 650; color: var(--text); }
+  .kind-opt-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.4; }
+
+  .preset-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+  .preset-pill {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--text);
+    cursor: pointer;
+    transition: all .12s;
+  }
+  .preset-pill:hover, .preset-pill.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .field-group { display: flex; flex-direction: column; gap: 5px; }
+  .field-label { font-size: 12px; font-weight: 600; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .field-row-2 { display: grid; grid-template-columns: 1fr 150px; gap: 10px; }
+  .input, .select {
+    width: 100%;
+    padding: 8px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+    outline: none;
+  }
+  .input:focus, .select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+  .inline-group { display: flex; gap: 8px; align-items: center; }
+
+  .picker-box {
+    display: none;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+  }
+  .picker-box.open { display: block; }
+  .picker-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 156px;
+    overflow-y: auto;
+    margin-top: 8px;
+  }
+  .model-chip {
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .model-chip:hover, .model-chip.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  details.adv-details {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    padding: 9px 12px;
+  }
+  details.adv-details summary {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .adv-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  /* Toast Notification */
+  .toast {
+    position: fixed;
+    top: 14px;
+    right: 18px;
+    z-index: 500;
+    max-width: min(420px, calc(100vw - 28px));
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--omni-toast-bg, #1c2534);
+    color: var(--omni-toast-text, #f8fafc);
+    font-size: 12.5px;
+    line-height: 1.45;
+    box-shadow: var(--shadow-lg);
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: opacity .16s ease, transform .16s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); pointer-events: auto; }
+  .toast.err { background: var(--omni-toast-err-bg, var(--danger-solid)); }
+
+  @media (max-width: 1023px) {
+    .slots-grid { grid-template-columns: 1fr; }
+    .kpi-grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split-2 { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 767px) {
+    .page-wrap { padding: 14px 12px 36px; }
+    .kpi-grid-5, .kind-cards, .field-row-2, .adv-grid { grid-template-columns: 1fr; }
+    .route-row { flex-direction: column; align-items: stretch; gap: 10px; }
+    .route-select { width: 100%; max-width: none; min-width: 0; }
+    .model-actions { width: 100%; justify-content: flex-end; }
+    .modal-mask { padding: 0; align-items: flex-end; }
+    .modal-dialog { max-width: 100%; border-radius: 16px 16px 0 0; max-height: 92dvh; }
+  }
+</style>
+</head>
+<body>
+<div class="page-wrap">
+  <div class="top-bar">
+    <div class="seg-nav" id="view-seg">
+      <button type="button" class="seg-btn active" data-view="models">
+        <span data-i18n="set.tabModels">Models &amp; Slots</span>
+      </button>
+      <button type="button" class="seg-btn" data-view="routes">
+        <span data-i18n="set.tabRoutes">Module Routing</span>
+        <span class="seg-count" id="tab-routes-badge" hidden>0</span>
+      </button>
+      <button type="button" class="seg-btn" data-view="usage">
+        <span data-i18n="set.tabUsage">Usage &amp; Latency</span>
+      </button>
+    </div>
+
+    <div class="top-actions" id="models-top-actions">
+      <button type="button" class="btn" id="btn-refresh-state" data-i18n-title="set.refreshStateTitle" data-i18n="set.refreshState">↻ Refresh Status</button>
+      <button type="button" class="btn btn-primary" id="btn-open-add" data-i18n="set.addModel">+ Add Model</button>
+    </div>
+
+    <div class="top-actions" id="routes-top-actions" hidden>
+      <button type="button" class="btn" id="btn-reset-routes" data-i18n="set.resetRoutesBtn" hidden>↺ Reset All to Default</button>
+      <button type="button" class="btn" id="btn-refresh-routes" data-i18n="set.refreshState">↻ Refresh Status</button>
+    </div>
+
+    <div class="top-actions" id="usage-top-actions" hidden>
+      <div class="seg-nav" id="range-seg">
+        <button type="button" class="seg-btn" data-days="7" data-i18n="set.days7">Last 7 days</button>
+        <button type="button" class="seg-btn active" data-days="30" data-i18n="set.days30">Last 30 days</button>
+        <button type="button" class="seg-btn" data-days="90" data-i18n="set.days90">Last 90 days</button>
+      </div>
+      <button type="button" class="btn" id="btn-refresh-usage" data-i18n="set.refreshStats">↻ Refresh Stats</button>
+    </div>
+
+    <div id="studio-ext-controls"></div>
+  </div>
+
+  <!-- View 1: Models & Global Capability Slots (Immediate Above-the-Fold Synergy) -->
+  <div id="view-models" class="view-pane active">
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="set.slotsTitle">Global Capability Slots</span>
+      <span class="sec-hint" data-i18n="set.slotsHint">Any connected chat model can be assigned to Smart or Fast independently</span>
+    </div>
+    <div class="slots-grid" id="slots-grid">
+      <div class="slot-card"><div class="slot-desc" data-i18n="set.loadingSlots">Loading capability slots…</div></div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title"><span data-i18n="set.gatewaysTitle">Connected Model Gateways</span> <span class="badge" id="model-count-badge">0</span></span>
+      <span class="sec-hint" id="catalog-hint"></span>
+    </div>
+    <div id="providers-root"></div>
+  </div>
+
+  <!-- View 2: Per-Module Default Tier & Custom Routing Matrix -->
+  <div id="view-routes" class="view-pane">
+    <div class="routes-banner">
+      <div class="routes-banner-text" data-i18n="set.routesBannerDesc">
+        Each app and pipeline declares its recommended default slot (Smart for deep reasoning, Fast for high-volume batch tasks). Override individual consumers below only when needed.
+      </div>
+      <span class="badge badge-ok" id="routes-status-badge"></span>
+    </div>
+    <div id="routes-root">
+      <div class="routes-card"><div class="route-row"><div class="route-desc" data-i18n="set.loadingRoutes">Loading module routes…</div></div></div>
+    </div>
+  </div>
+
+  <!-- View 3: Usage & Latency Analytics -->
+  <div id="view-usage" class="view-pane">
+    <div class="kpi-grid-5" id="usage-kpis"></div>
+
+    <div class="split-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 data-i18n="set.byModule">Usage by Module</h3>
+          <span class="sec-hint" data-i18n="set.tokenBreakdownHint">Uncached input + cache hit + output</span>
+        </div>
+        <div id="usage-by-module-list"></div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 data-i18n="set.byModel">Usage by Model</h3>
+          <span class="sec-hint" data-i18n="set.tokenBreakdownHint">Uncached input + cache hit + output</span>
+        </div>
+        <div id="usage-by-model-list"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3 data-i18n="set.recentLogs">Recent Invocations</h3>
+        <div class="seg-nav" id="log-filter-seg">
+          <button type="button" class="seg-btn active" data-status="all" data-i18n="set.filterAll">All</button>
+          <button type="button" class="seg-btn" data-status="error" data-i18n="set.filterErr">Errors Only</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="set.thTime">Time</th>
+              <th data-i18n="set.thModule">Module</th>
+              <th data-i18n="set.thModel">Model</th>
+              <th data-i18n="set.thSlot">Slot</th>
+              <th data-i18n="set.thInput">Input (Uncached / Cache Hit)</th>
+              <th data-i18n="set.thOutput">Output Tokens</th>
+              <th data-i18n="set.thLatency">Latency</th>
+              <th data-i18n="set.thStatus">Status</th>
+            </tr>
+          </thead>
+          <tbody id="usage-recent-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Add / Edit Model (declared BEFORE <script>) -->
+<div class="modal-mask" id="model-modal">
+  <div class="modal-dialog" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <h2 id="modal-title" data-i18n="set.modalAddTitle">Add AI Model</h2>
+      <button type="button" class="modal-close" id="modal-close-btn" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="m-profile-id" />
+      <input type="hidden" id="m-reuse-id" />
+      <input type="hidden" id="m-ep-ctx" />
+      <input type="hidden" id="m-ep-out" />
+
+      <div class="field-group">
+        <span class="field-label" data-i18n="set.kindLabel">Model Capability Kind</span>
+        <div class="kind-cards" id="kind-cards">
+          <div class="kind-opt active" data-kind="chat">
+            <div class="kind-opt-title" data-i18n="set.kindChat">💬 Chat &amp; Reasoning LLM</div>
+            <div class="kind-opt-sub" data-i18n="set.kindChatSub">Freely assignable to Smart, Fast, or specific app routes</div>
+          </div>
+          <div class="kind-opt" data-kind="embedding">
+            <div class="kind-opt-title" data-i18n="set.kindEmbed">🧭 Semantic Embedding</div>
+            <div class="kind-opt-sub" data-i18n="set.kindEmbedSub">OpenAI /embeddings compatible vector service with auto-calibration</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-group" id="preset-wrap">
+        <span class="field-label" data-i18n="set.presetLabel">Quick-select provider or reuse existing gateway</span>
+        <div class="preset-strip" id="modal-presets"></div>
+      </div>
+
+      <div class="field-row-2">
+        <div class="field-group">
+          <label class="field-label" for="m-url" data-i18n="set.baseUrlLabel">Provider API Base URL</label>
+          <input class="input" id="m-url" data-i18n-placeholder="set.baseUrlPh" placeholder="e.g. https://api.deepseek.com/v1" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="m-proto" data-i18n="set.protoLabel">Protocol</label>
+          <select class="select" id="m-proto">
+            <option value="openai" data-i18n="set.protoOpenai">OpenAI-compatible</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="m-key">
+          <span data-i18n="set.apiKeyLabel">API Key (encrypted in vault)</span>
+          <span id="m-key-hint" style="font-weight:400;color:var(--ok);font-size:11.5px;"></span>
+        </label>
+        <input class="input" id="m-key" type="password" data-i18n-placeholder="set.apiKeyPh" placeholder="Paste provider API Key (optional for keyless local gateways)" />
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="m-model">
+          <span data-i18n="set.modelIdLabel">Model ID</span>
+          <span style="font-weight:400;color:var(--muted);font-size:11.5px;" data-i18n="set.modelIdHint">Type directly or fetch online from the gateway</span>
+        </label>
+        <div class="inline-group">
+          <input class="input" id="m-model" data-i18n-placeholder="set.modelIdPh" placeholder="e.g. deepseek-chat, gpt-4o, Qwen/Qwen3-Embedding-0.6B" />
+          <button type="button" class="btn" id="btn-fetch-models" data-i18n="set.fetchModels">Fetch Models</button>
+        </div>
+        <div class="picker-box" id="picker-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="picker-count" style="font-size:11.5px;font-weight:600;color:var(--text-2);"></span>
+            <input class="input" id="picker-filter" data-i18n-placeholder="set.pickerSearchPh" placeholder="Filter model IDs…" style="max-width:200px;padding:4px 8px;font-size:12px;" />
+          </div>
+          <div class="picker-list" id="picker-list"></div>
+        </div>
+      </div>
+
+      <div class="field-group" id="assign-slot-wrap">
+        <label class="field-label" for="m-assign-slot" data-i18n="set.assignSlotLabel">Slot Assignment on Save</label>
+        <select class="select" id="m-assign-slot"></select>
+      </div>
+
+      <details class="adv-details" id="m-adv">
+        <summary data-i18n="set.advSummary">Advanced options (display name, proxy, context/output overrides, concurrency)</summary>
+        <div class="adv-grid">
+          <div class="field-group">
+            <label class="field-label" for="m-name" data-i18n="set.dispNameLabel">Display Name (auto-generated if blank)</label>
+            <input class="input" id="m-name" data-i18n-placeholder="set.dispNamePh" placeholder="e.g. DeepSeek V3" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="m-proxy" data-i18n="set.proxyLabel">Network Access</label>
+            <select class="select" id="m-proxy">
+              <option value="false" data-i18n="set.proxyDirect">Direct connection</option>
+              <option value="true" data-i18n="set.proxyGlobal">Use global platform proxy</option>
+            </select>
+          </div>
+          <div class="field-group" id="adv-ctx-wrap">
+            <label class="field-label" for="m-ctx" data-i18n="set.ctxLabel">Context Window Tokens (auto if blank)</label>
+            <input class="input" id="m-ctx" type="number" min="0" data-i18n-placeholder="set.ctxPh" placeholder="Auto-resolved, e.g. 128000" />
+          </div>
+          <div class="field-group" id="adv-out-wrap">
+            <label class="field-label" for="m-out" data-i18n="set.outLabel">Max Output Tokens (auto if blank)</label>
+            <input class="input" id="m-out" type="number" min="0" data-i18n-placeholder="set.outPh" placeholder="Auto-resolved, e.g. 8192" />
+          </div>
+          <div class="field-group" id="adv-dims-wrap" style="display:none;">
+            <label class="field-label" for="m-dims" data-i18n="set.dimsLabel">Vector Dimensions (auto-probed if blank)</label>
+            <input class="input" id="m-dims" type="number" min="8" max="8192" data-i18n-placeholder="set.dimsPh" placeholder="e.g. 1024 or 1536" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="m-timeout" data-i18n="set.timeoutLabel">Request Timeout (seconds, default 180)</label>
+            <input class="input" id="m-timeout" type="number" min="10" max="600" placeholder="180" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="m-concurrency" data-i18n="set.concLabel">Max Endpoint Concurrency (default 32)</label>
+            <input class="input" id="m-concurrency" type="number" min="1" max="256" placeholder="32" />
+          </div>
+        </div>
+      </details>
+    </div>
+    <div class="modal-foot">
+      <span id="modal-msg" style="font-size:12.5px;color:var(--muted);flex:1;min-width:180px;"></span>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn" id="modal-cancel-btn" data-i18n="set.cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="modal-save-btn" data-i18n="set.save">Save Model</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const i18n = (window.omni && window.omni.i18n) || {
+  locale: 'en',
+  t: (k, p) => {
+    const bundles = window.__OMNI_APP_LOCALES__ || {};
+    let s = (bundles.en && bundles.en[k]) || k;
+    if (p) for (const [pk, pv] of Object.entries(p)) s = s.replaceAll('{' + pk + '}', String(pv ?? ''));
+    return s;
+  },
+  applyDom: () => {},
+  onChange: () => () => {},
+};
+const t = (k, p) => i18n.t(k, p);
+function activeLocale() { return i18n.locale || 'en'; }
+function applyStaticI18n() {
+  document.documentElement.lang = activeLocale();
+  if (typeof i18n.applyDom === 'function') i18n.applyDom(document);
+  document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.getAttribute('data-i18n')); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => { el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder'))); });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.setAttribute('title', t(el.getAttribute('data-i18n-title'))); });
+}
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let cachedModels = [];
+let activeSlots = null;
+let cachedRoutes = [];
+let customRoutesCount = 0;
+let discoveredModels = [];
+let selectedKind = 'chat';
+let isEditMode = false;
+let currentView = 'models';
+let currentDays = 30;
+let logStatusFilter = 'all';
+let cachedRecentLogs = [];
+let confirmingDeleteId = null;
+let confirmDeleteTimer = null;
+let toastTimer = null;
+
+let dynamicModuleNames = {
+  agent_calibration: t('mod.calibration'),
+};
+
+function sourceLabel(key) {
+  const map = { manual: 'set.srcManual', endpoint: 'set.srcEndpoint', catalog: 'set.srcCatalog', default: 'set.srcDefault' };
+  return t(map[key] || 'set.srcDefault');
+}
+
+const PROVIDER_PRESETS = [
+  { key: 'deepseek', label: 'DeepSeek', proto: 'openai', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', kind: 'chat', proxy: false },
+  { key: 'siliconflow', labelKey: 'set.presetSiliconflow', label: 'SiliconFlow', proto: 'openai', url: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen3-Embedding-0.6B', kind: 'embedding', proxy: false },
+  { key: 'openai', label: 'OpenAI', proto: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-4o', kind: 'chat', proxy: true },
+  { key: 'anthropic', label: 'Anthropic Claude', proto: 'anthropic', url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514', kind: 'chat', proxy: true },
+  { key: 'openrouter', label: 'OpenRouter', proto: 'openai', url: 'https://openrouter.ai/api/v1', model: '', kind: 'chat', proxy: true },
+  { key: 'dashscope', labelKey: 'set.presetDashscope', label: 'Alibaba DashScope', proto: 'openai', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', kind: 'chat', proxy: false },
+  { key: 'ollama', labelKey: 'set.presetOllama', label: 'Local Ollama', proto: 'openai', url: 'http://host.docker.internal:11434/v1', model: '', kind: 'chat', proxy: false },
+];
+
+function showToast(msg, isErr) {
+  if (!msg) return;
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), isErr ? 4500 : 2800);
+}
+
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (!v) return '-';
+  if (v >= 1000000) return (v / 1000000).toFixed(v % 1000000 === 0 ? 0 : 1) + 'M';
+  if (v >= 1000) return Math.round(v / 1000) + 'K';
+  return String(v);
+}
+
+function inferProviderTitle(baseUrl, protocol) {
+  const u = String(baseUrl || '').toLowerCase();
+  if (u.includes('deepseek')) return t('set.gwOfficial', { name: 'DeepSeek' });
+  if (u.includes('siliconflow')) return t('set.gwSiliconflow');
+  if (u.includes('openrouter')) return t('set.gwOpenrouter');
+  if (u.includes('anthropic')) return t('set.gwOfficial', { name: 'Anthropic' });
+  if (u.includes('openai.com')) return t('set.gwOfficial', { name: 'OpenAI' });
+  if (u.includes('dashscope') || u.includes('aliyuncs')) return t('set.gwDashscope');
+  if (u.includes('volces.com')) return t('set.gwVolc');
+  if (u.includes('11434') || u.includes('ollama')) return t('set.gwLocal');
+  try {
+    const parsed = new URL(baseUrl);
+    return t(protocol === 'anthropic' ? 'set.gwAnthropic' : 'set.gwOpenai', { host: parsed.host });
+  } catch {
+    return t('set.gwCustom');
+  }
+}
+
+function modelNameById(profileId) {
+  if (profileId === 'builtin') return t('set.builtinName');
+  const hit = cachedModels.find((m) => m.profile_id === profileId);
+  return hit ? hit.name : profileId;
+}
+
+/* Segmented View Switching + URL State Persistence */
+function switchView(nextView, syncUrl) {
+  const v = (nextView === 'routes' || nextView === 'usage') ? nextView : 'models';
+  currentView = v;
+  $('view-seg').querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === v);
+  });
+  document.querySelectorAll('.view-pane').forEach((p) => {
+    p.classList.toggle('active', p.id === 'view-' + v);
+  });
+  $('models-top-actions').hidden = v !== 'models';
+  $('routes-top-actions').hidden = v !== 'routes';
+  $('usage-top-actions').hidden = v !== 'usage';
+  if (syncUrl && window.omni && typeof window.omni.syncRoute === 'function') {
+    window.omni.syncRoute({ subview: v === 'models' ? '' : v }, true);
+  }
+  if (v === 'usage') void loadUsage();
+}
+
+$('view-seg').querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.onclick = () => switchView(btn.dataset.view, true);
+});
+
+(function initViewFromRoute() {
+  const navParams = (window.omni && window.omni.navParams) || {};
+  const fromNav = typeof navParams.subview === 'string' ? navParams.subview : '';
+  const fromQuery = new URLSearchParams(window.location.search).get('subview') || '';
+  const initial = fromNav || fromQuery;
+  if (initial === 'routes' || initial === 'usage') {
+    switchView(initial, false);
+  }
+})();
+
+/* View 1: Top 3 Global Capability Slot Cards */
+function renderSlots() {
+  if (!activeSlots) return;
+  const chatModels = cachedModels.filter((m) => m.kind === 'chat' && m.enabled !== false);
+  const extEmbeds = cachedModels.filter((m) => m.kind === 'embedding' && m.enabled !== false);
+
+  const smart = activeSlots.smart || { configured: false };
+  const fast = activeSlots.fast || { configured: false, followsSmart: true };
+  const emb = activeSlots.embedding || { configured: false, builtinDeployed: false };
+
+  // 1. Smart Slot Card
+  const smartOptions = chatModels.length
+    ? chatModels.map((m) =>
+        '<option value="' + esc(m.profile_id) + '" ' + (smart.profileId === m.profile_id ? 'selected' : '') + '>' +
+          esc(m.name) + ' (' + esc(m.model_id) + ')' +
+        '</option>'
+      ).join('')
+    : '<option value="">' + esc(t('set.noChatAdded')) + '</option>';
+
+  const smartCard =
+    '<div class="slot-card">' +
+      '<div class="slot-top">' +
+        '<div>' +
+          '<div class="slot-name"><span>' + esc(t('set.slotSmartTitle')) + '</span> <span class="badge badge-accent">Smart</span></div>' +
+          '<div class="slot-desc">' + esc(t('set.slotSmartDesc')) + '</div>' +
+        '</div>' +
+        '<span class="dot ' + (smart.configured ? 'dot-ok' : 'dot-warn') + '" title="' + esc(t(smart.configured ? 'set.ready' : 'set.unset')) + '"></span>' +
+      '</div>' +
+      (chatModels.length
+        ? '<select class="slot-select" id="sel-slot-smart">' + smartOptions + '</select>'
+        : '<button type="button" class="btn btn-primary" data-quick-add="smart">' + esc(t('set.addSmartBtn')) + '</button>') +
+      '<div class="slot-foot">' +
+        (smart.configured
+          ? '<span>' + t('set.ctxOut', { ctx: fmtTokens(smart.contextTokens), out: fmtTokens(smart.maxOutputTokens) }) + '</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:6px;">' +
+              '<span class="probe-feedback" id="slot-probe-smart"></span>' +
+              '<button type="button" class="btn btn-xs" data-probe-slot="' + esc(smart.profileId) + '" data-probe-target="slot-probe-smart">' + esc(t('set.probe')) + '</button>' +
+            '</span>'
+          : '<span>' + esc(t('set.addAtLeastOne')) + '</span>') +
+      '</div>' +
+    '</div>';
+
+  // 2. Fast Slot Card
+  const fastSelectVal = fast.followsSmart ? '__follow_smart__' : (fast.profileId || '__follow_smart__');
+  const fastOptions =
+    '<option value="__follow_smart__" ' + (fastSelectVal === '__follow_smart__' ? 'selected' : '') + '>' +
+      esc(t('set.followSmartOpt')) + (smart.configured ? ' (' + esc(smart.name) + ')' : '') +
+    '</option>' +
+    chatModels.map((m) =>
+      '<option value="' + esc(m.profile_id) + '" ' + (!fast.followsSmart && fast.profileId === m.profile_id ? 'selected' : '') + '>' +
+        esc(m.name) + ' (' + esc(m.model_id) + ')' +
+      '</option>'
+    ).join('');
+
+  const fastCard =
+    '<div class="slot-card">' +
+      '<div class="slot-top">' +
+        '<div>' +
+          '<div class="slot-name"><span>' + esc(t('set.slotFastTitle')) + '</span> <span class="badge badge-fast">Fast</span></div>' +
+          '<div class="slot-desc">' + esc(t('set.slotFastDesc')) + '</div>' +
+        '</div>' +
+        '<span class="dot ' + (fast.configured ? 'dot-ok' : 'dot-off') + '"></span>' +
+      '</div>' +
+      (chatModels.length
+        ? '<select class="slot-select" id="sel-slot-fast">' + fastOptions + '</select>'
+        : '<button type="button" class="btn" data-quick-add="fast">' + esc(t('set.addFastBtn')) + '</button>') +
+      '<div class="slot-foot">' +
+        (fast.configured
+          ? '<span>' + esc(t(fast.followsSmart ? 'set.reusingSmart' : 'set.dedicatedFast')) + t('set.windowLabel', { ctx: fmtTokens(fast.contextTokens) }) + '</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:6px;">' +
+              '<span class="probe-feedback" id="slot-probe-fast"></span>' +
+              '<button type="button" class="btn btn-xs" data-probe-slot="' + esc(fast.profileId) + '" data-probe-target="slot-probe-fast">' + esc(t('set.probe')) + '</button>' +
+            '</span>'
+          : '<span>' + esc(t('set.fastSkipHint')) + '</span>') +
+      '</div>' +
+    '</div>';
+
+  // 3. Embedding Slot Card
+  const builtinDeployed = Boolean(emb.builtinDeployed);
+  const builtinChecked = Boolean(emb.configured && emb.source === 'builtin' && builtinDeployed);
+  const cal = emb.calibration;
+  const calTooltip = cal
+    ? t('set.calTip', { noise: cal.noiseMean, hard: cal.hardNegMean, same: cal.sameEventMean, th: cal.highThreshold })
+    : t('set.calTipPending');
+
+  let embedChoicesHtml =
+    '<div class="embed-choice ' + (builtinChecked ? 'is-active' : '') + (!builtinDeployed ? ' is-disabled' : '') + '" ' +
+      (builtinDeployed ? 'data-pick-embed="builtin"' : '') + '>' +
+      '<input type="checkbox" ' + (builtinChecked ? 'checked' : '') + (!builtinDeployed ? ' disabled' : '') + ' tabindex="-1" />' +
+      '<div class="embed-choice-body">' +
+        '<div class="embed-choice-title">' +
+          '<span>' + esc(t('set.builtinName')) + '</span>' +
+          '<span class="badge ' + (builtinDeployed ? 'badge-ok' : 'badge-fast') + '">' + esc(t(builtinDeployed ? 'set.onlineFree' : 'set.undeployed')) + '</span>' +
+        '</div>' +
+        '<div class="embed-choice-sub">' +
+          esc(t(builtinDeployed ? 'set.builtinSubOn' : 'set.builtinSubOff')) +
+        '</div>' +
+      '</div>' +
+    '</div>';
+
+  for (const m of extEmbeds) {
+    const isChecked = Boolean(emb.configured && emb.source === 'external' && emb.profileId === m.profile_id);
+    embedChoicesHtml +=
+      '<div class="embed-choice ' + (isChecked ? 'is-active' : '') + '" data-pick-embed="' + esc(m.profile_id) + '">' +
+        '<input type="checkbox" ' + (isChecked ? 'checked' : '') + ' tabindex="-1" />' +
+        '<div class="embed-choice-body">' +
+          '<div class="embed-choice-title">' +
+            '<span>' + esc(m.name) + '</span>' +
+            '<span class="badge badge-embed">' + esc(m.dimensions ? t('set.dimsUnit', { n: m.dimensions }) : t('set.extEmbBadge')) + '</span>' +
+          '</div>' +
+          '<div class="embed-choice-sub">' + esc(m.model_id) + '</div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  const embedCard =
+    '<div class="slot-card">' +
+      '<div class="slot-top">' +
+        '<div>' +
+          '<div class="slot-name"><span>' + esc(t('set.slotEmbTitle')) + '</span> <span class="badge badge-embed">Embedding</span></div>' +
+          '<div class="slot-desc">' + esc(t('set.slotEmbDesc')) + '</div>' +
+        '</div>' +
+        '<span class="dot ' + (emb.configured ? 'dot-ok' : 'dot-warn') + '"></span>' +
+      '</div>' +
+      '<div class="embed-choices">' + embedChoicesHtml + '</div>' +
+      '<div class="slot-foot">' +
+        (emb.configured
+          ? '<span title="' + esc(calTooltip) + '" style="cursor:help;">' +
+              esc(t(cal ? 'set.calDone' : 'set.calPending')) +
+            '</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:6px;">' +
+              '<span class="probe-feedback" id="slot-probe-emb"></span>' +
+              '<button type="button" class="btn btn-xs" data-probe-slot="' + esc(emb.source === 'builtin' ? 'builtin' : emb.profileId) + '" data-probe-target="slot-probe-emb">' + esc(t('set.calibrate')) + '</button>' +
+            '</span>'
+          : '<button type="button" class="btn btn-xs btn-primary" data-quick-add="embedding">' + esc(t('set.addEmbBtn')) + '</button>') +
+      '</div>' +
+    '</div>';
+
+  const root = $('slots-grid');
+  root.innerHTML = smartCard + fastCard + embedCard;
+
+  const selSmart = $('sel-slot-smart');
+  if (selSmart) {
+    selSmart.onchange = async () => {
+      selSmart.disabled = true;
+      try {
+        await window.omni.action('agent.select_slot', { slot: 'smart', profileId: selSmart.value });
+        showToast(t('set.switchedSmart'));
+        await loadModels(false);
+      } catch (e) {
+        showToast(t('set.switchFail', { msg: e.message }), true);
+        await loadModels(false);
+      }
+    };
+  }
+
+  const selFast = $('sel-slot-fast');
+  if (selFast) {
+    selFast.onchange = async () => {
+      selFast.disabled = true;
+      try {
+        await window.omni.action('agent.select_slot', { slot: 'fast', profileId: selFast.value });
+        showToast(t(selFast.value === '__follow_smart__' ? 'set.fastFollowToast' : 'set.switchedFast'));
+        await loadModels(false);
+      } catch (e) {
+        showToast(t('set.switchFail', { msg: e.message }), true);
+        await loadModels(false);
+      }
+    };
+  }
+
+  root.querySelectorAll('[data-pick-embed]').forEach((el) => {
+    el.onclick = async (ev) => {
+      ev.preventDefault();
+      const pid = el.getAttribute('data-pick-embed');
+      if (!pid) return;
+      showToast(t('set.switchingEmb'));
+      try {
+        await window.omni.action('agent.select_slot', { slot: 'embedding', profileId: pid });
+        showToast(t('set.switchedEmb'));
+        await loadModels(false);
+      } catch (e) {
+        showToast(t('set.switchEmbFail', { msg: e.message }), true);
+        await loadModels(false);
+      }
+    };
+  });
+
+  root.querySelectorAll('[data-quick-add]').forEach((btn) => {
+    const slot = btn.getAttribute('data-quick-add');
+    btn.onclick = () => openModal({
+      mode: 'create',
+      kind: slot === 'embedding' ? 'embedding' : 'chat',
+      assignSlot: slot,
+    });
+  });
+
+  root.querySelectorAll('[data-probe-slot]').forEach((btn) => {
+    btn.onclick = () => runInlineProbe(btn.getAttribute('data-probe-slot'), btn, btn.getAttribute('data-probe-target'));
+  });
+}
+
+/* View 1: Provider-Grouped Model Cards */
+function renderProviders() {
+  $('model-count-badge').textContent = String(cachedModels.length);
+  const root = $('providers-root');
+
+  if (!cachedModels.length) {
+    root.innerHTML =
+      '<div class="empty-card">' +
+        '<h3 class="empty-title">' + esc(t('set.emptyGwTitle')) + '</h3>' +
+        '<p class="empty-sub">' + esc(t('set.emptyGwSub')) + '</p>' +
+        '<div class="quick-presets">' +
+          PROVIDER_PRESETS.slice(0, 5).map((p) =>
+            '<button type="button" class="btn" data-empty-preset="' + esc(p.key) + '">' + esc(t('set.connectPrefix', { label: p.labelKey ? t(p.labelKey) : p.label })) + '</button>'
+          ).join('') +
+        '</div>' +
+      '</div>';
+    root.querySelectorAll('[data-empty-preset]').forEach((btn) => {
+      btn.onclick = () => openModal({ mode: 'create', presetKey: btn.getAttribute('data-empty-preset') });
+    });
+    return;
+  }
+
+  const groups = new Map();
+  for (const m of cachedModels) {
+    const key = (m.protocol || 'openai') + '::' + String(m.base_url || '').toLowerCase();
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        protocol: m.protocol || 'openai',
+        baseUrl: m.base_url || '',
+        title: inferProviderTitle(m.base_url, m.protocol),
+        hasKey: Boolean(m.has_api_key),
+        useProxy: Boolean(m.use_proxy),
+        leadProfileId: m.profile_id,
+        models: [],
+      });
+    }
+    const g = groups.get(key);
+    if (m.has_api_key) {
+      g.hasKey = true;
+      g.leadProfileId = m.profile_id;
+    }
+    g.models.push(m);
+  }
+
+  const smartActiveId = activeSlots?.smart?.configured ? activeSlots.smart.profileId : '';
+  const fastActiveId = activeSlots?.fast?.configured && !activeSlots.fast.followsSmart ? activeSlots.fast.profileId : '';
+  const fastFollowsSmart = Boolean(activeSlots?.fast?.configured && activeSlots.fast.followsSmart);
+  const embActiveId = activeSlots?.embedding?.configured && activeSlots.embedding.source === 'external' ? activeSlots.embedding.profileId : '';
+
+  root.innerHTML = '<div class="providers-stack">' + [...groups.values()].map((g) => {
+    const rowsHtml = g.models.map((m) => {
+      const roleBadges = [];
+      if (m.profile_id === smartActiveId) {
+        roleBadges.push('<span class="badge badge-accent">' + esc(t('set.badgeCurSmart')) + '</span>');
+        if (fastFollowsSmart) {
+          roleBadges.push('<span class="badge badge-fast">' + esc(t('set.badgeFollowsFast')) + '</span>');
+        }
+      }
+      if (m.profile_id === fastActiveId) {
+        roleBadges.push('<span class="badge badge-fast">' + esc(t('set.badgeCurFast')) + '</span>');
+      }
+      if (m.profile_id === embActiveId) {
+        roleBadges.push('<span class="badge badge-embed">' + esc(t('set.badgeCurEmb')) + '</span>');
+      }
+      if (!roleBadges.length) {
+        roleBadges.push('<span class="badge">' + esc(t(m.kind === 'embedding' ? 'set.badgeStandbyEmb' : 'set.badgeStandbyChat')) + '</span>');
+      }
+
+      let capHtml = '';
+      if (m.kind === 'embedding') {
+        capHtml = '<span>' + esc(t('set.capEmbed')) + (m.dimensions ? ' · <strong>' + esc(t('set.dimsUnit', { n: m.dimensions })) + '</strong>' : esc(t('set.capAutoDims'))) + '</span>' +
+          (m.effective_context_tokens ? '<span>' + esc(t('set.capWin', { n: fmtTokens(m.effective_context_tokens) })) + '</span>' : '');
+      } else {
+        const srcText = sourceLabel(m.window_source);
+        capHtml = '<span>' + t('set.capChat', { ctx: fmtTokens(m.effective_context_tokens), out: fmtTokens(m.effective_max_output_tokens) }) + '</span>' +
+          '<span>(' + esc(srcText) + ')</span>';
+      }
+
+      const isConfirming = confirmingDeleteId === m.profile_id;
+      const feedbackId = 'row-probe-' + m.profile_id.replace(/[^a-z0-9_-]/gi, '_');
+
+      return (
+        '<div class="model-row">' +
+          '<div class="model-main">' +
+            '<div class="model-title-line">' +
+              '<span class="model-disp-name">' + esc(m.name) + '</span>' +
+              '<code class="model-id-code">' + esc(m.model_id) + '</code>' +
+              roleBadges.join('') +
+            '</div>' +
+            '<div class="model-cap-line">' + capHtml + '</div>' +
+          '</div>' +
+          '<div class="model-actions">' +
+            '<span class="probe-feedback" id="' + feedbackId + '"></span>' +
+            (isConfirming
+              ? '<button type="button" class="btn btn-sm btn-danger-solid" data-confirm-del="' + esc(m.profile_id) + '">' + esc(t('set.confirmDel')) + '</button>' +
+                '<button type="button" class="btn btn-sm" data-cancel-del="1">' + esc(t('set.cancel')) + '</button>'
+              : '<button type="button" class="btn btn-sm" data-probe-row="' + esc(m.profile_id) + '" data-feedback="' + feedbackId + '">' + esc(t('set.probe')) + '</button>' +
+                '<button type="button" class="btn btn-sm" data-edit-row="' + esc(m.profile_id) + '">' + esc(t('set.edit')) + '</button>' +
+                '<button type="button" class="btn btn-sm btn-ghost-danger" data-ask-del="' + esc(m.profile_id) + '">' + esc(t('set.delete')) + '</button>') +
+          '</div>' +
+        '</div>'
+      );
+    }).join('');
+
+    return (
+      '<div class="provider-card">' +
+        '<div class="provider-head">' +
+          '<div class="provider-title-group">' +
+            '<span class="provider-name">' + esc(g.title) + '</span>' +
+            '<span class="provider-url" title="' + esc(g.baseUrl) + '">' + esc(g.baseUrl) + '</span>' +
+            '<span class="badge' + (g.hasKey ? ' badge-ok' : '') + '">' + esc(t(g.hasKey ? 'set.keyEncrypted' : 'set.keyless')) + '</span>' +
+            (g.useProxy ? '<span class="badge">' + esc(t('set.usesProxy')) + '</span>' : '') +
+          '</div>' +
+          '<button type="button" class="btn btn-sm" data-add-from-gw="' + esc(g.leadProfileId) + '">' + esc(t('set.addOnGw')) + '</button>' +
+        '</div>' +
+        '<div class="model-rows">' + rowsHtml + '</div>' +
+      '</div>'
+    );
+  }).join('') + '</div>';
+
+  root.querySelectorAll('[data-add-from-gw]').forEach((btn) => {
+    btn.onclick = () => openModal({ mode: 'reuse', reuseProfileId: btn.getAttribute('data-add-from-gw') });
+  });
+  root.querySelectorAll('[data-probe-row]').forEach((btn) => {
+    btn.onclick = () => runInlineProbe(btn.getAttribute('data-probe-row'), btn, btn.getAttribute('data-feedback'));
+  });
+  root.querySelectorAll('[data-edit-row]').forEach((btn) => {
+    btn.onclick = () => openModal({ mode: 'edit', profileId: btn.getAttribute('data-edit-row') });
+  });
+  root.querySelectorAll('[data-ask-del]').forEach((btn) => {
+    btn.onclick = () => {
+      if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
+      confirmingDeleteId = btn.getAttribute('data-ask-del');
+      renderProviders();
+      confirmDeleteTimer = setTimeout(() => {
+        confirmingDeleteId = null;
+        renderProviders();
+      }, 4500);
+    };
+  });
+  root.querySelectorAll('[data-cancel-del]').forEach((btn) => {
+    btn.onclick = () => {
+      if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
+      confirmingDeleteId = null;
+      renderProviders();
+    };
+  });
+  root.querySelectorAll('[data-confirm-del]').forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.getAttribute('data-confirm-del');
+      btn.disabled = true;
+      btn.textContent = t('set.deleting');
+      try {
+        await window.omni.action('agent.delete_model', { profileId: pid });
+        confirmingDeleteId = null;
+        showToast(t('set.deletedToast'));
+        await loadModels(false);
+      } catch (e) {
+        showToast(t('set.deleteFail', { msg: e.message }), true);
+        await loadModels(false);
+      }
+    };
+  });
+}
+
+async function runInlineProbe(profileId, btnEl, feedbackElId) {
+  const fb = feedbackElId ? $(feedbackElId) : null;
+  const origLabel = btnEl.textContent;
+  btnEl.disabled = true;
+  btnEl.textContent = t('set.probing');
+  if (fb) {
+    fb.className = 'probe-feedback';
+    fb.textContent = '';
+  }
+  try {
+    const r = await window.omni.action('agent.probe_model', { profileId });
+    const d = r.output;
+    if (fb) {
+      fb.className = 'probe-feedback ok';
+      fb.textContent = '✓ ' + (d.latencyMs ? d.latencyMs + 'ms' : t('set.probeOk'));
+      fb.title = d.reply || '';
+    }
+    showToast(t('set.probeOkToast', { info: d.reply || profileId }));
+    if (profileId === 'builtin' || cachedModels.find((m) => m.profile_id === profileId)?.kind === 'embedding') {
+      await loadModels(false);
+    }
+  } catch (e) {
+    if (fb) {
+      fb.className = 'probe-feedback err';
+      fb.textContent = t('set.probeFail');
+      fb.title = e.message;
+    }
+    showToast(t('set.probeFailToast', { msg: e.message }), true);
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = origLabel;
+  }
+}
+
+async function loadModels(refreshCatalog) {
+  const res = await window.omni.action('agent.list_models', { refreshCatalog: Boolean(refreshCatalog) });
+  const out = res.output;
+  cachedModels = out.items || [];
+  activeSlots = out.activeSlots || {
+    smart: { configured: false },
+    fast: { configured: false, followsSmart: true },
+    embedding: out.activeEmbedding,
+  };
+  const catCount = out.catalogStatus?.cachedModels || 0;
+  $('catalog-hint').textContent = catCount > 0 ? t('set.catalogSynced', { n: catCount }) : '';
+  renderSlots();
+  renderProviders();
+  await loadRoutes();
+}
+
+/* View 2: Per-Module Routing Matrix */
+function syncRouteHeaderBadges() {
+  customRoutesCount = cachedRoutes.filter((r) => r.routeMode !== 'default').length;
+  const tabBadge = $('tab-routes-badge');
+  tabBadge.textContent = String(customRoutesCount);
+  tabBadge.hidden = customRoutesCount === 0;
+
+  const statusBadge = $('routes-status-badge');
+  if (customRoutesCount > 0) {
+    statusBadge.className = 'badge badge-accent';
+    statusBadge.textContent = t('set.routesCustomCount', { n: customRoutesCount });
+  } else {
+    statusBadge.className = 'badge badge-ok';
+    statusBadge.textContent = t('set.routesAllDefault');
+  }
+  $('btn-reset-routes').hidden = customRoutesCount === 0;
+}
+
+function renderRoutes() {
+  const root = $('routes-root');
+  if (!root) return;
+  syncRouteHeaderBadges();
+
+  if (!cachedRoutes.length) {
+    root.innerHTML = '<div class="routes-card"><div class="route-row"><div class="route-desc">' + esc(t('set.routesEmpty')) + '</div></div></div>';
+    return;
+  }
+  const groups = [
+    { id: 'system', label: t('set.grpSystem') },
+    { id: 'pipeline', label: t('set.grpPipeline') },
+    { id: 'app', label: t('set.grpApp') },
+  ];
+  const parts = [];
+  for (const g of groups) {
+    const rows = cachedRoutes.filter((r) => (r.group || 'app') === g.id);
+    if (!rows.length) continue;
+    parts.push('<div class="routes-group-hd">' + esc(g.label) + '</div>');
+    for (const r of rows) {
+      const defBadge = r.defaultTier === 'fast'
+        ? '<span class="badge badge-fast">' + esc(t('set.badgeDefFast')) + '</span>'
+        : '<span class="badge badge-accent">' + esc(t('set.badgeDefSmart')) + '</span>';
+      const customBadge = r.routeMode !== 'default'
+        ? '<span class="badge badge-ok">' + esc(t('set.badgeCustom')) + '</span>'
+        : '';
+      const optsHtml = (r.options || []).map((o) =>
+        '<option value="' + esc(o.value) + '" ' + (o.value === r.value ? 'selected' : '') + '>' + esc(o.label) + '</option>'
+      ).join('');
+      parts.push(
+        '<div class="route-row">' +
+          '<div class="route-main">' +
+            '<div class="route-title-line">' +
+              '<span class="route-title">' + esc(r.title) + '</span>' +
+              defBadge + customBadge +
+            '</div>' +
+            (r.description ? '<div class="route-desc">' + esc(r.description) + '</div>' : '') +
+            '<div class="route-eff">' +
+              '<span>' + esc(t('set.routeEffective')) + ' <strong>' + esc(r.effectiveLabel) + '</strong>' +
+                (r.effectiveModelId ? ' <code class="model-id-code">' + esc(r.effectiveModelId) + '</code>' : '') +
+              '</span>' +
+              (r.fallbackWarning ? '<span class="route-warn">⚠ ' + esc(r.fallbackWarning) + '</span>' : '') +
+            '</div>' +
+          '</div>' +
+          '<div class="route-ctrl">' +
+            '<select class="route-select" data-route-key="' + esc(r.key) + '" data-default-tier="' + esc(r.defaultTier) + '">' +
+              optsHtml +
+            '</select>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+  }
+  root.innerHTML = '<div class="routes-card">' + parts.join('') + '</div>';
+  root.querySelectorAll('[data-route-key]').forEach((sel) => {
+    sel.onchange = async () => {
+      const consumerKey = sel.getAttribute('data-route-key');
+      const defaultTier = sel.getAttribute('data-default-tier') || 'smart';
+      const nextVal = sel.value;
+      sel.disabled = true;
+      try {
+        await window.omni.action('agent.save_route', { consumerKey, value: nextVal, defaultTier });
+        await loadRoutes();
+        showToast(t('set.routeSaved'));
+      } catch (e) {
+        showToast(t('set.routeSaveFail', { msg: e.message }), true);
+        await loadRoutes();
+      }
+    };
+  });
+}
+
+async function loadRoutes() {
+  try {
+    const res = await window.omni.action('agent.list_routes', {});
+    cachedRoutes = res.output?.items || [];
+    renderRoutes();
+  } catch (e) {
+    const root = $('routes-root');
+    if (root) root.innerHTML = '<div class="routes-card"><div class="route-row"><div class="route-desc">' + esc(t('set.routeLoadFail', { msg: e.message })) + '</div></div></div>';
+  }
+}
+
+$('btn-refresh-routes').onclick = () => void loadRoutes();
+$('btn-reset-routes').onclick = async () => {
+  if (!window.confirm(t('set.resetRoutesConfirm'))) return;
+  const btn = $('btn-reset-routes');
+  btn.disabled = true;
+  try {
+    const res = await window.omni.action('agent.reset_routes', {});
+    cachedRoutes = res.output?.items || [];
+    renderRoutes();
+    showToast(t('set.routesResetToast'));
+  } catch (e) {
+    showToast(t('set.routeSaveFail', { msg: e.message }), true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('btn-refresh-state').onclick = async () => {
+  const btn = $('btn-refresh-state');
+  btn.disabled = true;
+  btn.textContent = t('set.checking');
+  try {
+    await loadModels(true);
+    showToast(t('set.refreshedToast'));
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('set.refreshState');
+  }
+};
+
+/* Add / Edit Model Modal Logic (Orthogonal Chat vs Embedding Kind) */
+function renderAssignSlotOptions(preferredVal) {
+  const sel = $('m-assign-slot');
+  if (selectedKind === 'embedding') {
+    sel.innerHTML = [
+      '<option value="embedding">' + esc(t('set.assignEmbed')) + '</option>',
+      '<option value="none">' + esc(t('set.assignNone')) + '</option>',
+    ].join('');
+    sel.value = preferredVal === 'none' ? 'none' : 'embedding';
+  } else {
+    sel.innerHTML = [
+      '<option value="auto">' + esc(t('set.assignAuto')) + '</option>',
+      '<option value="smart">' + esc(t('set.assignSmart')) + '</option>',
+      '<option value="fast">' + esc(t('set.assignFast')) + '</option>',
+      '<option value="none">' + esc(t('set.assignNone')) + '</option>',
+    ].join('');
+    if (preferredVal && Array.from(sel.options).some((o) => o.value === preferredVal)) {
+      sel.value = preferredVal;
+    } else {
+      sel.value = 'auto';
+    }
+  }
+}
+
+function setKindSelection(kind, preferredSlot) {
+  selectedKind = kind === 'embedding' ? 'embedding' : 'chat';
+  $('kind-cards').querySelectorAll('.kind-opt').forEach((el) => {
+    el.classList.toggle('active', el.dataset.kind === selectedKind);
+  });
+  const isEmb = selectedKind === 'embedding';
+  $('adv-dims-wrap').style.display = isEmb ? 'flex' : 'none';
+  $('adv-out-wrap').style.display = isEmb ? 'none' : 'flex';
+  if (isEmb) $('m-proto').value = 'openai';
+  $('assign-slot-wrap').style.display = isEditMode ? 'none' : 'flex';
+  if (!isEditMode) renderAssignSlotOptions(preferredSlot);
+}
+
+$('kind-cards').querySelectorAll('.kind-opt').forEach((el) => {
+  el.onclick = () => setKindSelection(el.dataset.kind);
+});
+
+function renderModalPresets(activeKey) {
+  const seenGw = new Map();
+  for (const m of cachedModels) {
+    const k = (m.protocol || 'openai') + '::' + String(m.base_url || '').toLowerCase();
+    if (!seenGw.has(k)) seenGw.set(k, m);
+  }
+  const gwButtons = [...seenGw.values()].map((m) =>
+    '<button type="button" class="preset-pill ' + (activeKey === 'gw:' + m.profile_id ? 'active' : '') + '" data-gw="' + esc(m.profile_id) + '">' +
+      esc(t('set.reusePrefix', { name: inferProviderTitle(m.base_url, m.protocol) })) +
+    '</button>'
+  );
+  const presetButtons = PROVIDER_PRESETS.map((p) =>
+    '<button type="button" class="preset-pill ' + (activeKey === p.key ? 'active' : '') + '" data-preset="' + esc(p.key) + '">' +
+      esc(p.labelKey ? t(p.labelKey) : p.label) +
+    '</button>'
+  );
+  const strip = $('modal-presets');
+  strip.innerHTML = gwButtons.concat(presetButtons).join('');
+
+  strip.querySelectorAll('[data-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      const p = PROVIDER_PRESETS.find((x) => x.key === btn.getAttribute('data-preset'));
+      if (!p) return;
+      $('m-reuse-id').value = '';
+      $('m-url').value = p.url;
+      $('m-proto').value = p.proto;
+      $('m-model').value = p.model;
+      $('m-ep-ctx').value = '';
+      $('m-ep-out').value = '';
+      $('m-proxy').value = String(p.proxy);
+      $('m-key-hint').textContent = '';
+      $('m-key').placeholder = t('set.apiKeyPhPreset', { label: p.labelKey ? t(p.labelKey) : p.label });
+      setKindSelection(p.kind);
+      $('picker-box').classList.remove('open');
+      renderModalPresets(p.key);
+    };
+  });
+
+  strip.querySelectorAll('[data-gw]').forEach((btn) => {
+    btn.onclick = () => applyGatewayReuse(btn.getAttribute('data-gw'), true);
+  });
+}
+
+function applyGatewayReuse(profileId, autoFetch) {
+  const m = cachedModels.find((x) => x.profile_id === profileId);
+  if (!m) return;
+  $('m-reuse-id').value = m.profile_id;
+  $('m-url').value = m.base_url;
+  $('m-proto').value = m.protocol;
+  $('m-proxy').value = String(Boolean(m.use_proxy));
+  $('m-key').value = '';
+  $('m-key-hint').textContent = m.has_api_key ? t('set.apiKeyReuseHint') : '';
+  $('m-key').placeholder = t(m.has_api_key ? 'set.apiKeyReusePh' : 'set.apiKeyLocalPh');
+  renderModalPresets('gw:' + m.profile_id);
+  if (autoFetch) void fetchGatewayModels();
+}
+
+function openModal(opts = {}) {
+  discoveredModels = [];
+  isEditMode = opts.mode === 'edit' && Boolean(opts.profileId);
+  $('picker-box').classList.remove('open');
+  $('modal-msg').textContent = '';
+  $('m-adv').open = false;
+  ['m-profile-id', 'm-reuse-id', 'm-ep-ctx', 'm-ep-out', 'm-url', 'm-key', 'm-model', 'm-name', 'm-ctx', 'm-out', 'm-dims', 'm-timeout', 'm-concurrency'].forEach((id) => ($(id).value = ''));
+  $('m-proto').value = 'openai';
+  $('m-proxy').value = 'false';
+  $('m-key-hint').textContent = '';
+  $('m-key').placeholder = t('set.apiKeyPh');
+
+  if (isEditMode) {
+    const m = cachedModels.find((x) => x.profile_id === opts.profileId);
+    if (!m) return;
+    $('modal-title').textContent = t('set.modalEditTitle', { name: m.name });
+    $('preset-wrap').style.display = 'none';
+    $('m-profile-id').value = m.profile_id;
+    $('m-reuse-id').value = m.profile_id;
+    $('m-url').value = m.base_url;
+    $('m-proto').value = m.protocol;
+    $('m-model').value = m.model_id;
+    $('m-name').value = m.name;
+    $('m-proxy').value = String(Boolean(m.use_proxy));
+    $('m-ctx').value = m.context_tokens ? String(m.context_tokens) : '';
+    $('m-out').value = m.max_output_tokens ? String(m.max_output_tokens) : '';
+    $('m-dims').value = m.dimensions ? String(m.dimensions) : '';
+    $('m-timeout').value = m.timeout_seconds ? String(m.timeout_seconds) : '';
+    $('m-concurrency').value = m.max_concurrency ? String(m.max_concurrency) : '';
+    $('m-key-hint').textContent = m.has_api_key ? t('set.apiKeyEditHint') : '';
+    $('m-key').placeholder = t('set.apiKeyEditPh');
+    setKindSelection(m.kind || 'chat');
+  } else {
+    $('modal-title').textContent = t('set.modalAddTitle');
+    $('preset-wrap').style.display = 'flex';
+    setKindSelection(opts.kind || 'chat', opts.assignSlot);
+    renderModalPresets('');
+    if (opts.mode === 'reuse' && opts.reuseProfileId) {
+      applyGatewayReuse(opts.reuseProfileId, true);
+    } else if (opts.presetKey) {
+      const btn = $('modal-presets').querySelector('[data-preset="' + opts.presetKey + '"]');
+      if (btn) btn.click();
+    }
+  }
+
+  $('model-modal').classList.add('open');
+}
+
+function closeModal() {
+  $('model-modal').classList.remove('open');
+}
+
+$('btn-open-add').onclick = () => openModal({ mode: 'create' });
+$('modal-close-btn').onclick = closeModal;
+$('modal-cancel-btn').onclick = closeModal;
+$('model-modal').onclick = (ev) => {
+  if (ev.target === $('model-modal')) closeModal();
+};
+
+function renderPickerChips() {
+  const kw = $('picker-filter').value.trim().toLowerCase();
+  const curVal = $('m-model').value.trim();
+  const list = kw ? discoveredModels.filter((m) => m.id.toLowerCase().includes(kw)) : discoveredModels;
+  $('picker-list').innerHTML = list.slice(0, 120).map((m) => {
+    const winTag = m.contextTokens ? ' <span style="opacity:.7">(' + fmtTokens(m.contextTokens) + ')</span>' : '';
+    return '<button type="button" class="model-chip ' + (curVal === m.id ? 'selected' : '') + '" data-mid="' + esc(m.id) + '">' + esc(m.id) + winTag + '</button>';
+  }).join('') || '<span style="font-size:12px;color:var(--muted);">' + esc(t('set.pickerEmpty')) + '</span>';
+
+  $('picker-list').querySelectorAll('.model-chip').forEach((chip) => {
+    chip.onclick = () => {
+      const mid = chip.getAttribute('data-mid');
+      const meta = discoveredModels.find((x) => x.id === mid);
+      $('m-model').value = mid;
+      $('m-ep-ctx').value = meta && meta.source === 'endpoint' && meta.contextTokens ? String(meta.contextTokens) : '';
+      $('m-ep-out').value = meta && meta.source === 'endpoint' && meta.maxOutputTokens ? String(meta.maxOutputTokens) : '';
+      if (/embed|bge-|e5-|jina-embeddings/i.test(mid)) {
+        setKindSelection('embedding');
+      }
+      renderPickerChips();
+    };
+  });
+}
+
+$('picker-filter').oninput = renderPickerChips;
+
+async function fetchGatewayModels() {
+  const baseUrl = $('m-url').value.trim();
+  if (!baseUrl) {
+    $('modal-msg').textContent = t('set.fillUrlFirst');
+    return;
+  }
+  const btn = $('btn-fetch-models');
+  btn.disabled = true;
+  btn.textContent = t('set.fetching');
+  $('modal-msg').textContent = t('set.fetchingMsg');
+  try {
+    const res = await window.omni.action('agent.discover_models', {
+      baseUrl,
+      protocol: $('m-proto').value,
+      apiKey: $('m-key').value.trim() || undefined,
+      reuseProfileId: $('m-reuse-id').value || undefined,
+      useProxy: $('m-proxy').value === 'true',
+    });
+    discoveredModels = res.output.models || [];
+    $('picker-box').classList.add('open');
+    $('picker-count').textContent = t('set.fetchedCount', { n: discoveredModels.length });
+    $('picker-filter').value = '';
+    renderPickerChips();
+    $('modal-msg').textContent = t('set.fetchedOk', { n: discoveredModels.length });
+  } catch (e) {
+    $('modal-msg').textContent = '✗ ' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('set.fetchModels');
+  }
+}
+
+$('btn-fetch-models').onclick = fetchGatewayModels;
+
+$('modal-save-btn').onclick = async () => {
+  const baseUrl = $('m-url').value.trim();
+  const modelId = $('m-model').value.trim();
+  if (!baseUrl || !modelId) {
+    $('modal-msg').textContent = t('set.fillUrlAndModel');
+    return;
+  }
+  const saveBtn = $('modal-save-btn');
+  saveBtn.disabled = true;
+  saveBtn.textContent = t('set.saving');
+  $('modal-msg').textContent = t(selectedKind === 'embedding' ? 'set.savingEmb' : 'set.savingModel');
+  try {
+    const dimsVal = $('m-dims').value.trim();
+    const ctxVal = $('m-ctx').value.trim();
+    const outVal = $('m-out').value.trim();
+    const epCtxVal = $('m-ep-ctx').value.trim();
+    const epOutVal = $('m-ep-out').value.trim();
+    const timeoutVal = $('m-timeout').value.trim();
+    const concVal = $('m-concurrency').value.trim();
+    const rawAssign = isEditMode ? 'none' : $('m-assign-slot').value;
+    const assignSlot = rawAssign === 'auto' ? undefined : rawAssign;
+
+    await window.omni.action('agent.save_model', {
+      profileId: $('m-profile-id').value.trim() || undefined,
+      name: $('m-name').value.trim() || undefined,
+      protocol: $('m-proto').value,
+      baseUrl,
+      modelId,
+      apiKey: $('m-key').value.trim() || undefined,
+      reuseProfileId: !$('m-key').value.trim() && $('m-reuse-id').value ? $('m-reuse-id').value : undefined,
+      kind: selectedKind,
+      assignSlot,
+      dimensions: selectedKind === 'embedding' && dimsVal ? Number(dimsVal) : undefined,
+      contextTokens: ctxVal ? Number(ctxVal) : 0,
+      maxOutputTokens: selectedKind === 'chat' && outVal ? Number(outVal) : 0,
+      endpointContextTokens: epCtxVal ? Number(epCtxVal) : undefined,
+      endpointMaxOutputTokens: selectedKind === 'chat' && epOutVal ? Number(epOutVal) : undefined,
+      timeoutSeconds: timeoutVal ? Number(timeoutVal) : null,
+      maxConcurrency: concVal ? Number(concVal) : null,
+      useProxy: $('m-proxy').value === 'true',
+      enabled: true,
+    });
+    closeModal();
+    showToast(t('set.savedToast'));
+    await loadModels(false);
+  } catch (e) {
+    $('modal-msg').textContent = '✗ ' + e.message;
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = t('set.save');
+  }
+};
+
+/* View 3: Usage Analytics */
+$('range-seg').querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.onclick = () => {
+    $('range-seg').querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentDays = Number(btn.dataset.days);
+    void loadUsage();
+  };
+});
+$('btn-refresh-usage').onclick = () => void loadUsage();
+
+$('log-filter-seg').querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.onclick = () => {
+    $('log-filter-seg').querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    logStatusFilter = btn.dataset.status;
+    renderRecentLogs();
+  };
+});
+
+function renderRecentLogs() {
+  const list = logStatusFilter === 'error'
+    ? cachedRecentLogs.filter((r) => r.status !== 'ok')
+    : cachedRecentLogs;
+  $('usage-recent-tbody').innerHTML = list.length
+    ? list.map((r) => {
+        const tLabel = t(r.tier === 'embedding' ? 'set.tierEmbed' : (r.tier === 'fast' ? 'set.tierFast' : 'set.tierSmart'));
+        const tCls = r.tier === 'embedding' ? 'badge-embed' : (r.tier === 'fast' ? 'badge-fast' : 'badge-accent');
+        const modLabel = dynamicModuleNames[r.caller_module] || r.caller_module;
+        const mName = modelNameById(r.profile_id);
+        const rawIn = Number(r.input_tokens || 0);
+        const cachedIn = Math.min(rawIn, Math.max(0, Number(r.cache_read_tokens || 0)));
+        const uncachedIn = Math.max(0, rawIn - cachedIn);
+        const cacheCell = cachedIn > 0
+          ? '<strong>' + uncachedIn.toLocaleString() + '</strong> <span class="badge badge-ok" style="font-size:11px;">' + esc(t('set.cacheBadge', { n: cachedIn.toLocaleString() })) + '</span>'
+          : rawIn.toLocaleString() + ' <span style="color:var(--muted);font-size:11.5px;">/ 0</span>';
+        const reasonNote = Number(r.reasoning_tokens || 0) > 0 ? ' <span style="color:var(--muted)">' + esc(t('set.reasoningNote', { n: Number(r.reasoning_tokens).toLocaleString() })) + '</span>' : '';
+        const errNote = r.status !== 'ok' && r.error_message
+          ? '<div style="font-size:11.5px;color:var(--danger);margin-top:3px;max-width:340px;word-break:break-word;">' + esc(r.error_message) + '</div>'
+          : '';
+        return (
+          '<tr>' +
+            '<td style="white-space:nowrap;color:var(--muted);">' + esc(new Date(r.created_at).toLocaleString(activeLocale())) + '</td>' +
+            '<td>' + esc(modLabel) + '</td>' +
+            '<td><strong>' + esc(mName) + '</strong>' + errNote + '</td>' +
+            '<td><span class="badge ' + tCls + '">' + esc(tLabel) + '</span></td>' +
+            '<td style="white-space:nowrap;">' + cacheCell + '</td>' +
+            '<td style="white-space:nowrap;">' + Number(r.output_tokens || 0).toLocaleString() + reasonNote + '</td>' +
+            '<td>' + Number(r.latency_ms || 0) + ' ms</td>' +
+            '<td><span class="badge ' + (r.status === 'ok' ? 'badge-ok' : 'badge-err') + '">' + esc(t(r.status === 'ok' ? 'set.statusOk' : 'set.statusErr')) + '</span></td>' +
+          '</tr>'
+        );
+      }).join('')
+    : '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:22px;">' + esc(t('set.noLogs')) + '</td></tr>';
+}
+
+async function loadUsage() {
+  const res = await window.omni.action('agent.usage_summary', { days: currentDays, limit: 50 });
+  const { totals, byModel, byModule, recent, moduleNames } = res.output;
+  if (moduleNames && typeof moduleNames === 'object') dynamicModuleNames = { ...dynamicModuleNames, ...moduleNames };
+  cachedRecentLogs = recent || [];
+
+  const calls = Number(totals.calls || 0);
+  const okCalls = Number(totals.ok_calls || 0);
+  const rate = calls ? ((okCalls / calls) * 100).toFixed(1) + '%' : '-';
+  const totalIn = Number(totals.input_tokens || 0);
+  const totalCached = Math.min(totalIn, Math.max(0, Number(totals.cache_read_tokens || 0)));
+  const totalUncached = Math.max(0, totalIn - totalCached);
+  const cacheHitRate = totalIn > 0 ? ((totalCached / totalIn) * 100).toFixed(1) + '%' : '0.0%';
+
+  $('usage-kpis').innerHTML = [
+    [t('set.kpiCalls'), calls.toLocaleString(), t('set.kpiCallsSub', { rate })],
+    [t('set.kpiUncached'), totalUncached.toLocaleString(), t('set.kpiUncachedSub', { total: totalIn.toLocaleString() })],
+    [t('set.kpiCached'), totalCached.toLocaleString(), t('set.kpiCachedSub', { rate: cacheHitRate })],
+    [t('set.kpiOutput'), Number(totals.output_tokens || 0).toLocaleString(), t('set.kpiOutputSub', { n: Number(totals.reasoning_tokens || 0).toLocaleString() })],
+    [t('set.kpiLatency'), (totals.avg_latency_ms || 0) + ' ms', t('set.kpiLatencySub', { days: currentDays })],
+  ].map(([label, val, sub]) =>
+    '<div class="kpi-box"><div class="kpi-label">' + esc(label) + '</div><div class="kpi-val">' + esc(val) + '</div><div class="kpi-sub">' + esc(sub) + '</div></div>'
+  ).join('');
+
+  const maxModTok = Math.max(1, ...(byModule || []).map((r) => Number(r.input_tokens || 0) + Number(r.output_tokens || 0)));
+  $('usage-by-module-list').innerHTML = (byModule || []).length
+    ? (byModule || []).map((r) => {
+        const inTok = Number(r.input_tokens || 0);
+        const outTok = Number(r.output_tokens || 0);
+        const cacheTok = Math.min(inTok, Math.max(0, Number(r.cache_read_tokens || 0)));
+        const netInTok = Math.max(0, inTok - cacheTok);
+        const hitPct = inTok > 0 ? Math.round((cacheTok / inTok) * 100) : 0;
+        const sum = inTok + outTok;
+        const pct = Math.max(3, Math.round((sum / maxModTok) * 100));
+        const label = dynamicModuleNames[r.caller_module] || r.caller_module;
+        const cacheTag = cacheTok > 0 ? t('set.cacheTag', { n: fmtTokens(cacheTok), pct: hitPct }) : '';
+        return (
+          '<div class="bar-item">' +
+            '<div class="bar-top" style="flex-wrap:wrap;">' +
+              '<strong>' + esc(label) + '</strong>' +
+              '<span style="color:var(--muted);">' + esc(t('set.usageModLine', { calls: r.calls, inTok: fmtTokens(netInTok), cache: cacheTag, outTok: fmtTokens(outTok), ms: r.avg_latency_ms })) + '</span>' +
+            '</div>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+          '</div>'
+        );
+      }).join('')
+    : '<div style="color:var(--muted);font-size:12.5px;padding:12px 0;">' + esc(t('set.noModUsage')) + '</div>';
+
+  const maxModelTok = Math.max(1, ...(byModel || []).map((r) => Number(r.input_tokens || 0) + Number(r.output_tokens || 0)));
+  $('usage-by-model-list').innerHTML = (byModel || []).length
+    ? (byModel || []).map((r) => {
+        const inTok = Number(r.input_tokens || 0);
+        const outTok = Number(r.output_tokens || 0);
+        const cacheTok = Math.min(inTok, Math.max(0, Number(r.cache_read_tokens || 0)));
+        const netInTok = Math.max(0, inTok - cacheTok);
+        const hitPct = inTok > 0 ? Math.round((cacheTok / inTok) * 100) : 0;
+        const sum = inTok + outTok;
+        const pct = Math.max(3, Math.round((sum / maxModelTok) * 100));
+        const disp = modelNameById(r.profile_id);
+        const cacheTag = cacheTok > 0 ? t('set.cacheTagPlus', { n: fmtTokens(cacheTok), pct: hitPct }) : '';
+        return (
+          '<div class="bar-item">' +
+            '<div class="bar-top" style="flex-wrap:wrap;">' +
+              '<strong>' + esc(disp) + '</strong>' +
+              '<span style="color:var(--muted);">' + esc(t('set.usageModelLine', { calls: r.calls, inTok: fmtTokens(netInTok), cache: cacheTag, outTok: fmtTokens(outTok) })) + '</span>' +
+            '</div>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+          '</div>'
+        );
+      }).join('')
+    : '<div style="color:var(--muted);font-size:12.5px;padding:12px 0;">' + esc(t('set.noModelUsage')) + '</div>';
+
+  renderRecentLogs();
+}
+
+applyStaticI18n();
+i18n.onChange(() => {
+  applyStaticI18n();
+  dynamicModuleNames.agent_calibration = t('mod.calibration');
+  renderSlots();
+  renderProviders();
+  renderRoutes();
+  renderRecentLogs();
+  if (currentView === 'usage') void loadUsage();
+});
+void loadModels(false);
+if (window.omni && typeof window.omni.mountControls === 'function') {
+  void window.omni.mountControls('#studio-ext-controls', 'platform.settings_controls', { group: 'ai' }, { layout: 'inline' });
+}
+</script>
+</body>
+</html>

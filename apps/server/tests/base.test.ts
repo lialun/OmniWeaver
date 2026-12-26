@@ -960,23 +960,51 @@ export async function query(_ctx: AppContext, input: { dataset: RecordHandle<'da
               keyColumn: 'page_id',
               titleColumn: 'title',
               codeColumns: ['html'],
+              inspectRoute: {
+                route: 'app:pages:{key}',
+                publicUrlTemplate: '/p/{appId}/{key}',
+                primaryEntryKind: 'page',
+              },
             },
           ],
+          contributes: {
+            extensions: [
+              {
+                id: 'public_page_host',
+                point: 'platform.page_host',
+                order: 10,
+                action: 'resolve_public_page',
+              },
+            ],
+          },
           actions: [
             {
               name: 'save_page',
               title: '保存页面',
-              description: '保存页面配置并自动分析虚拟 import 依赖与白名单',
+              description: 'Save page definition and scan virtual import allowlists.',
               public: true,
               inputSchema: {
                 type: 'object',
                 properties: {
-                  pageId: { type: 'string', description: '页面 ID' },
-                  appId: { type: 'string', description: '所属应用 ID' },
-                  title: { type: 'string', description: '标题' },
-                  html: { type: 'string', description: 'HTML 内容' },
+                  pageId: { type: 'string', description: 'Page ID' },
+                  appId: { type: 'string', description: 'Owning app ID' },
+                  title: { type: 'string', description: 'Page title' },
+                  html: { type: 'string', description: 'HTML content' },
                 },
                 required: ['pageId', 'appId', 'title', 'html'],
+                additionalProperties: false,
+              },
+            },
+            {
+              name: 'resolve_public_page',
+              title: '解析公开页面',
+              description: 'Resolve public page for platform.page_host.',
+              public: false,
+              inputSchema: {
+                type: 'object',
+                properties: {},
+                required: [],
+                additionalProperties: true,
               },
             },
           ],
@@ -988,6 +1016,11 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     appId: input.appId,
     origin: 'package',
   });
+}
+export async function resolve_public_page(ctx: AppContext, input: { appId?: string; pageKey?: string } = {}) {
+  const res = await ctx.db.query('SELECT page_id, html FROM pages WHERE page_id = $1 AND app_id = $2 LIMIT 1', [String(input.pageKey ?? ''), String(input.appId ?? '')], 1);
+  if (!res.rows[0]) return null;
+  return { recordId: 'pages:page:' + String(res.rows[0].page_id), html: String(res.rows[0].html ?? '') };
 }
 `,
       },
@@ -2024,7 +2057,7 @@ test('package codec, .zip round-trip & zip-slip defense, and deterministic zero-
 test('cold-start system registry seeding, packaging/import .zip, datasets table sync, 3-way upgrade merge, 1-click rollback & GitHub PR publishing', async () => {
   const { createServer } = await import('node:http');
 
-  // 1. Verify cold-start seeding of all 14 pure builtin system apps from registry/system/
+  // 1. Verify cold-start seeding of all 14 official preinstalled apps from registry/apps/
   const coldDb = await openTestDb();
   const coldTmp = await mkdtemp(join(tmpdir(), 'omniweaver-cold-seed-'));
   try {
@@ -2064,51 +2097,131 @@ test('cold-start system registry seeding, packaging/import .zip, datasets table 
     });
 
     try {
-      const seeded = await apps.bootstrapSystemRegistry();
+      const seeded = await apps.bootstrapPreinstalledRegistry();
       assert.equal(seeded.installed.length, 14);
       assert.equal(seeded.upgraded.length, 0);
 
-      // Pure system cold start must contain ZERO pre-installed configuration records (no site drivers, adapters, or sources)
-      const allRecs = await records.list({});
-      assert.equal(allRecs.length, 0);
-      const emptySearchProvs = (await apps.callAction('search.providers_get', {})).output as {
-        items: unknown[];
-      };
-      assert.equal(emptySearchProvs.items.length, 0);
+      // Every pre-installed package is an equal peer (protected: false); ONLY workspace has protected: true
+      const listedApps = await apps.list({});
+      for (const a of listedApps.items) {
+        if (a.id === 'workspace') {
+          assert.equal(a.protected, true);
+        } else {
+          assert.equal(a.protected, false, `Expected ${a.id} to have protected: false`);
+          assert.equal(a.preinstalled, true, `Expected ${a.id} to have preinstalled: true`);
+        }
+      }
 
-      // Verify official Marketplace package `registry/apps/search_engines` v0.1.0 installs, exposes 12 providers + web_search adapter, and uninstalls cleanly
-      const searchEnginesBundle = await readBundleFromDir(join(process.cwd(), 'registry', 'apps', 'search_engines'));
-      assert.equal(searchEnginesBundle.version, '0.1.0');
-      assert.equal(scanBundleRisks(searchEnginesBundle).findings.length, 0);
-      const installedSearchPkg = await apps.commitPackageInstall({
-        bundle: searchEnginesBundle,
+      // Verify clean pre-installed record boundaries:
+      // - accounts: 0 site connectors
+      // - search: 12 bundled search providers (with chrome on google/duckduckgo/bing)
+      // - ingest: ONLY rss_articles + web_search (0 web_articles)
+      const accountSites = await records.list({ hostApp: 'accounts', recordType: 'site' });
+      assert.equal(accountSites.length, 0);
+
+      const loadedSearchProvs = (await apps.callAction('search.providers_get', {})).output as {
+        items: Array<{ providerId: string; enabled: boolean; browserProvider: string | null }>;
+      };
+      assert.equal(loadedSearchProvs.items.length, 12);
+      assert.equal(loadedSearchProvs.items.find((p) => p.providerId === 'google')?.browserProvider, 'chrome');
+      assert.equal(loadedSearchProvs.items.find((p) => p.providerId === 'duckduckgo')?.browserProvider, 'chrome');
+      assert.equal(loadedSearchProvs.items.find((p) => p.providerId === 'bing')?.browserProvider, 'chrome');
+
+      const ingestAdapters = await records.list({ hostApp: 'ingest', recordType: 'adapter' });
+      assert.deepEqual(
+        ingestAdapters.map((r) => r.recordKey).sort(),
+        ['rss_articles', 'web_search'],
+      );
+      assert.equal(await records.exists('ingest:adapter:web_articles'), false);
+
+      // Verify single-tier uninstall & NO force-reinstall on reboot:
+      // Uninstalling a pre-installed app (`pages`) succeeds, rebooting does NOT force-reinstall it, and re-installing from registry restores it!
+      const pagesUninstPrev = await apps.previewUninstall('pages');
+      assert.equal(pagesUninstPrev.canUninstall, true);
+      await apps.uninstall('pages', { confirmToken: pagesUninstPrev.confirmToken! });
+
+      // Second bootstrap call (simulating server restart) MUST NOT force-reinstall `pages`
+      const secondSeed = await apps.bootstrapPreinstalledRegistry();
+      assert.equal(secondSeed.installed.length, 0);
+      assert.equal(secondSeed.upgraded.length, 0);
+      await assert.rejects(() => apps.get('pages'));
+
+      // Re-install `pages` from registry/apps/pages just like any marketplace package
+      const pagesBundle = await readBundleFromDir(join(process.cwd(), 'registry', 'apps', 'pages'));
+      assert.equal(scanBundleRisks(pagesBundle).findings.length, 0);
+      await apps.commitPackageInstall({
+        bundle: pagesBundle,
         origin: 'store',
         actor: 'test',
       });
-      assert.equal(installedSearchPkg.version, '0.1.0');
-      assert.equal(installedSearchPkg.recordsCount, 13);
-      const loadedSearchProvs = (await apps.callAction('search.providers_get', {})).output as {
-        items: Array<{ providerId: string; enabled: boolean }>;
-      };
-      assert.equal(loadedSearchProvs.items.length, 12);
-      assert.equal(await records.exists('ingest:adapter:web_search'), true);
-      const seUninstPrev = await apps.previewUninstall('search_engines');
-      assert.equal(seUninstPrev.canUninstall, true);
-      await apps.uninstall('search_engines', {
-        confirmToken: seUninstPrev.confirmToken!,
-      });
-      assert.equal((await records.list({})).length, 0);
+      const restoredPages = await apps.get('pages');
+      assert.equal(restoredPages.protected, false);
 
-      // Second bootstrap call is a 0-op idempotent pass
-      const secondSeed = await apps.bootstrapSystemRegistry();
-      assert.equal(secondSeed.installed.length, 0);
-      assert.equal(secondSeed.upgraded.length, 0);
-
-      // Agent registers the built-in `packages` copilot channel via agent.channel extension
+      // Agent registers both `packages` and `search` channels via agent.channel extensions
       const channelsOut = (await apps.callAction('agent.list_channels', {})).output as {
         channels: Array<{ id: string }>;
       };
       assert.ok(channelsOut.channels.some((c) => c.id === 'packages'));
+      assert.ok(channelsOut.channels.some((c) => c.id === 'search'));
+
+      // Verify agent v3.0.0 orthogonal model kind vs slot bindings + per-consumer route override & reset
+      const modelA = (await apps.callAction('agent.save_model', {
+        profileId: 'chat_a',
+        name: 'Chat A',
+        protocol: 'openai',
+        baseUrl: 'https://api.deepseek.com/v1',
+        modelId: 'deepseek-chat',
+        kind: 'chat',
+        assignSlot: 'smart',
+        endpointContextTokens: 131072,
+        endpointMaxOutputTokens: 8192,
+      })).output as { profileId: string; kind: string; assignedSlot: string };
+      assert.equal(modelA.kind, 'chat');
+      assert.equal(modelA.assignedSlot, 'smart');
+
+      const modelB = (await apps.callAction('agent.save_model', {
+        profileId: 'chat_b',
+        name: 'Chat B',
+        protocol: 'openai',
+        baseUrl: 'https://api.deepseek.com/v1',
+        modelId: 'deepseek-reasoner',
+        kind: 'chat',
+        assignSlot: 'fast',
+      })).output as { profileId: string; assignedSlot: string };
+      assert.equal(modelB.assignedSlot, 'fast');
+
+      // Switching Smart to chat_b MUST NOT break Fast's explicit binding to chat_b!
+      await apps.callAction('agent.select_slot', { slot: 'smart', profileId: 'chat_b' });
+      const slotsAfterSwitch = (await apps.callAction('agent.list_models', {})).output as {
+        activeSlots: {
+          smart: { profileId: string };
+          fast: { profileId: string; followsSmart: boolean };
+        };
+      };
+      assert.equal(slotsAfterSwitch.activeSlots.smart.profileId, 'chat_b');
+      assert.equal(slotsAfterSwitch.activeSlots.fast.profileId, 'chat_b');
+      assert.equal(slotsAfterSwitch.activeSlots.fast.followsSmart, false);
+
+      // Endpoint-persisted window parameters resolve at P2 immediately (<10ms, zero network blocking)
+      const winA = (await apps.callAction('agent.model_info', { profileId: 'chat_a' })).output as {
+        contextTokens: number;
+        maxOutputTokens: number;
+        windowSource: string;
+      };
+      assert.equal(winA.windowSource, 'endpoint');
+      assert.equal(winA.contextTokens, 131072);
+      assert.equal(winA.maxOutputTokens, 8192);
+
+      // Per-consumer route override & 1-click reset_routes
+      await apps.callAction('agent.save_route', { consumerKey: 'op_enrich', value: 'profile:chat_a' });
+      const routesWithCustom = (await apps.callAction('agent.list_routes', {})).output as {
+        customCount: number;
+      };
+      assert.equal(routesWithCustom.customCount, 1);
+      const afterResetRoutes = (await apps.callAction('agent.reset_routes', {})).output as {
+        customCount: number;
+      };
+      assert.equal(afterResetRoutes.customCount, 0);
 
       // 2. Author a self-contained topic app v1.0.0 with dataset + ingest source (having local auth_connection_id) + pipeline
       await apps.create(
@@ -2247,7 +2360,7 @@ test('cold-start system registry seeding, packaging/import .zip, datasets table 
               items: [
                 {
                   id: 'topic_alpha',
-                  tier: 'app',
+                  preinstalled: false,
                   name: { en: 'Alpha Intel', 'zh-CN': 'Alpha 情报' },
                   description: 'Online marketplace update',
                   version: '1.1.0',
@@ -2426,7 +2539,7 @@ test('cold-start system registry seeding, packaging/import .zip, datasets table 
         });
 
         try {
-          await destApps.bootstrapSystemRegistry();
+          await destApps.bootstrapPreinstalledRegistry();
 
           // Stage & fast-commit v1.0.0 .zip
           const stagedV1 = destApps.stagePackageZip(downloaded.zip, downloaded.filename);
@@ -2679,4 +2792,391 @@ test('cold-start system registry seeding, packaging/import .zip, datasets table 
     await coldDb.close();
     await rm(coldTmp, { recursive: true, force: true });
   }
+});
+
+test('universal context-driven capability extensions, extensible settings groups, and zero-agent-coupling microkernel package lifecycle', async () => {
+  const db = await openTestDb();
+  const tmp = await mkdtemp(join(tmpdir(), 'omniweaver-ioc-decouple-'));
+  try {
+    const eventBus = createEventBus();
+    const dbService = createDbService(db);
+    const audit = createAuditService(db);
+    const graph = createGraphService(db);
+    const confirmTokens = new ConfirmationTokenStore('ioc-decouple-key');
+    const box = createSecretBox('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    const settings = createSettingsStore(db, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    const vault = createVault(db, box);
+    const files = createFileService({ rootDir: tmp, signingSecret: 'ioc-decouple-key' });
+    const records = createRecordService({
+      db,
+      graph,
+      audit,
+      eventBus,
+      confirmTokens,
+      getAppManifest: async (appId) => {
+        const r = await db.query('SELECT files FROM public.platform_apps WHERE id = $1', [appId]);
+        return r.rows[0] ? parseManifest(r.rows[0].files as Record<string, string>) : undefined;
+      },
+      appExists: async (appId) =>
+        Boolean((await db.query('SELECT 1 FROM public.platform_apps WHERE id = $1', [appId])).rows[0]),
+    });
+    const apps = createAppService({
+      db,
+      dbService,
+      eventBus,
+      graph,
+      files,
+      records,
+      audit,
+      confirmTokens,
+      vault,
+      settings,
+    });
+
+    try {
+      await apps.bootstrapPreinstalledRegistry();
+
+      // 1. Register a notification channel and a site driver, then create a brand-new 3rd-party app (`custom_podcast`)
+      //    that uses both AI (`@omniweaver/apps/agent`) and Notify (`@omniweaver/records/notify/channel/pod_alerts`)
+      //    and contributes declarative settings into BOTH `group: "ai"` (studio tab) and `group: "general"` (built-in tab).
+      await apps.callAction('notify.channels_save', {
+        channelId: 'pod_alerts',
+        name: 'Podcast Alerts',
+        kind: 'webhook',
+        secrets: { webhookUrl: 'https://example.com/hook' },
+      });
+      await apps.callAction('accounts.register_site', {
+        siteKey: 'podcast-vip',
+        name: 'Podcast VIP',
+        loginMethods: ['cookie'],
+        siteConfig: { primaryDomains: ['example.com'], loggedInCookies: ['sid'] },
+        driverCode: 'export async function verify() { return { valid: true, identityLabel: "vip" }; }',
+      });
+
+      await apps.create({
+        files: {
+          'manifest.json': JSON.stringify({
+            id: 'custom_podcast',
+            name: 'Custom Podcast Studio',
+            version: '1.0.0',
+            description: 'Third-party podcast app testing zero-edit capability extension slots.',
+            entry: 'index.ts',
+            contributes: {
+              settings: [
+                {
+                  id: 'ai_podcast_guardrails',
+                  title: 'Podcast AI Guardrails',
+                  group: 'ai',
+                  order: 90,
+                  action: 'get_ai_guardrails',
+                },
+                {
+                  id: 'general_podcast_prefs',
+                  title: 'Podcast General Prefs',
+                  group: 'general',
+                  order: 60,
+                  action: 'get_general_prefs',
+                },
+              ],
+            },
+            actions: [
+              {
+                name: 'get_ai_guardrails',
+                title: 'Podcast AI Guardrails',
+                description: 'Return declarative AI guardrail settings contributed into the AI studio tab.',
+                public: false,
+                inputSchema: { type: 'object', properties: {}, required: [] },
+              },
+              {
+                name: 'get_general_prefs',
+                title: 'Podcast General Prefs',
+                description: 'Return declarative preferences contributed into the General tab.',
+                public: false,
+                inputSchema: { type: 'object', properties: {}, required: [] },
+              },
+            ],
+          }),
+          'index.ts': `
+            import type { AppContext } from '@omniweaver/sdk';
+            import { complete } from '@omniweaver/apps/agent';
+            import { send } from '@omniweaver/apps/notify';
+            import podChannel from '@omniweaver/records/notify/channel/pod_alerts';
+            export async function run_digest(ctx: AppContext) {
+              const res = await complete(ctx, { messages: [{ role: 'user', content: 'Summarize' }] });
+              await send(ctx, { channel: podChannel, title: 'Digest', body: res.content });
+              return { ok: true };
+            }
+            export async function get_ai_guardrails() {
+              return {
+                sections: [
+                  {
+                    id: 'pod_ai_sec',
+                    sectionTitle: 'Podcast AI Guardrails',
+                    rows: [{ id: 'strict_quotes', kind: 'toggle', label: 'Strict Verbatim Quotes', value: true }],
+                  },
+                ],
+              };
+            }
+            export async function get_general_prefs() {
+              return {
+                sections: [
+                  {
+                    id: 'pod_gen_sec',
+                    sectionTitle: 'Podcast Defaults',
+                    rows: [{ id: 'lang_hint', kind: 'info', label: 'Audio Mode', badge: 'Stereo' }],
+                  },
+                ],
+              };
+            }
+          `,
+        },
+      });
+
+      // 2. Verify `platform.consumer_controls`: BOTH `agent` (model selector + contextual assistant CTA) and `notify`
+      //    (delivery channel selector) automatically light up for `custom_podcast` with ZERO edits to `agent` or `notify`!
+      const ctrlBlocks = await apps.evaluateBlockExtensions('platform.consumer_controls', {
+        consumerKey: 'custom_podcast',
+        assistant: {
+          id: 'pod_tune_cta',
+          label: 'Tune Podcast Digest with AI',
+          prompt: 'Help tune custom_podcast digest rules',
+        },
+      });
+      const allControls = ctrlBlocks.flatMap((b) => {
+        const blk = b.blocks as { controls?: Array<Record<string, unknown>> };
+        return blk.controls ?? [];
+      });
+      assert.ok(allControls.some((c) => c.id === 'agent_route_custom_podcast' && c.kind === 'select'));
+      assert.ok(allControls.some((c) => c.id === 'notify_route_custom_podcast' && c.kind === 'select'));
+      assert.ok(
+        allControls.some(
+          (c) =>
+            c.id === 'pod_tune_cta' &&
+            c.kind === 'action' &&
+            (c.navigate as { route?: string })?.route === 'app:agent:assistant',
+        ),
+      );
+
+      // 3. Verify `platform.object_settings`: BOTH `agent` and `notify` return declarative settings sections
+      const objBlocks = await apps.evaluateBlockExtensions('platform.object_settings', {
+        consumerKey: 'custom_podcast',
+        assistant: {
+          id: 'pod_obj_assist',
+          sectionTitle: 'AI Podcast Assistant',
+          label: 'Customize feed',
+          buttonLabel: 'Open Assistant',
+          prompt: 'Tune custom_podcast',
+        },
+      });
+      const allObjSections = objBlocks.flatMap((b) => {
+        const blk = b.blocks as { sections?: Array<Record<string, unknown>> };
+        return blk.sections ?? [];
+      });
+      assert.ok(allObjSections.some((s) => s.id === 'agent_route_sec_custom_podcast'));
+      assert.ok(allObjSections.some((s) => s.id === 'pod_obj_assist_sec'));
+      assert.ok(allObjSections.some((s) => s.id === 'notify_route_sec_custom_podcast'));
+
+      // 4. Verify `platform.auth_inspector`: `planPackageInstall` resolves `connectModal` dynamically from `accounts`
+      //    without `service.ts` or `agent` hardcoding `accounts` or `ui/connect.html`.
+      const authPlan = await apps.planPackageInstall({
+        bundle: {
+          appId: 'pod_feed_pkg',
+          version: '1.0.0',
+          files: {
+            'manifest.json': JSON.stringify({
+              id: 'pod_feed_pkg',
+              name: 'Podcast Feed Pkg',
+              version: '1.0.0',
+              description: 'Package requiring podcast-vip login.',
+            }),
+          },
+          records: [
+            {
+              recordId: 'ingest:source:pod_vip_src',
+              hostApp: 'ingest',
+              recordType: 'source',
+              recordKey: 'pod_vip_src',
+              row: {
+                source_id: 'pod_vip_src',
+                name: 'VIP Feed',
+                type: 'custom',
+                url: 'https://example.com/vip',
+                code: 'export async function collect() { return []; }',
+                allow_anonymous: false,
+                auth_mode: 'pool',
+                auth_site_key: 'podcast-vip',
+                enabled: false,
+              },
+              children: {},
+            },
+          ],
+        },
+      });
+      assert.equal(authPlan.requiredAuthSites.length, 1);
+      assert.equal(authPlan.requiredAuthSites[0]!.siteKey, 'podcast-vip');
+      assert.equal(authPlan.requiredAuthSites[0]!.connected, false);
+      assert.deepEqual(authPlan.requiredAuthSites[0]!.connectModal, {
+        appId: 'accounts',
+        entry: 'ui/connect.html',
+        params: { siteKey: 'podcast-vip' },
+      });
+
+      // 5. Verify extensible settings groups & declarative `platform.package_copilot_ui` contribution
+      const contribs = await apps.listContributions();
+      const aiGroup = contribs.settingsGroups.find((g) => g.id === 'ai');
+      assert.ok(aiGroup);
+      assert.deepEqual(
+        aiGroup!.sections.map((s) => s.id),
+        ['agent:models', 'custom_podcast:ai_podcast_guardrails'],
+      );
+      const generalGroup = contribs.settingsGroups.find((g) => g.id === 'general');
+      assert.ok(generalGroup);
+      assert.deepEqual(
+        generalGroup!.sections.map((s) => s.id),
+        ['custom_podcast:general_podcast_prefs'],
+      );
+      const copilotUis = contribs.extensions['platform.package_copilot_ui'] as Array<{
+        appId: string;
+        entry?: string;
+        fullscreenRoute?: string;
+      }>;
+      assert.equal(copilotUis.length, 1);
+      assert.equal(copilotUis[0]!.appId, 'agent');
+      assert.equal(copilotUis[0]!.entry, 'ui/assistant.html');
+      assert.equal(copilotUis[0]!.fullscreenRoute, 'app:agent:assistant');
+    } finally {
+      apps.close();
+      await eventBus.drain(300);
+    }
+  } finally {
+    await db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+
+  // 6. Verify 100% zero-`agent` microkernel operation: when NO `agent` app is installed at all,
+  //    `startPackageAssistantTask` executes deterministic direct import & .zip export with zero errors!
+  const bareDb = await openTestDb();
+  const bareTmp = await mkdtemp(join(tmpdir(), 'omniweaver-no-agent-'));
+  try {
+    const bareBus = createEventBus();
+    const bareDbSvc = createDbService(bareDb);
+    const bareAudit = createAuditService(bareDb);
+    const bareGraph = createGraphService(bareDb);
+    const bareTokens = new ConfirmationTokenStore('bare-key');
+    const bareFiles = createFileService({ rootDir: bareTmp, signingSecret: 'bare-key' });
+    const bareRecords = createRecordService({
+      db: bareDb,
+      graph: bareGraph,
+      audit: bareAudit,
+      eventBus: bareBus,
+      confirmTokens: bareTokens,
+      getAppManifest: async (appId) => {
+        const r = await bareDb.query('SELECT files FROM public.platform_apps WHERE id = $1', [appId]);
+        return r.rows[0] ? parseManifest(r.rows[0].files as Record<string, string>) : undefined;
+      },
+      appExists: async (appId) =>
+        Boolean((await bareDb.query('SELECT 1 FROM public.platform_apps WHERE id = $1', [appId])).rows[0]),
+    });
+    const bareApps = createAppService({
+      db: bareDb,
+      dbService: bareDbSvc,
+      eventBus: bareBus,
+      graph: bareGraph,
+      files: bareFiles,
+      records: bareRecords,
+      audit: bareAudit,
+      confirmTokens: bareTokens,
+    });
+    try {
+      await bareApps.create({
+        files: {
+          'manifest.json': JSON.stringify({
+            id: 'solo_tool',
+            name: 'Solo Tool',
+            version: '1.0.0',
+            description: 'Standalone app on a zero-AI microkernel.',
+            entry: 'index.ts',
+            actions: [
+              {
+                name: 'ping',
+                title: 'Ping',
+                description: 'Health ping.',
+                public: true,
+                inputSchema: { type: 'object', properties: {}, required: [] },
+              },
+            ],
+          }),
+          'index.ts': 'export async function ping() { return { pong: true }; }',
+        },
+      });
+
+      const packedDirect = await bareApps.startPackageAssistantTask({
+        task: 'pack',
+        appId: 'solo_tool',
+      });
+      assert.equal(packedDirect.mode, 'direct');
+      assert.ok('download' in packedDirect && packedDirect.download?.url);
+      const zipId = packedDirect.download!.url.split('/').pop()!;
+      const consumed = bareApps.consumeExportedZip(zipId);
+      assert.ok(consumed);
+
+      // Uninstall `solo_tool`, then re-import it via `startPackageAssistantTask` with zero `agent` installed
+      const uninstPreview = await bareApps.previewUninstall('solo_tool');
+      await bareApps.uninstall('solo_tool', { confirmToken: uninstPreview.confirmToken! });
+
+      const staged = bareApps.stagePackageZip(consumed!.zip, consumed!.filename);
+      const importedDirect = await bareApps.startPackageAssistantTask({
+        task: 'import',
+        stagedPackageId: staged.stagedPackageId,
+      });
+      assert.equal(importedDirect.mode, 'direct');
+      assert.ok('committed' in importedDirect && importedDirect.committed === true);
+      const pingOut = await bareApps.callAction('solo_tool.ping', {});
+      assert.deepEqual(pingOut.output, { pong: true });
+    } finally {
+      bareApps.close();
+      await bareBus.drain(200);
+    }
+  } finally {
+    await bareDb.close();
+    await rm(bareTmp, { recursive: true, force: true });
+  }
+});
+
+test('modular HTML UI compilation inlines local CSS, bundles local JS modules, and enforces cross-app UI security scan recursively', async () => {
+  const { createAppCompiler, scanHtmlDependencies } = await import('../src/apps/compiler.ts');
+  const files: Record<string, string> = {
+    'ui/index.css': '.card { color: var(--omni-text); }',
+    'ui/helper.js': `export function greet(name) { return 'hi:' + name; }`,
+    'ui/bad.js': `export function leak() { return window.omni.action('other_app.secret', {}); }`,
+    'ui/index.html': `<!doctype html><html><head><link rel="stylesheet" href="./index.css" /></head><body><script type="module">import { greet } from './helper.js'; console.log(greet('omni'));</script></body></html>`,
+    'ui/bad.html': `<!doctype html><html><body><script type="module">import { leak } from './bad.js'; leak();</script></body></html>`,
+  };
+
+  const okScan = scanHtmlDependencies(files['ui/index.html']!, {
+    ownerAppId: 'my_app',
+    appFiles: files,
+    entryPath: 'ui/index.html',
+  });
+  assert.equal(okScan.securityViolations.length, 0);
+
+  const badScan = scanHtmlDependencies(files['ui/bad.html']!, {
+    ownerAppId: 'my_app',
+    appFiles: files,
+    entryPath: 'ui/bad.html',
+  });
+  assert.ok(badScan.securityViolations.some((v) => v.includes('CROSS_APP_UI_ACTION_FORBIDDEN')));
+
+  const compiler = createAppCompiler({
+    loadApp: async () => undefined,
+    recordExists: async () => false,
+  });
+  const compiled = await compiler.compileHtmlPage(files['ui/index.html']!, 'mod-ui-test', {
+    appFiles: files,
+    entryPath: 'ui/index.html',
+  });
+  assert.ok(compiled.html.includes('data-omni-inlined="ui/index.css"'));
+  assert.ok(compiled.html.includes('.card { color: var(--omni-text); }'));
+  assert.ok(!/from\s+['"]\.\/helper\.js['"]/.test(compiled.html));
+  assert.ok(compiled.html.includes('hi:'));
 });

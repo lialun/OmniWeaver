@@ -1,0 +1,634 @@
+{
+  "id": "op_cluster",
+  "name": {
+    "en": "Event Clustering Operator",
+    "zh-CN": "多场景通用增量聚类算子"
+  },
+  "version": "1.0.1",
+  "preinstalled": true,
+  "maintainers": [
+    "lialun"
+  ],
+  "description": {
+    "en": "Multilingual incremental event clustering with MinHash deduplication, digest isolation, and grey-zone verification.",
+    "zh-CN": "多语种自适应增量事件聚类、MinHash 去重、合集隔离与灰区结构核验。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "clusters",
+      "comment": "跨场景通用增量聚类簇主表（按 scope 隔离新闻去重、观点聚合、工单归类等场景）",
+      "primaryKey": [
+        "cluster_id"
+      ],
+      "columns": [
+        {
+          "name": "cluster_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "聚类簇唯一 ID"
+        },
+        {
+          "name": "scope",
+          "type": "text",
+          "nullable": false,
+          "comment": "聚类场景命名空间，例如 ingest_events"
+        },
+        {
+          "name": "granularity",
+          "type": "text",
+          "nullable": false,
+          "default": "'single_event'",
+          "comment": "簇事件粒度：single_event 或 digest"
+        },
+        {
+          "name": "canonical_title",
+          "type": "text",
+          "nullable": false,
+          "comment": "簇代表性标准标题或事件概括"
+        },
+        {
+          "name": "canonical_summary",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "簇代表性核心事实摘要"
+        },
+        {
+          "name": "canonical_quality",
+          "type": "double precision",
+          "nullable": false,
+          "default": "0.5",
+          "comment": "簇展示标题与摘要信息完整度评分"
+        },
+        {
+          "name": "focus_score",
+          "type": "double precision",
+          "nullable": false,
+          "default": "1.0",
+          "comment": "簇文档全文主题集中度"
+        },
+        {
+          "name": "lead_entity_type",
+          "type": "text",
+          "nullable": false,
+          "comment": "簇代表主条目的实体类型"
+        },
+        {
+          "name": "lead_entity_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "簇代表主条目的实体 ID"
+        },
+        {
+          "name": "member_count",
+          "type": "integer",
+          "nullable": false,
+          "default": "1",
+          "comment": "簇内成员总条数"
+        },
+        {
+          "name": "source_count",
+          "type": "integer",
+          "nullable": false,
+          "default": "1",
+          "comment": "簇内覆盖的独立来源数量"
+        },
+        {
+          "name": "source_keys",
+          "type": "text[]",
+          "nullable": false,
+          "default": "ARRAY[]::text[]",
+          "comment": "簇内已覆盖的独立来源标识数组"
+        },
+        {
+          "name": "entity_tokens",
+          "type": "text[]",
+          "nullable": false,
+          "default": "ARRAY[]::text[]",
+          "comment": "核心命名实体、型号与关键数字词元数组"
+        },
+        {
+          "name": "embedding_space",
+          "type": "text",
+          "nullable": true,
+          "comment": "质心向量所属的向量空间指纹"
+        },
+        {
+          "name": "centroid_embedding",
+          "type": "vector",
+          "nullable": true,
+          "comment": "簇语义向量质心"
+        },
+        {
+          "name": "anchor_embedding",
+          "type": "vector",
+          "nullable": true,
+          "comment": "簇首发核心锚点向量"
+        },
+        {
+          "name": "qwen_embedding",
+          "type": "vector(1024)",
+          "nullable": true,
+          "comment": "内置 Qwen3-Embedding-0.6B 1024 维专用质心列"
+        },
+        {
+          "name": "facts_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "簇结构化事件要素"
+        },
+        {
+          "name": "first_seen_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "簇首次出现时间"
+        },
+        {
+          "name": "last_active_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "簇最近新增成员活跃时间"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "entity_tokens"
+          ],
+          "method": "gin"
+        },
+        {
+          "columns": [
+            "qwen_embedding"
+          ],
+          "method": "hnsw"
+        },
+        {
+          "columns": [
+            "scope",
+            "embedding_space",
+            "last_active_at"
+          ]
+        },
+        {
+          "columns": [
+            "scope",
+            "last_active_at"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "cluster_members",
+      "comment": "通用聚类簇成员映射与归簇依据表",
+      "primaryKey": [
+        "scope",
+        "entity_type",
+        "entity_id"
+      ],
+      "columns": [
+        {
+          "name": "scope",
+          "type": "text",
+          "nullable": false,
+          "comment": "聚类场景命名空间"
+        },
+        {
+          "name": "entity_type",
+          "type": "text",
+          "nullable": false,
+          "comment": "成员实体类型，例如 ingest_item"
+        },
+        {
+          "name": "entity_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "成员实体唯一 ID"
+        },
+        {
+          "name": "cluster_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "所属聚类簇 ID"
+        },
+        {
+          "name": "source_key",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "成员所属来源标识（如 source_id）"
+        },
+        {
+          "name": "source_name",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "入簇成员来源名称快照"
+        },
+        {
+          "name": "member_title",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "入簇成员展示标题快照"
+        },
+        {
+          "name": "member_url",
+          "type": "text",
+          "nullable": true,
+          "comment": "入簇成员原文链接快照"
+        },
+        {
+          "name": "relation",
+          "type": "text",
+          "nullable": false,
+          "comment": "成员关系：lead、duplicate 或 same_event"
+        },
+        {
+          "name": "related_cluster_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "前序事件簇 ID"
+        },
+        {
+          "name": "similarity",
+          "type": "double precision",
+          "nullable": false,
+          "default": "1",
+          "comment": "入簇相似度得分（0~1）"
+        },
+        {
+          "name": "match_stage",
+          "type": "text",
+          "nullable": false,
+          "comment": "归簇阶段"
+        },
+        {
+          "name": "reason",
+          "type": "text",
+          "nullable": true,
+          "comment": "归簇或新建独立簇的判定依据"
+        },
+        {
+          "name": "content_fingerprint",
+          "type": "text",
+          "nullable": false,
+          "comment": "规范化标题与核心导语指纹"
+        },
+        {
+          "name": "minhash_bands",
+          "type": "text[]",
+          "nullable": false,
+          "default": "ARRAY[]::text[]",
+          "comment": "正文词块 32-Hash MinHash LSH 8分桶标签"
+        },
+        {
+          "name": "minhash_hex",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "正文词块 32维 uint32 MinHash 签名十六进制串"
+        },
+        {
+          "name": "published_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "成员内容发布时间"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "cluster_id",
+            "published_at"
+          ]
+        },
+        {
+          "columns": [
+            "minhash_bands"
+          ],
+          "method": "gin"
+        },
+        {
+          "columns": [
+            "scope",
+            "content_fingerprint"
+          ]
+        }
+      ]
+    }
+  ],
+  "contributes": {
+    "extensions": [
+      {
+        "id": "ingest_item_card",
+        "point": "ingest.item_card",
+        "title": {
+          "zh-CN": "跨源事件聚合簇",
+          "en": "Event Cluster"
+        },
+        "order": 20,
+        "action": "item_card_blocks"
+      },
+      {
+        "id": "ai_consumer",
+        "point": "agent.ai_consumer",
+        "order": 30,
+        "action": "ai_consumer_meta"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "assign",
+      "title": {
+        "en": "Assign Item to Incremental Event Cluster",
+        "zh-CN": "将单条内容增量归入聚类簇"
+      },
+      "description": "Assign one content item to an existing or new event cluster within the given scope and window, returning cluster ID, granularity, leader flag, and match stage.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "default": "ingest_events",
+            "description": "Clustering namespace (e.g. ingest_events, user_feedback)."
+          },
+          "entityType": {
+            "type": "string",
+            "default": "ingest_item",
+            "description": "Entity type (default ingest_item)."
+          },
+          "entityId": {
+            "type": "string",
+            "description": "Unique entity ID."
+          },
+          "sourceKey": {
+            "type": "string",
+            "description": "Optional source identifier used to count distinct sources."
+          },
+          "title": {
+            "type": "string",
+            "description": "Item title."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Optional native or enriched summary."
+          },
+          "contentText": {
+            "type": "string",
+            "description": "Optional full body text for MinHash and multi-segment digest checks."
+          },
+          "docKind": {
+            "type": "string",
+            "enum": [
+              "single_event",
+              "digest"
+            ],
+            "description": "Optional upstream granularity: single_event or digest."
+          },
+          "entities": {
+            "type": "array",
+            "description": "Optional extracted named entities array.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "publishedAt": {
+            "type": "string",
+            "description": "Optional ISO publication timestamp."
+          },
+          "windowHours": {
+            "type": "integer",
+            "default": 72,
+            "description": "Active clustering window in hours (default 72 for news)."
+          },
+          "strictness": {
+            "type": "string",
+            "enum": [
+              "strict_dedup",
+              "same_event",
+              "broad_topic"
+            ],
+            "default": "same_event",
+            "description": "Merge strictness: strict_dedup, same_event, or broad_topic."
+          },
+          "preferLocalJudge": {
+            "type": "boolean",
+            "default": false,
+            "description": "Optional: force zero-LLM local geometric/entity verifier."
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Force re-evaluation of cluster assignment."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "Preview assignment without mutating DB state."
+          },
+          "url": {
+            "type": "string",
+            "description": "Optional source URL stored in member snapshot."
+          },
+          "sourceName": {
+            "type": "string",
+            "description": "Optional human-readable source name."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional distributed trace ID."
+          }
+        },
+        "required": [
+          "entityId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_clusters",
+      "title": {
+        "en": "List Event Clusters",
+        "zh-CN": "查询场景下的聚合簇列表"
+      },
+      "description": "List active event or topic clusters filtered by scope, minimum member count, and time window.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "default": "ingest_events",
+            "description": "Clustering namespace (default ingest_events)."
+          },
+          "minMembers": {
+            "type": "integer",
+            "default": 1,
+            "description": "Minimum member count filter."
+          },
+          "hours": {
+            "type": "integer",
+            "default": 168,
+            "description": "Lookback window in hours (default 168)."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional title/summary search keyword."
+          },
+          "limit": {
+            "type": "integer",
+            "default": 50,
+            "description": "Max clusters to return (default 50)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_cluster",
+      "title": {
+        "en": "Inspect Cluster Detail & Members",
+        "zh-CN": "查看单个聚类簇详情与全部成员"
+      },
+      "description": "Read canonical details, related prior events, and member snapshots for one cluster ID.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "clusterId": {
+            "type": "string",
+            "description": "Unique cluster ID."
+          }
+        },
+        "required": [
+          "clusterId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "lookup_members",
+      "title": {
+        "en": "Batch Lookup Item Cluster Memberships",
+        "zh-CN": "批量查询条目的归簇信息"
+      },
+      "description": "Batch-lookup cluster memberships, canonical titles, member counts, and distinct source counts by entityIds.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "default": "ingest_events",
+            "description": "Clustering scope namespace."
+          },
+          "entityType": {
+            "type": "string",
+            "default": "ingest_item",
+            "description": "Entity type identifier."
+          },
+          "entityIds": {
+            "type": "array",
+            "description": "List of entity IDs to look up."
+          }
+        },
+        "required": [
+          "entityIds"
+        ]
+      }
+    },
+    {
+      "name": "run_node",
+      "title": {
+        "en": "Execute Incremental Clustering Pipeline Node",
+        "zh-CN": "流水线节点执行入口（增量聚类）"
+      },
+      "description": "Standard pipeline operator node assigning incoming items to incremental event clusters and filtering by emission policy.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "Incoming array of pipeline items."
+          },
+          "config": {
+            "type": "object",
+            "description": "Node configuration (scope, windowHours, strictness, emitMode, preferLocalJudge)."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether to execute in read-only sandbox dry-run mode."
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    {
+      "name": "item_card_blocks",
+      "title": {
+        "en": "Contribute Cluster Drawer to Item Cards",
+        "zh-CN": "向采集阅读卡片贡献跨源聚合簇积木"
+      },
+      "description": "Contribute cross-source event cluster drawers and grouping keys to ingest.item_card.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "itemIds": {
+            "type": "array",
+            "description": "Array of ingested item IDs to enrich with cluster drawers."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Optional clustering scope namespace (default ingest_events)."
+          },
+          "entityType": {
+            "type": "string",
+            "description": "Optional entity type (default ingest_item)."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "ai_consumer_meta",
+      "title": {
+        "en": "Declare Clustering AI Consumer Slot",
+        "zh-CN": "声明跨源事件聚类的 AI 模型消费槽位"
+      },
+      "description": "Declare op_cluster default AI model slot (fast) and usage description on agent.ai_consumer.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "defaultLocale": "en",
+  "skills": [
+    {
+      "id": "clustering-guide",
+      "title": "Cross-Lingual Event Clustering Guide",
+      "whenToUse": "Read before invoking op_cluster.assign or interpreting cluster granularity, digest isolation, and calibration quality.",
+      "file": "skills/clustering-guide.md"
+    }
+  ]
+}

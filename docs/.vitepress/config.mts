@@ -17,7 +17,7 @@ export default defineConfig({
     nav: [
       { text: '快速上手', link: '/guide/getting-started' },
       { text: '平台基建', link: '/base/overview' },
-      { text: '系统应用', link: '/apps/' },
+      { text: '官方应用', link: '/apps/' },
       { text: '接口与部署', link: '/reference/mcp-tools' },
     ],
     sidebar: [
@@ -40,9 +40,9 @@ export default defineConfig({
         ],
       },
       {
-        text: '系统应用（Builtin System Apps）',
+        text: '官方预装应用（Official Preinstalled Apps）',
         items: [
-          { text: '系统应用目录与工程规范', link: '/apps/' },
+          { text: '官方应用目录与工程规范', link: '/apps/' },
           { text: 'AI 智能体（agent）', link: '/apps/agent' },
           { text: '浏览器引擎（browser）', link: '/apps/browser' },
           { text: '搜索引擎基建（search）', link: '/apps/search' },
@@ -57,7 +57,7 @@ export default defineConfig({
       {
         text: '接口参考与运维',
         items: [
-          { text: 'MCP 工具参考（研发网关 + 业务网关）', link: '/reference/mcp-tools' },
+          { text: '统一 MCP 工具参考（/mcp）', link: '/reference/mcp-tools' },
           { text: 'HTTP API、流式文件与独立页', link: '/reference/http-api' },
           { text: '自托管部署与向量模型选配', link: '/operations/deployment' },
         ],

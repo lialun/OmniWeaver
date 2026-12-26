@@ -1,13 +1,10 @@
-# MCP 工具参考（研发网关 `/mcp` + 业务网关 `/api/mcp`）
+# MCP 工具参考（统一网关 `/mcp`）
 
-OmniWeaver 在底座直接提供两套职责正交的 Streamable HTTP MCP 网关：
-
-- **研发态 IDE-MCP（`/mcp`）**：单一应用层统一工具集，面向应用创建、源码编辑、热重载编译、配置回滚、依赖图审计与只读数据库 `EXPLAIN` 诊断；
-- **业务态 App-MCP（`/api/mcp`，3 个渐进式工具：`discover`、`read_skill`、`invoke`）**：自微内核底座直接暴露所有应用的 `public: true` 业务 Action，与内置 AI 助手共享同一套会话级 `SkillGate` 门禁。
+OmniWeaver 在底座提供唯一一套统一的 Streamable HTTP MCP 网关 **`/mcp`**：外部 AI 客户端（Claude Code、Cursor、Claude Desktop、Codex 等）凭「系统设置 → MCP 接入」签发的 Bearer 令牌接入后，既可通过渐进式 `app_actions_list → skills_read → app_action_call` 调用所有上层应用能力，也可自由完成应用研发、配置回滚、依赖图审计与只读数据库 `EXPLAIN` 诊断。
 
 ---
 
-## 一、研发态 IDE-MCP 工具清单（`/mcp`）
+## 一、统一 `/mcp` 工具清单
 
 ### 1. 应用研发、热重载、生命周期与 Skills
 
@@ -60,14 +57,5 @@ OmniWeaver 在底座直接提供两套职责正交的 Streamable HTTP MCP 网关
 | --- | --- |
 | `events_publish` | 发布符合 `<app>.<event>` 规范的 8 字段标准信封事件 |
 | `events_recent` | 查看近期 8 字段事件历史及各订阅通道的实时并发度、缓冲池水位与丢弃计数 |
-| `secrets_list` / `secrets_set` | 查看 Vault 密钥键名（无明文）或按 `<appId>_*` / `<appId>:*` 命名空间加密写入密钥 |
-
----
-
-## 二、业务态 App-MCP 网关（`/api/mcp`）
-
-外部 AI 客户端（Claude Desktop、Cursor、Cherry Studio 等）接入 `http://<host>:<port>/api/mcp` 后使用以下 3 个渐进式工具操作所有应用的 `public: true` 能力：
-
-1. `discover({ appId?, query? })`：按需浏览应用目录、公开 Action 参数 Schema 与关联 Skills；
-2. `read_skill({ appId, skillId })`：阅读指定应用的规范文档并在当前会话解锁 `SkillGate`；
-3. `invoke({ actionId, input })`：执行公开业务方法（如 `ingest.sources_save`、`pipeline.save`、`datasets.query`、`pages.save`）。
+| `secrets_list` / `secrets_set` / `secrets_delete` | 查看 Vault 密钥键名（无明文）、按 `<appId>_*` / `<appId>:*` 命名空间加密写入或删除密钥 |
+| `secret_inspect_meta` / `runtime_logs` | 查看脱敏凭据结构元数据与近期动作/守护协程运行日志环形缓冲 |

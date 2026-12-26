@@ -1,0 +1,14 @@
+{
+  "recordId": "ingest:adapter:web_search",
+  "hostApp": "ingest",
+  "recordType": "adapter",
+  "recordKey": "web_search",
+  "row": {
+    "adapter_id": "web_search",
+    "code": {
+      "$file": "web_search.code.ts"
+    },
+    "description": "Continuous keyword or site:domain search subscription powered by @omniweaver/apps/search priority failover and automatic Readability full-text extraction.",
+    "name": "Web Search Subscription (搜索引擎订阅)"
+  }
+}

@@ -457,11 +457,7 @@ export function createDevMcpServer(deps: DevMcpDeps) {
         writeToLocalRegistry: z
           .boolean()
           .optional()
-          .describe('Optional maintainer flag: when true in mode:"export", also write expanded pure-text files to local registry/{system,apps}/<appId>/.'),
-        tier: z
-          .enum(['system', 'app'])
-          .optional()
-          .describe('Target local registry tier when writeToLocalRegistry is true (default "app").'),
+          .describe('Optional maintainer flag: when true in mode:"export", also write expanded pure-text files to local registry/apps/<appId>/.'),
       })
       .strict(),
     { readOnlyHint: false, destructiveHint: false, openWorldHint: false },

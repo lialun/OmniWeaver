@@ -76,10 +76,10 @@ export const sidebarContributionSchema = z
     action: appIdSchema.optional(),
   })
   .strict()
-  .refine((v) => Boolean(v.entry) !== Boolean(v.action), '侧边栏贡献项必须且只能指定静态页面 entry 或动态列表 action 之一。');
+  .refine((v) => Boolean(v.entry) !== Boolean(v.action), 'Sidebar contribution must specify either static entry or dynamic action, not both.');
 
-export const settingsContributionSchema = z
-  .object({
+export const settingsContributionSchema =
+  z.object({
     id: appIdSchema,
     title: localizedTextSchema,
     group: appIdSchema,
@@ -90,7 +90,7 @@ export const settingsContributionSchema = z
     action: appIdSchema.optional(),
   })
   .strict()
-  .refine((v) => Boolean(v.entry) !== Boolean(v.action), '设置贡献项必须且只能指定界面 entry 或声明式配置方法 action 之一。');
+  .refine((v) => Boolean(v.entry) !== Boolean(v.action), 'Settings contribution must specify either UI entry or declarative action, not both.');
 
 export const extensionContributionSchema = z
   .object({
@@ -103,7 +103,7 @@ export const extensionContributionSchema = z
     action: appIdSchema.optional(),
   })
   .strict()
-  .refine((v) => Boolean(v.entry) !== Boolean(v.action), '扩展点贡献项必须且只能指定界面 entry (section) 或方法 action (blocks) 之一。');
+  .refine((v) => Boolean(v.entry) !== Boolean(v.action), 'Extension contribution must specify either UI entry (section) or action (blocks), not both.');
 
 export const extensionPointSchema = z
   .object({
@@ -120,7 +120,7 @@ export type RecordRefOnDelete = z.output<typeof recordRefOnDeleteSchema>;
 export const recordRefFieldSchema = z
   .object({
     field: z.string().trim().min(1).max(120),
-    target: z.string().regex(/^[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}$/, 'target 格式应为 "<应用ID>:<配置类型>"'),
+    target: z.string().regex(/^[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}$/, 'target must follow "<appId>:<recordType>" format.'),
     onDelete: recordRefOnDeleteSchema.optional(),
   })
   .strict();
@@ -130,6 +130,22 @@ export const recordInspectRouteSchema = z
     route: z.string().trim().min(1).max(160),
     keyParam: z.string().trim().min(1).max(64).optional(),
     params: z.record(z.string().min(1), z.union([z.string(), z.number(), z.boolean()])).optional(),
+    tablePrefix: pgIdentifier.optional(),
+    publicUrlTemplate: z.string().trim().min(1).max(160).optional(),
+    primaryEntryKind: z.enum(['sidebar', 'page', 'settings']).optional(),
+  })
+  .strict();
+
+export const recordDynamicTableSchema = z
+  .object({
+    tablePrefix: pgIdentifier,
+    tableNameColumn: pgIdentifier.optional(),
+    primaryKeyColumn: pgIdentifier.optional(),
+    columnsColumn: pgIdentifier,
+    indexesColumn: pgIdentifier.optional(),
+    titleColumn: pgIdentifier.optional(),
+    commentColumn: pgIdentifier.optional(),
+    ensureExtraJsonb: z.boolean().default(true),
   })
   .strict();
 
@@ -155,6 +171,7 @@ export const appRecordTypeSchema = z
     refFields: z.array(recordRefFieldSchema).max(16).optional(),
     subscriptionColumn: pgIdentifier.optional(),
     inspectRoute: recordInspectRouteSchema.optional(),
+    dynamicTable: recordDynamicTableSchema.optional(),
     childTables: z.array(recordChildTableSchema).max(8).optional(),
   })
   .strict();
@@ -229,6 +246,7 @@ export const appManifestSchema = z
     defaultLocale: bcp47Schema.optional(),
     locales: z.record(bcp47Schema, appPathSchema).optional(),
     entry: appPathSchema.optional(),
+    preinstalled: z.boolean().default(false),
     library: z.boolean().default(false),
     systemDriver: z.boolean().default(false),
     tables: z.array(declarativeTableSchema).max(32).optional(),

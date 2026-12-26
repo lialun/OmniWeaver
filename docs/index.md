@@ -4,7 +4,7 @@ layout: home
 hero:
   name: OmniWeaver
   text: AI 时代，数据驱动的个人定制应用工作台
-  tagline: 零业务微内核底座 + 单一应用层 + 对象能力虚拟 import + 双通道 MCP，让 AI 一站式定制并持续自迭代数据采集、流水线编织、数据仓库与独立专题站点。
+  tagline: 零业务微内核底座 + 单一应用层 + 对象能力虚拟 import + 统一 MCP 网关，让 AI 一站式定制并持续自迭代数据采集、流水线编织、数据仓库与独立专题站点。
   actions:
     - theme: brand
       text: 5 分钟快速上手
@@ -18,8 +18,8 @@ hero:
 
 features:
   - icon: 🤖
-    title: 双通道 MCP 驱动上层全部开发
-    details: 平台同时提供研发 MCP（/mcp）与业务网关（/api/mcp + SkillGate）。无论是内置系统应用还是个人专题应用，均由 AI 通过 MCP 一站式完成设计、实现、快照回滚与热生效，无需重新部署。
+    title: 统一 MCP 驱动上层全部开发与运维
+    details: 平台提供统一 Streamable HTTP MCP 网关（/mcp + SkillGate）。无论是内置系统应用还是个人专题应用，外部 AI 客户端接入一套端点即可一站式完成检视、调用、实现、快照回滚与热生效，无需重新部署。
   - icon: 🗄️
     title: 声明式表结构、只读浏览与动态数据仓库
     details: 应用数据表由 manifest.tables 声明式演进并强制单表归属隔离（TABLE_NOT_OWNED），内置 Navicat 风格只读表浏览器；专题动态数据统一由 datasets（ds_<key> + extra jsonb）托管，支持 EXPLAIN 校验与流式导出。
