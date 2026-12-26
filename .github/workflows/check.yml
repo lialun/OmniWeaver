@@ -25,6 +25,3 @@ jobs:
       - run: npm run build
       - run: npm run docs:build
       - run: docker compose config --quiet
-        env:
-          API_TOKEN: ci-config-check-token-not-used-for-deployment
-          POSTGRES_PASSWORD: ci-fixture-only-password

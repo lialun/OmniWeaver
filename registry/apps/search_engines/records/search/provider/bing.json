@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:bing",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "bing",
+  "row": {
+    "auto_heal": true,
+    "browser_provider": "chrome",
+    "code": {
+      "$file": "bing.code.ts"
+    },
+    "config_json": {},
+    "enabled": true,
+    "has_secret": false,
+    "kind": "builtin",
+    "name": "Microsoft Bing",
+    "priority": 30,
+    "provider_id": "bing",
+    "use_proxy": true
+  }
+}

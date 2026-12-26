@@ -391,14 +391,17 @@ export function createGraphService(db: Database) {
      */
     async findExternalBlockers(
       targetSet: ReadonlySet<string>,
-      options?: { ignoreAppIds?: ReadonlySet<string> },
+      options?: { ignoreAppIds?: ReadonlySet<string>; ignoreContainment?: boolean; tx?: SqlSession },
     ): Promise<Array<{ fromKind: SourceNodeKind; fromId: string; toKind: NodeKind; toId: string; via: string }>> {
-      const { rows } = await db.query(`SELECT * FROM public.platform_edges`);
+      const runner = options?.tx ?? db;
+      const { rows } = await runner.query(`SELECT * FROM public.platform_edges`);
       const ignoredApps = options?.ignoreAppIds ?? new Set<string>(['workspace']);
+      const ignoreContainment = Boolean(options?.ignoreContainment);
       const blockers: Array<{ fromKind: SourceNodeKind; fromId: string; toKind: NodeKind; toId: string; via: string }> = [];
 
       for (const r of rows) {
         const e = rowToEdge(r);
+        if (ignoreContainment && e.via === 'contains') continue;
         const fromKey = `${e.fromKind}:${e.fromId}`;
         const toKey = `${e.toKind}:${e.toId}`;
         if (!targetSet.has(toKey)) continue;

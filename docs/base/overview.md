@@ -22,7 +22,7 @@ OmniWeaver **微内核底座（Microkernel Base）** 遵循 **零业务逻辑、
 4. `platform_edges`：**全平台唯一依赖与归属有向边表**（统一表达应用、配置记录与数据表所有权边）；
 5. `platform_audit`：应用与配置变更及删除操作审计日志；
 6. `platform_secrets`：AES-256-GCM 对称加密凭据保险箱（Vault）；
-7. `app_settings`：平台级语言、全局代理、动作可见性与沙箱存储键值；
-8. `mcp_clients`：已配对外部 MCP 客户端令牌哈希。
+7. `app_settings`：平台级语言、全局代理、动作可见性、沙箱存储键值与底座表结构迁移版本号（`_schema_version`）；
+8. `mcp_clients`：外部 MCP 客户端分权令牌哈希（`dev` 研发 / `app` 业务作用域、前缀标识与最近调用时间）。
 
 所有应用业务表与配置记录宿主表**全部隔离在 `app_data` Schema** 中，单一所有者严格保护，互不越界。

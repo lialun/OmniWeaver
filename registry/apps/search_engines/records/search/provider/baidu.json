@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:baidu",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "baidu",
+  "row": {
+    "auto_heal": true,
+    "browser_provider": null,
+    "code": {
+      "$file": "baidu.code.ts"
+    },
+    "config_json": {},
+    "enabled": true,
+    "has_secret": false,
+    "kind": "builtin",
+    "name": "Baidu Search",
+    "priority": 20,
+    "provider_id": "baidu",
+    "use_proxy": false
+  }
+}

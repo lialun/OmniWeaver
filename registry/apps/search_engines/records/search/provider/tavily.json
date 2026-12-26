@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:tavily",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "tavily",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "tavily.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "Tavily AI Search",
+    "priority": 50,
+    "provider_id": "tavily",
+    "use_proxy": false
+  }
+}

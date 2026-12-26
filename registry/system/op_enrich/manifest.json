@@ -1,0 +1,545 @@
+{
+  "id": "op_enrich",
+  "name": {
+    "en": "Content Enrichment Operator",
+    "zh-CN": "多语言翻译、概要与标签统一增强算子"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "Single-pass multilingual translation, event-aware summarization, entity extraction, and topic tagging.",
+    "zh-CN": "单次调用完成多语种翻译、事件概要提炼、实体抽取与主题标签增强。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "translations",
+      "comment": "多场景通用文本与采集内容多语言翻译结果及缓存表（无损独立存储，保留上游原文）",
+      "primaryKey": [
+        "entity_type",
+        "entity_id",
+        "target_lang"
+      ],
+      "columns": [
+        {
+          "name": "entity_type",
+          "type": "text",
+          "nullable": false,
+          "comment": "业务实体类型，例如 ingest_item"
+        },
+        {
+          "name": "entity_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "业务实体唯一主键 ID"
+        },
+        {
+          "name": "target_lang",
+          "type": "text",
+          "nullable": false,
+          "comment": "目标翻译语言代码，例如 zh 或 en"
+        },
+        {
+          "name": "source_lang",
+          "type": "text",
+          "nullable": false,
+          "comment": "识别出的源语言代码"
+        },
+        {
+          "name": "source_hash",
+          "type": "text",
+          "nullable": false,
+          "comment": "源文本内容 SHA-256 哈希，用于幂等缓存复用"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "翻译状态：translated、skipped 或 failed"
+        },
+        {
+          "name": "skip_reason",
+          "type": "text",
+          "nullable": true,
+          "comment": "跳过或失败原因"
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "nullable": true,
+          "comment": "翻译后的目标语言标题"
+        },
+        {
+          "name": "summary",
+          "type": "text",
+          "nullable": true,
+          "comment": "翻译后的目标语言摘要"
+        },
+        {
+          "name": "content",
+          "type": "text",
+          "nullable": true,
+          "comment": "翻译后的目标语言正文"
+        },
+        {
+          "name": "content_format",
+          "type": "text",
+          "nullable": false,
+          "default": "'markdown'",
+          "comment": "译文正文格式：markdown 或 text"
+        },
+        {
+          "name": "truncated",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "原文超长时是否执行了安全边界截断"
+        },
+        {
+          "name": "source_chars",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "原文总字符数"
+        },
+        {
+          "name": "included_chars",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "实际纳入翻译的原文字符数"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "执行翻译的模型标识"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "entity_type",
+            "status",
+            "updated_at"
+          ]
+        },
+        {
+          "columns": [
+            "source_hash",
+            "target_lang"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "summaries",
+      "comment": "多场景内容核心概要、文档事件粒度（单事件/多事件合集）与要点提取持久化缓存表",
+      "primaryKey": [
+        "entity_type",
+        "entity_id",
+        "target_lang"
+      ],
+      "columns": [
+        {
+          "name": "entity_type",
+          "type": "text",
+          "nullable": false,
+          "comment": "业务实体类型，如 ingest_item"
+        },
+        {
+          "name": "entity_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "业务实体唯一主键 ID"
+        },
+        {
+          "name": "target_lang",
+          "type": "text",
+          "nullable": false,
+          "comment": "概要目标语言代码"
+        },
+        {
+          "name": "source_hash",
+          "type": "text",
+          "nullable": false,
+          "comment": "输入源内容 SHA-256 哈希"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "状态：extracted、skipped 或 failed"
+        },
+        {
+          "name": "doc_kind",
+          "type": "text",
+          "nullable": false,
+          "default": "'single_event'",
+          "comment": "文档事件形态：single_event 或 digest"
+        },
+        {
+          "name": "summary",
+          "type": "text",
+          "nullable": true,
+          "comment": "用户目标语言下的高信息密度核心事实概要"
+        },
+        {
+          "name": "key_points_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "提炼的核心要点 JSON 数组"
+        },
+        {
+          "name": "entities_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "提炼的核心主体与关键数值词组 JSON 数组"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "执行提取的模型标识"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "entity_type",
+            "status",
+            "updated_at"
+          ]
+        },
+        {
+          "columns": [
+            "source_hash",
+            "target_lang"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "entity_tags",
+      "comment": "多场景通用内容主题标签与分类派生表（按用户目标语言规范化输出）",
+      "primaryKey": [
+        "entity_type",
+        "entity_id",
+        "target_lang"
+      ],
+      "columns": [
+        {
+          "name": "entity_type",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联实体类型，如 ingest_item"
+        },
+        {
+          "name": "entity_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联实体唯一 ID"
+        },
+        {
+          "name": "target_lang",
+          "type": "text",
+          "nullable": false,
+          "comment": "标签采用的目标语言代码"
+        },
+        {
+          "name": "source_hash",
+          "type": "text",
+          "nullable": false,
+          "comment": "输入原文内容 SHA-256 哈希"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "提取状态：extracted 或 skipped"
+        },
+        {
+          "name": "tags",
+          "type": "text[]",
+          "nullable": false,
+          "default": "ARRAY[]::text[]",
+          "comment": "规范化高价值主题与实体标签数组"
+        },
+        {
+          "name": "category",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "顶层领域分类名称"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "执行提取的大模型 ID"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "source_hash",
+            "target_lang"
+          ]
+        },
+        {
+          "columns": [
+            "tags"
+          ],
+          "method": "gin"
+        }
+      ]
+    }
+  ],
+  "contributes": {
+    "extensions": [
+      {
+        "id": "ingest_item_card",
+        "point": "ingest.item_card",
+        "title": {
+          "zh": "翻译、概要与主题标签",
+          "en": "Translation, Summary & Tags"
+        },
+        "order": 10,
+        "action": "item_card_blocks"
+      },
+      {
+        "id": "ai_consumer",
+        "point": "agent.ai_consumer",
+        "order": 20,
+        "action": "ai_consumer_meta"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "enrich",
+      "title": "单次调用统一执行翻译、概要提炼与标签提取",
+      "description": "Perform zero-Token language detection and cache-aware single-pass translation, summarization, and tagging according to enableTranslate / enableSummarize / enableTags.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityType": {
+            "type": "string",
+            "default": "ingest_item",
+            "description": "Entity type label (default ingest_item)."
+          },
+          "entityId": {
+            "type": "string",
+            "description": "Optional unique entity ID enabling persistence and hash caching."
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional title text."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Optional native upstream summary."
+          },
+          "content": {
+            "type": "string",
+            "description": "Optional body text (Markdown or plain text)."
+          },
+          "contentFormat": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "text"
+            ],
+            "default": "markdown",
+            "description": "Body format: markdown or text."
+          },
+          "targetLang": {
+            "type": "string",
+            "default": "platform",
+            "description": "Output BCP-47 locale (default \"platform\" follows ctx.locale)."
+          },
+          "enableTranslate": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable automatic translation when source != targetLang (default true)."
+          },
+          "enableSummarize": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable factual summary and docKind classification (default true)."
+          },
+          "enableTags": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable domain category and topic tag extraction (default true)."
+          },
+          "alwaysExtractSummary": {
+            "type": "boolean",
+            "default": false,
+            "description": "Force LLM summary even when a native summary exists (default false)."
+          },
+          "shortTextMaxReadSeconds": {
+            "type": "integer",
+            "default": 60,
+            "minimum": 0,
+            "maximum": 600,
+            "description": "Skip AI summary below this silent-reading duration in seconds (default 60; 0 disables)."
+          },
+          "maxChars": {
+            "type": "integer",
+            "default": 0,
+            "description": "Max characters translated per item (0 = auto from fast model window)."
+          },
+          "chunkChars": {
+            "type": "integer",
+            "default": 0,
+            "description": "Continuation chunk size in chars (0 = auto)."
+          },
+          "minChars": {
+            "type": "integer",
+            "default": 10,
+            "description": "Minimum meaningful chars required to trigger AI (default 10)."
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Ignore cached hash results (default false)."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "Preview output without writing DB rows (default false)."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional distributed trace ID."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "detect_language",
+      "title": "本地零 Token 多语种探测",
+      "description": "Zero-Token local language detector supporting 20+ scripts and Latin-family languages.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Input text to detect."
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_enrichment",
+      "title": "批量读取实体译文、概要与标签结果",
+      "description": "供内部视图或下游应用按实体 ID 批量查询指定目标语言下的译文、提炼概要与主题标签。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "entityType": {
+            "type": "string",
+            "default": "ingest_item",
+            "description": "实体类型，默认 ingest_item"
+          },
+          "entityIds": {
+            "type": "array",
+            "description": "要查询的实体 ID 字符串数组（最多 200 条）"
+          },
+          "targetLang": {
+            "type": "string",
+            "default": "platform",
+            "description": "目标语言，默认跟随平台语言"
+          }
+        },
+        "required": [
+          "entityIds"
+        ]
+      }
+    },
+    {
+      "name": "run_node",
+      "title": "流水线节点批量统一增强执行器",
+      "description": "供通用数据流水线节点调用，对流入的 items[] 按独立开关批量执行单次调用翻译、概要补全与标签提取，返回附加增强字段后的 items[]。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "上游节点流入的数据项数组"
+          },
+          "config": {
+            "type": "object",
+            "description": "节点配置参数（enableTranslate / enableSummarize / enableTags / targetLang / maxChars 等）"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "是否为沙箱试跑模式"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    },
+    {
+      "name": "item_card_blocks",
+      "title": "向采集阅读卡片贡献译文、核心概要与主题标签积木",
+      "description": "响应 ingest.item_card 声明式扩展点，按 itemIds 批量返回译文、AI 概要以及分类与主题标签胶囊。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "itemIds": {
+            "type": "array",
+            "description": "待增强展示的采集条目 ID 数组"
+          },
+          "entityType": {
+            "type": "string",
+            "description": "可选，实体类型，默认 ingest_item"
+          },
+          "targetLang": {
+            "type": "string",
+            "description": "可选，目标语言，默认跟随平台语言"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "ai_consumer_meta",
+      "title": "声明智能翻译与概要的 AI 模型消费槽位",
+      "description": "向 AI 模型管理页声明 op_enrich 的默认模型档位（fast）与用途说明。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "defaultLocale": "en",
+  "skills": [
+    {
+      "id": "enrichment-guide",
+      "title": "Multilingual Content Enrichment Guide",
+      "whenToUse": "Read before invoking op_enrich.enrich or configuring translation/summary/tag pipelines.",
+      "file": "skills/enrichment-guide.md"
+    }
+  ]
+}

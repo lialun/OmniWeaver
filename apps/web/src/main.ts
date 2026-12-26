@@ -90,11 +90,16 @@ const api: ApiClient = async <T = unknown>(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(
-      (data as { message?: string; error?: string }).message ||
-        (data as { error?: string }).error ||
-        `HTTP ${res.status}`,
-    );
+    const payload = data as { message?: string; error?: string; details?: Record<string, unknown> };
+    const err = new Error(payload.message || payload.error || `HTTP ${res.status}`) as Error & {
+      code?: string;
+      details?: Record<string, unknown>;
+    };
+    err.code = payload.error;
+    if (payload.details && typeof payload.details === 'object') {
+      err.details = payload.details;
+    }
+    throw err;
   }
   return data as T;
 };
@@ -243,6 +248,8 @@ let contributions: ContributionsResponse = {
 };
 let activeRoute = 'apps';
 let activeSettingsTab = 'general';
+let newlyCreatedMcpSecret: { name: string; token: string } | null = null;
+let vaultSearchQuery = '';
 let activeNavParams: Record<string, unknown> = {};
 let activeUnmountList: Array<() => void> = [];
 
@@ -393,10 +400,10 @@ function findSidebarEntry(routeKey: string): SidebarItem | undefined {
   return undefined;
 }
 
-async function renderAppsPage(initialDetailAppId?: string) {
+async function renderAppsPage(initialDetailAppId?: string, initialTab?: 'installed' | 'market') {
   clearCanvases();
   await refreshSidebarContributions();
-  await renderAppsView({
+  const unmount = await renderAppsView({
     api,
     container: mainPane,
     dialogBackdrop,
@@ -407,8 +414,14 @@ async function renderAppsPage(initialDetailAppId?: string) {
     onOpenTable: (appId, tableName) => {
       void navigate('app-table', { appId, table: tableName });
     },
+    onNavigate: (route, params) => {
+      void navigate(route, params);
+    },
+    getShellState,
     initialDetailAppId,
+    initialTab,
   });
+  activeUnmountList.push(unmount);
 }
 
 async function renderAppTablePage(appId: string, tableName: string) {
@@ -436,9 +449,18 @@ async function renderAppTablePage(appId: string, tableName: string) {
 async function renderSettingsPage() {
   clearCanvases();
   await refreshSidebarContributions();
-  const [settings, secrets, localeInfo] = await Promise.all([
-    api<{ language: string; locale?: string; proxy: string }>('/settings'),
+  const [settings, secrets, mcpClients, localeInfo] = await Promise.all([
+    api<{ version?: string; language: string; locale?: string; proxy: string; registryBaseUrl?: string }>('/settings'),
     api<{ items: Array<{ key: string; updatedAt: string }> }>('/secrets'),
+    api<{
+      items: Array<{
+        id: string;
+        name: string;
+        tokenPrefix: string;
+        createdAt: string;
+        lastUsedAt: string | null;
+      }>;
+    }>('/mcp-clients'),
     api<{ locale: string; locales: Array<{ code: string; nativeName: string; englishName: string; dir: string }> }>('/locales').catch(() => ({
       locale: getLocaleState().locale,
       locales: REGISTERED_WEB_LOCALES.map((p) => ({ code: p.code, nativeName: p.nativeName, englishName: p.englishName, dir: p.dir })),
@@ -449,8 +471,9 @@ async function renderSettingsPage() {
 
   const allTabs = [
     { key: 'general', title: t('shell.settings.generalTab') },
-    { key: 'vault', title: t('shell.settings.vaultTab') },
     ...contributions.settingsGroups.map((g) => ({ key: g.id, title: g.title })),
+    { key: 'mcp', title: t('shell.settings.mcpTab') },
+    { key: 'vault', title: t('shell.settings.vaultTab') },
   ];
   if (!allTabs.some((tItem) => tItem.key === activeSettingsTab)) activeSettingsTab = 'general';
 
@@ -473,6 +496,7 @@ async function renderSettingsPage() {
 
   mainPane.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((btn) => {
     btn.onclick = () => {
+      if (btn.dataset.stab !== 'mcp') newlyCreatedMcpSecret = null;
       activeSettingsTab = btn.dataset.stab!;
       syncBrowserHistory('settings', { ...activeNavParams, tab: activeSettingsTab });
       void renderSettingsPage();
@@ -482,7 +506,6 @@ async function renderSettingsPage() {
   const body = document.getElementById('settings-body')!;
   if (activeSettingsTab === 'general') {
     body.classList.remove('is-iframe');
-    const origin = window.location.origin;
     const generalSections: DeclarativeSettingsSection[] = [
       {
         id: 'platform_general',
@@ -519,26 +542,26 @@ async function renderSettingsPage() {
             value: settings.proxy || '',
             placeholder: t('shell.settings.proxyPlaceholder'),
           },
-        ],
-      },
-      {
-        id: 'platform_mcp',
-        sectionTitle: 'MCP Endpoints',
-        rows: [
           {
-            id: 'dev_mcp',
-            kind: 'info',
-            label: 'Dev MCP (/mcp)',
-            description: 'Authorization: Bearer <API_TOKEN>',
-            badge: `${origin}/mcp`,
+            id: 'registry_base_url',
+            kind: 'text',
+            label: t('shell.settings.registryLabel'),
+            description: t('shell.settings.registryDesc'),
+            value: settings.registryBaseUrl || '',
+            placeholder: t('shell.settings.registryPlaceholder'),
+            advanced: true,
           },
-          {
-            id: 'app_mcp',
-            kind: 'info',
-            label: 'Business MCP (/api/mcp)',
-            description: 'discover / read_skill / invoke',
-            badge: `${origin}/api/mcp`,
-          },
+          ...(settings.version
+            ? [
+                {
+                  id: 'platform_version',
+                  kind: 'info' as const,
+                  label: t('shell.settings.versionLabel'),
+                  description: t('shell.settings.versionDesc'),
+                  badge: `v${settings.version}`,
+                },
+              ]
+            : []),
         ],
       },
     ];
@@ -557,8 +580,161 @@ async function renderSettingsPage() {
           await renderSettingsPage();
         } else if (row.id === 'proxy') {
           await api('/settings/proxy', 'PUT', { proxyUrl: String(nextVal ?? '') });
+        } else if (row.id === 'registry_base_url') {
+          await api('/settings/registry', 'PUT', { registryBaseUrl: String(nextVal ?? '') });
         }
       },
+    });
+  } else if (activeSettingsTab === 'mcp') {
+    body.classList.remove('is-iframe');
+    const mcpUrl = `${window.location.origin}/mcp`;
+    const dtFmt = new Intl.DateTimeFormat(getLocaleState().locale, { dateStyle: 'medium', timeStyle: 'short' });
+    const buildMcpSnippet = (bearerToken: string) =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            omniweaver: {
+              url: mcpUrl,
+              headers: {
+                Authorization: `Bearer ${bearerToken}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+
+    const createdBanner = newlyCreatedMcpSecret
+      ? `
+        <div class="mcp-secret-banner">
+          <div class="mcp-secret-banner-head">
+            <strong class="mcp-secret-banner-title">${esc(t('shell.settings.mcpCreatedTitle'))}</strong>
+            <div class="mcp-endpoint-actions">
+              <button type="button" class="btn" id="copy-mcp-token">${esc(t('shell.settings.mcpCopyToken'))}</button>
+              <button type="button" class="btn primary" id="copy-mcp-json">${esc(t('shell.settings.mcpCopyConfig'))}</button>
+            </div>
+          </div>
+          <pre class="mcp-secret-pre">${esc(buildMcpSnippet(newlyCreatedMcpSecret.token))}</pre>
+        </div>
+      `
+      : '';
+
+    body.innerHTML = `
+      <div class="settings-builtin-wrap">
+        <div class="card">
+          <div class="card-title">${esc(t('shell.settings.mcpTitle'))}</div>
+          <p class="card-desc">${esc(t('shell.settings.mcpDesc'))}</p>
+          <div class="mcp-endpoint-bar">
+            <div class="mcp-endpoint-main">
+              <span class="mcp-endpoint-label">${esc(t('shell.settings.mcpEndpointLabel'))}</span>
+              <code class="mcp-endpoint-code">${esc(mcpUrl)}</code>
+              <span class="badge">Streamable HTTP</span>
+            </div>
+            <div class="mcp-endpoint-actions">
+              <button type="button" class="btn" id="copy-mcp-url">${esc(t('shell.settings.mcpCopyUrl'))}</button>
+              <button type="button" class="btn" id="copy-mcp-template">${esc(t('shell.settings.mcpCopyTemplate'))}</button>
+            </div>
+          </div>
+          <div class="form-row" style="flex-wrap:wrap;">
+            <input class="input" id="mcp-client-name" placeholder="${esc(t('shell.settings.mcpNamePlaceholder'))}" style="min-width:220px;flex:1;" />
+            <button type="button" class="btn primary" id="create-mcp-client">${esc(t('shell.settings.mcpCreateBtn'))}</button>
+          </div>
+          ${createdBanner}
+          <div class="settings-list-section">
+            <div class="settings-list-head">
+              <span class="settings-list-title">${esc(t('shell.settings.mcpClientsHeader', { n: mcpClients.items.length }))}</span>
+            </div>
+            ${
+              mcpClients.items.length
+                ? mcpClients.items
+                    .map(
+                      (c) => `
+                        <div class="settings-list-row">
+                          <div class="settings-list-main">
+                            <div class="settings-list-name-line">
+                              <span class="settings-list-name">${esc(c.name)}</span>
+                              ${c.tokenPrefix ? `<code class="settings-token-prefix">${esc(c.tokenPrefix)}</code>` : ''}
+                            </div>
+                            <div class="card-meta" style="margin-top:3px;">
+                              ${esc(t('shell.settings.mcpCreatedAt'))}: ${esc(dtFmt.format(new Date(c.createdAt)))} · ${esc(t('shell.settings.mcpLastUsed'))}: ${esc(c.lastUsedAt ? dtFmt.format(new Date(c.lastUsedAt)) : t('shell.settings.mcpNeverUsed'))}
+                            </div>
+                          </div>
+                          <button type="button" class="btn btn-danger-ghost" data-revoke-mcp="${esc(c.id)}" data-revoke-name="${esc(c.name)}">${esc(t('shell.settings.mcpRevoke'))}</button>
+                        </div>
+                      `,
+                    )
+                    .join('')
+                : `<p class="card-desc">${esc(t('shell.settings.mcpEmpty'))}</p>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('copy-mcp-url')!.onclick = async () => {
+      await navigator.clipboard.writeText(mcpUrl);
+      showToast(t('common.copied'));
+    };
+    document.getElementById('copy-mcp-template')!.onclick = async () => {
+      await navigator.clipboard.writeText(buildMcpSnippet('<YOUR_MCP_TOKEN>'));
+      showToast(t('common.copied'));
+    };
+
+    const submitCreateClient = async () => {
+      const nameInput = document.getElementById('mcp-client-name') as HTMLInputElement;
+      const name = nameInput.value.trim() || 'Claude / Cursor';
+      try {
+        const res = await api<{ client: { name: string }; token: string }>(
+          '/mcp-clients',
+          'POST',
+          { name },
+        );
+        newlyCreatedMcpSecret = { name: res.client.name, token: res.token };
+        await renderSettingsPage();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+    document.getElementById('create-mcp-client')!.onclick = submitCreateClient;
+    (document.getElementById('mcp-client-name') as HTMLInputElement).onkeydown = (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void submitCreateClient();
+      }
+    };
+
+    const copyTokenBtn = document.getElementById('copy-mcp-token');
+    if (copyTokenBtn && newlyCreatedMcpSecret) {
+      const secretToken = newlyCreatedMcpSecret.token;
+      copyTokenBtn.onclick = async () => {
+        await navigator.clipboard.writeText(secretToken);
+        showToast(t('common.copied'));
+      };
+    }
+    const copyJsonBtn = document.getElementById('copy-mcp-json');
+    if (copyJsonBtn && newlyCreatedMcpSecret) {
+      const snippet = buildMcpSnippet(newlyCreatedMcpSecret.token);
+      copyJsonBtn.onclick = async () => {
+        await navigator.clipboard.writeText(snippet);
+        showToast(t('common.copied'));
+      };
+    }
+
+    body.querySelectorAll<HTMLButtonElement>('[data-revoke-mcp]').forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.revokeMcp!;
+        const name = btn.dataset.revokeName || id;
+        if (!window.confirm(t('shell.settings.mcpRevokeConfirm', { name }))) return;
+        try {
+          await api(`/mcp-clients/${encodeURIComponent(id)}`, 'DELETE');
+          newlyCreatedMcpSecret = null;
+          showToast(t('shell.settings.mcpRevoked'));
+          await renderSettingsPage();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      };
     });
   } else if (activeSettingsTab === 'vault') {
     body.classList.remove('is-iframe');
@@ -568,27 +744,85 @@ async function renderSettingsPage() {
         <div class="card">
           <div class="card-title">${esc(t('shell.settings.vaultTitle'))}</div>
           <p class="card-desc">${esc(t('shell.settings.vaultDesc'))}</p>
-          <div class="form-row" style="flex-wrap:wrap;margin-top:4px;margin-bottom:4px;">
+          <div class="vault-notice">
+            ${esc(t('shell.settings.vaultBackupNotice'))}
+          </div>
+          <div class="form-row" style="flex-wrap:wrap;">
             <input class="input" id="secret-key" placeholder="${esc(t('shell.settings.vaultKeyPlaceholder'))}" style="min-width:200px;flex:1;" />
             <input class="input" id="secret-val" type="password" placeholder="${esc(t('shell.settings.vaultValPlaceholder'))}" style="min-width:220px;flex:1.4;" />
             <button type="button" class="btn primary" id="save-secret">${esc(t('shell.settings.vaultAdd'))}</button>
           </div>
-          <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:10px;">${
-            secrets.items.length
-              ? secrets.items
-                  .map(
-                    (s) =>
-                      `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed var(--border);gap:8px;flex-wrap:wrap;">` +
-                      `<span class="card-meta" style="color:var(--text);font-weight:500;">🔑 ${esc(s.key)}</span>` +
-                      `<span class="card-meta">${esc(t('shell.settings.vaultUpdated'))}: ${esc(dtFmt.format(new Date(s.updatedAt)))}</span>` +
-                      `</div>`,
-                  )
-                  .join('')
-              : `<p class="card-desc">${esc(t('shell.settings.vaultEmpty'))}</p>`
-          }</div>
+          <div class="settings-list-section">
+            <div class="settings-list-head">
+              <span class="settings-list-title">${esc(t('shell.settings.vaultCount', { n: secrets.items.length }))}</span>
+              ${
+                secrets.items.length > 0
+                  ? `<input class="input" id="vault-filter" value="${esc(vaultSearchQuery)}" placeholder="${esc(t('shell.settings.vaultSearchPlaceholder'))}" style="max-width:280px;padding:6px 10px;font-size:12.5px;" />`
+                  : ''
+              }
+            </div>
+            <div id="vault-list-rows"></div>
+          </div>
         </div>
       </div>
     `;
+
+    const renderVaultRows = () => {
+      const listEl = document.getElementById('vault-list-rows')!;
+      if (!secrets.items.length) {
+        listEl.innerHTML = `<p class="card-desc">${esc(t('shell.settings.vaultEmpty'))}</p>`;
+        return;
+      }
+      const needle = vaultSearchQuery.trim().toLowerCase();
+      const filtered = needle
+        ? secrets.items.filter((s) => s.key.toLowerCase().includes(needle))
+        : secrets.items;
+      if (!filtered.length) {
+        listEl.innerHTML = `<p class="card-desc">${esc(t('shell.settings.vaultNoMatch'))}</p>`;
+        return;
+      }
+      listEl.innerHTML = filtered
+        .map(
+          (s) => `
+            <div class="settings-list-row">
+              <div class="settings-list-main">
+                <div class="settings-list-name-line">
+                  <code class="settings-token-prefix" style="font-size:12.5px;color:var(--text);">${esc(s.key)}</code>
+                </div>
+                <div class="card-meta" style="margin-top:3px;">
+                  ${esc(t('shell.settings.vaultUpdated'))}: ${esc(dtFmt.format(new Date(s.updatedAt)))}
+                </div>
+              </div>
+              <button type="button" class="btn btn-danger-ghost" data-del-secret="${esc(s.key)}">${esc(t('common.delete'))}</button>
+            </div>
+          `,
+        )
+        .join('');
+
+      listEl.querySelectorAll<HTMLButtonElement>('[data-del-secret]').forEach((btn) => {
+        btn.onclick = async () => {
+          const key = btn.dataset.delSecret!;
+          if (!window.confirm(t('shell.settings.vaultDeleteConfirm', { key }))) return;
+          try {
+            await api(`/secrets/${encodeURIComponent(key)}`, 'DELETE');
+            showToast(t('shell.settings.vaultDeleted'));
+            await renderSettingsPage();
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err), true);
+          }
+        };
+      });
+    };
+
+    renderVaultRows();
+    const filterInput = document.getElementById('vault-filter') as HTMLInputElement | null;
+    if (filterInput) {
+      filterInput.oninput = () => {
+        vaultSearchQuery = filterInput.value;
+        renderVaultRows();
+      };
+    }
+
     document.getElementById('save-secret')!.onclick = async () => {
       const key = (document.getElementById('secret-key') as HTMLInputElement).value.trim();
       const value = (document.getElementById('secret-val') as HTMLInputElement).value;
@@ -712,8 +946,9 @@ async function navigate(
   if (route === 'apps') {
     mobileTitle.textContent = t('shell.nav.apps');
     const detailAppId = typeof params.detail === 'string' && params.detail ? params.detail : undefined;
+    const tabParam = params.tab === 'market' ? 'market' : 'installed';
     if (!options?.fromPopState) syncBrowserHistory('apps', {}, options?.replaceHistory);
-    return renderAppsPage(detailAppId);
+    return renderAppsPage(detailAppId, tabParam);
   }
   if (route === 'app-table') {
     const appId = typeof params.appId === 'string' ? params.appId : '';

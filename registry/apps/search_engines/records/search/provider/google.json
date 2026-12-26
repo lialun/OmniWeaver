@@ -1,0 +1,23 @@
+{
+  "recordId": "search:provider:google",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "google",
+  "row": {
+    "auto_heal": true,
+    "browser_provider": "chrome",
+    "code": {
+      "$file": "google.code.ts"
+    },
+    "config_json": {
+      "minIntervalMs": 1400
+    },
+    "enabled": true,
+    "has_secret": false,
+    "kind": "builtin",
+    "name": "Google Search",
+    "priority": 10,
+    "provider_id": "google",
+    "use_proxy": true
+  }
+}

@@ -1,0 +1,41 @@
+name: Update Registry Catalog Index
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'registry/system/**'
+      - 'registry/apps/**'
+      - 'scripts/registry-index.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: registry-index-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npm run registry:index
+
+      - name: Commit updated registry/index.json if changed
+        run: |
+          if [ -n "$(git status --porcelain registry/index.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add registry/index.json
+            git commit -m "chore(registry): refresh registry/index.json [skip ci]"
+            git push
+          fi

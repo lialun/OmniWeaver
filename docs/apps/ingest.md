@@ -89,9 +89,19 @@
 - **白名单语义清洗（`normalizeRichHtml`）**：剥离 `<script>`、`<style>`、原站脏 `class`、冲突内联 `style` 与事件属性，只保留语义标签；自动还原 `data-src` 懒加载图片并按源按日归档至本地 `sources/<sourceId>/<YYYY-MM-DD>/` 直接写回 `<img src="/files/apps/ingest/sources/...">`，同时生成保留段落换行的纯文本 `content_text`（供检索与 AI 读取）。`parseRssOrAtom` 同样经过该白名单清洗。
 - **原生 Markdown 规范化（`normalizeMarkdown`）**：针对 GitHub README、模型卡片、长文等原生 Markdown 源，自动将外链图片归档至 `sources/<sourceId>/<YYYY-MM-DD>/` 并替换为本地 `/files` 流式地址，直接存入 `content_text`（`content_html` 留空），由前端内置安全 Markdown 渲染器统一排版。
 
-## 两层展示体系与多分辨率适配
+## 极致单流渐进阅读工作台、两层展示体系与四档多分辨率适配
 
-右侧工作台提供 **「内容 / 运行记录 / 设置」** 三个 Tab（支持两步影响预览与反向依赖保护删除数据源）。其中「设置」采用 **Apple / Linear 风格分组卡片 + 即时自动保存 + 声明式逻辑契约**（适配器导出 `describe() => { capabilities, settingsSchema }` 驱动前端渲染与服务端 `settingsPatch` 白名单校验，浏览器引擎清单由 `browser.list_providers()` 动态提供）。为避免把特定平台样式硬编码进 `ingest`，内容展示体系采用两层结构：
+右侧工作台提供 **「内容 / 运行记录 / 设置」** 三个 Tab（支持两步影响预览与反向依赖保护删除数据源）。其中「内容」工作台采用**极致单流（Pure Single-Stream）**心智，内置**源内关键词全文搜索、增量加载分页、单卡局部刷新、非破坏性实时 SSE 到达提示条**（用户滚动阅读、展开正文或播放音视频时绝不强行重绘 DOM），并基于**浏览器真实排版像素高度（`scrollHeight`，零语种字速表依赖）**执行两态同源渐进展开：
+
+- **短内容直出（`<= 240px`）**：富文本、Markdown 或纯文本直接 100% 完整渲染，不出现冗余「展开全文」按钮；
+- **中长文原地同源展开（`> 240px`）**：默认柔和渐变限高预览，点击标题或「▾ 展开全文」在**同一个 DOM 容器**原地解除高度限制（零重复打印前文），并在卡片右下浮现跟随滚动的**悬浮胶囊「↑ 收起全文」**（收起时自动平滑定位回该卡片开头，长文不丢位置）；折叠徽章（`+N`）与 AI 要点列表均支持卡片内原地一键展开，右上角保留独立的「原站 ↗」外链按钮。
+- **四档全分辨率自适应（手机 / 折叠屏 / iPad / 桌面宽屏）**：
+  - **手机（`< 560px` 画布）**：主从钻取单屏流，水平可滚动 Tab 与单列段落双语对照；
+  - **折叠屏展开与 iPad 竖屏（`560px ~ 900px` 画布）**：阅读流独占 100% 宽度，左侧数据源列表自动收拢为顶部「☰ 数据源」滑出抽屉（消除双侧栏挤压），自动激活 `@container >= 620px` 段落级左右双语对照；
+  - **iPad 横屏与笔记本（`901px ~ 1320px` 画布）**：双栏布局并支持一键收起左侧数据源栏（`⇤`），随时释放宽屏阅读空间；
+  - **桌面显示器与 2K/4K 宽屏（`> 1320px` 画布）**：居中对齐流体版心（`max-width: 1480px`，记录表格自动全宽铺满）；宽卡片（`@container >= 860px`）自动启用**非对称编辑部双栏（左正文舒适行宽 + 右侧 Sticky 吸附式 AI 洞察要点与结构化属性栏）**，切换双语模式时全宽并排呈现段落级「译文 | 原文」双栏对照。
+
+「设置」采用 **Apple / Linear 风格分组卡片 + 即时自动保存 + 声明式逻辑契约**（适配器导出 `describe() => { capabilities, settingsSchema }` 驱动前端渲染与服务端 `settingsPatch` 白名单校验，浏览器引擎清单由 `browser.list_providers()` 动态提供）。为避免把特定平台样式硬编码进 `ingest`，内容展示体系采用两层结构：
 
 1. **Layer 1：标准化声明式积木（`extra_json.view`，覆盖 90% 源）**
    - 适配器/数据源按 `ItemViewSpec` 填充 6 种标准积木：`metrics`（指标徽章）、`reply`（引用上下文）、`tags`（标签）、`media`（视频/音频/画廊）、`sections`（有序折叠区块，支持 `text | markdown | html`）、`fields`（结构化属性表）；
@@ -149,6 +159,6 @@
 
 `ingest` 不直接查询或硬编码任何上游/下游业务应用，而是通过 **8 字段标准信封事件 `ingest.item.ready`**（携带 `record / origin: "ingest:source:<sourceId>"` 与完整条目 `data`）触发下游流水线，并开放 **3 个声明式 `blocks` 扩展点**让外部应用按需热插拔（卸载后自动消失、零报错）：
 
-- **`ingest.item_card`（阅读卡片增强与条目动作）**：`op_enrich` 贡献译文、AI 概要、领域分类/标签与外文条目单篇一键「🌐 翻译」动作；`op_cluster` 贡献跨源同事件折叠与「🔗 同事件共 N 篇报道」多源对比抽屉（携带声明式 `detailAction`）；
+- **`ingest.item_card`（零业务硬编码通用卡片与精读积木）**：宿主仅识别 5 类领域无关原语——`groupKey`（同页聚合去重键）、`badges`（优先级徽章，卡片态限露 5 枚并自动折叠 `+N`，精读栏全量展示）、`callouts`（高亮洞察框与 `bullets` 结构化要点，卡片态限露最高优 1 条防叠罗汉，精读栏全量展开）、`transforms`（多视图文本层与双语对照，如 `op_enrich` 贡献的译文）、`drawers`（按需懒加载折叠抽屉，如 `op_cluster` 贡献的「🔗 同事件共 N 篇报道」）与遵循全平台唯一 `OmniActionSpec` 的 `actions`（单卡局部刷新 `reload: 'item'`、`modal` 沙箱弹窗逃生舱或 `navigate` 跳转，卡片态超出预算自动收纳进 `⋯` 菜单）；
 - **`ingest.source_settings`（单源设置页语义插槽）**：`pipeline`（`slot: 'processing'`）贡献当前数据源独立的「内容智能处理」三态开关（`待自动判定 null / 开启 true / 关闭 false`，与系统设置中的全局总开关协同生效）、`repair`（`slot: 'reliability'`）贡献「AI 自动修复」状态与一键诊断、`agent`（`slot: 'assistant'`）贡献「AI 助手协助」入口，与宿主设置共享同一套即时自动保存与条件联动渲染器；
 - **`ingest.source_actions`（异常排查快捷动作）**：`agent` 向失败横幅与最新失败运行记录动态注入带上下文提示词的「✨ 请 AI 排查」按钮。

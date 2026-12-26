@@ -4,20 +4,51 @@ import {
   createHash,
   randomBytes,
 } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
-function keyFrom(secretKey: string | undefined, apiToken: string): Buffer {
-  if (secretKey) {
-    const hex = /^[a-f0-9]{64}$/i.test(secretKey)
-      ? Buffer.from(secretKey, 'hex')
-      : undefined;
-    const base64 = /^[A-Za-z0-9+/]{43}=?$/.test(secretKey)
-      ? Buffer.from(secretKey, 'base64')
-      : undefined;
-    if (hex?.length === 32) return hex;
-    if (base64?.length === 32) return base64;
-    throw new Error('SECRETS_KEY must be a 32-byte hex or base64 value');
+export function parseSecretKeyBuffer(secretKey: string): Buffer {
+  const trimmed = secretKey.trim();
+  const hex = /^[a-f0-9]{64}$/i.test(trimmed)
+    ? Buffer.from(trimmed, 'hex')
+    : undefined;
+  if (hex?.length === 32) return hex;
+  const base64 = /^[A-Za-z0-9+/]{43}=?$/.test(trimmed)
+    ? Buffer.from(trimmed, 'base64')
+    : undefined;
+  if (base64?.length === 32) return base64;
+  throw new Error('SECRETS_KEY must be a 32-byte hex or base64 value');
+}
+
+export async function resolveOrCreateSecretKey(options: {
+  secretKey?: string;
+  seedFromToken?: string;
+  keyFilePath?: string;
+}): Promise<string> {
+  if (options.secretKey?.trim()) {
+    parseSecretKeyBuffer(options.secretKey);
+    return options.secretKey.trim();
   }
-  return createHash('sha256').update(`omniweaver-secrets:${apiToken}`).digest();
+  const filePath = options.keyFilePath ?? join(process.cwd(), 'data', 'files', '.secret_key');
+  const existing = await readFile(filePath, 'utf8').catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return undefined;
+    throw err;
+  });
+  if (existing?.trim()) {
+    parseSecretKeyBuffer(existing);
+    return existing.trim();
+  }
+  const generated = options.seedFromToken?.trim()
+    ? createHash('sha256')
+        .update(`omniweaver-secrets:${options.seedFromToken.trim()}`)
+        .digest('hex')
+    : randomBytes(32).toString('hex');
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  await writeFile(tmpPath, `${generated}\n`, { mode: 0o600 });
+  await chmod(tmpPath, 0o600).catch(() => {});
+  await rename(tmpPath, filePath);
+  return generated;
 }
 
 function encrypt(key: Buffer, value: string): string {
@@ -61,11 +92,8 @@ export interface SecretBox {
   decrypt(value: string): string | undefined;
 }
 
-export function createSecretBox(options: {
-  apiToken: string;
-  secretKey?: string;
-}): SecretBox {
-  const key = keyFrom(options.secretKey, options.apiToken);
+export function createSecretBox(secretKey: string): SecretBox {
+  const key = parseSecretKeyBuffer(secretKey);
   return {
     encrypt: (value) => encrypt(key, value),
     decrypt: (value) => decrypt(key, value),

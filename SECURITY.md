@@ -8,7 +8,7 @@ Include the affected commit, deployment topology, impacted security boundary, ex
 
 ## Security Model & Operating Boundaries
 
-- **Administrative Gateways**: Access to the Web Workbench, `/mcp` (development MCP), and `/api/mcp` (business MCP) carries administrative authority gated by `API_TOKEN` (or scoped `mcp_clients` tokens). Keep instances bound to loopback (`127.0.0.1`) unless protected by a trusted network or authenticated reverse proxy.
+- **Administrative Gateways**: The unified `omniweaver` container binds to loopback (`127.0.0.1`) by default and protects Web Workbench routes with strict `Host` allowlists, `Origin` / `Sec-Fetch-Site` cross-site checks, and `X-OmniWeaver-UI` guards; `/mcp` (development MCP) and `/api/mcp` (business MCP) strictly require scoped `mcp_clients` Bearer tokens (`dev` vs `app`, or an optional headless `API_TOKEN`). Keep instances bound to loopback (`127.0.0.1`) unless protected by a trusted network or authenticated reverse proxy.
 - **Object-Capability & Single-Owner Isolation**:
   - Runtime app and record capabilities derive strictly from Principal ownership and statically verified virtual `import` edges (`public.platform_edges`), never self-declared permission lists.
   - `ctx.db` enforces single-owner table boundaries in `app_data` (`TABLE_NOT_OWNED` on cross-app SQL).

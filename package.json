@@ -1,7 +1,7 @@
 {
   "name": "omniweaver",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "license": "MIT",
   "type": "module",
   "workspaces": [
@@ -16,6 +16,7 @@
     "dev:server": "node scripts/dev-server.ts",
     "start": "npm run start --workspace @omniweaver/server",
     "db:schema": "node --env-file-if-exists=.env scripts/db-schema.ts",
+    "registry:index": "node scripts/registry-index.ts",
     "check": "tsc --noEmit && tsc --noEmit -p apps/web/tsconfig.json && node scripts/check-boundaries.mjs",
     "skills:sync": "node scripts/skills-sync.mjs",
     "prepare": "node scripts/skills-sync.mjs",

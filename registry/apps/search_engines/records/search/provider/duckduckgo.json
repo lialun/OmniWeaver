@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:duckduckgo",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "duckduckgo",
+  "row": {
+    "auto_heal": true,
+    "browser_provider": "chrome",
+    "code": {
+      "$file": "duckduckgo.code.ts"
+    },
+    "config_json": {},
+    "enabled": true,
+    "has_secret": false,
+    "kind": "builtin",
+    "name": "DuckDuckGo",
+    "priority": 40,
+    "provider_id": "duckduckgo",
+    "use_proxy": true
+  }
+}

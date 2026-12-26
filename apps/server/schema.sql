@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 CREATE TABLE IF NOT EXISTS mcp_clients (
   id uuid PRIMARY KEY,
   name text NOT NULL,
+  token_prefix text NOT NULL DEFAULT '',
   token_hash text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   last_used_at timestamptz,
@@ -43,6 +44,21 @@ INSERT INTO platform_apps (id, name, description, version, origin, protected, au
 VALUES
   ('workspace', '自定义应用', '存放您在平台中自行创建的业务能力、配置记录与数据表', '1.0.0', 'builtin', true, false)
 ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS platform_app_revisions (
+  app_id text NOT NULL REFERENCES platform_apps(id) ON DELETE CASCADE,
+  revision integer NOT NULL,
+  version text NOT NULL DEFAULT '1.0.0',
+  kind text NOT NULL DEFAULT 'snapshot' CHECK (kind IN ('package_base', 'pre_upgrade', 'snapshot')),
+  bundle jsonb NOT NULL,
+  actor text NOT NULL DEFAULT 'system',
+  summary text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (app_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_app_revisions_kind
+  ON platform_app_revisions (app_id, kind, revision DESC);
 
 CREATE TABLE IF NOT EXISTS platform_records (
   id text PRIMARY KEY,

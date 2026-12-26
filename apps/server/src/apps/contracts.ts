@@ -19,9 +19,16 @@ export const bcp47Schema = z
   .trim()
   .regex(BCP47_RE, 'Locale tag must follow BCP-47 format (e.g. en, zh-CN, ja, fr-FR).');
 
+export const PLATFORM_VERSION = '0.1.0';
+
 export const semverSchema = z
   .string()
   .regex(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/, 'Version must follow SemVer (e.g. 1.0.0).');
+
+export const githubLoginSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/, 'Invalid GitHub username.');
 
 export const appPathSchema = z
   .string()
@@ -107,10 +114,22 @@ export const extensionPointSchema = z
   })
   .strict();
 
+export const recordRefOnDeleteSchema = z.enum(['restrict', 'detach', 'set_null', 'cascade']);
+export type RecordRefOnDelete = z.output<typeof recordRefOnDeleteSchema>;
+
 export const recordRefFieldSchema = z
   .object({
     field: z.string().trim().min(1).max(120),
     target: z.string().regex(/^[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}$/, 'target 格式应为 "<应用ID>:<配置类型>"'),
+    onDelete: recordRefOnDeleteSchema.optional(),
+  })
+  .strict();
+
+export const recordInspectRouteSchema = z
+  .object({
+    route: z.string().trim().min(1).max(160),
+    keyParam: z.string().trim().min(1).max(64).optional(),
+    params: z.record(z.string().min(1), z.union([z.string(), z.number(), z.boolean()])).optional(),
   })
   .strict();
 
@@ -132,8 +151,10 @@ export const appRecordTypeSchema = z
     keyColumn: pgIdentifier,
     titleColumn: pgIdentifier.optional(),
     codeColumns: z.array(pgIdentifier).max(8).optional(),
+    redactColumns: z.array(pgIdentifier).max(16).optional(),
     refFields: z.array(recordRefFieldSchema).max(16).optional(),
     subscriptionColumn: pgIdentifier.optional(),
+    inspectRoute: recordInspectRouteSchema.optional(),
     childTables: z.array(recordChildTableSchema).max(8).optional(),
   })
   .strict();
@@ -203,6 +224,8 @@ export const appManifestSchema = z
     name: localizedTextSchema,
     version: semverSchema.default('1.0.0'),
     description: localizedLongTextSchema.default(''),
+    maintainers: z.array(githubLoginSchema).max(16).optional(),
+    minPlatformVersion: semverSchema.optional(),
     defaultLocale: bcp47Schema.optional(),
     locales: z.record(bcp47Schema, appPathSchema).optional(),
     entry: appPathSchema.optional(),
@@ -501,7 +524,9 @@ export interface AppContext {
       record: {
         id: string;
         hostApp: string;
+        hostAppTitle: string;
         recordType: string;
+        recordTypeTitle: string;
         tableName: string;
         recordKey: string;
         title: string;
@@ -509,11 +534,44 @@ export interface AppContext {
         createdAt: string;
         updatedAt: string;
       };
+      containedInApps: Array<{ appId: string; title: string }>;
+      references: Array<{
+        fromKind: 'app' | 'record';
+        fromId: string;
+        appId: string;
+        appTitle: string;
+        recordType?: string;
+        recordTypeTitle?: string;
+        recordKey?: string;
+        title: string;
+        via: string;
+        reasonKind: string;
+        resolution: 'detach' | 'set_null' | 'cascade' | 'restrict';
+        defaultChecked: boolean;
+        totalTargetsCount?: number;
+        field?: string;
+        lockedDownstreamCount?: number;
+        inspectNavigate: { route: string; params: Record<string, Json> } | null;
+      }>;
       blockers: Array<{ fromKind: string; fromId: string; toKind: string; toId: string; via: string }>;
       warningMessage: string;
       confirmToken: string | null;
     }>;
-    delete(type: string, key: string, options?: { confirmToken?: string; forceInternal?: boolean }): Promise<{ deleted: boolean; recordId: string }>;
+    delete(
+      type: string,
+      key: string,
+      options?: {
+        confirmToken?: string;
+        detachRecordIds?: string[];
+        cascadeDeleteRecordIds?: string[];
+        forceInternal?: boolean;
+      },
+    ): Promise<{
+      deleted: boolean;
+      recordId: string;
+      detachedRecordIds: string[];
+      cascadedRecordIds: string[];
+    }>;
     resolve<TApp extends string = string, TType extends string = string>(
       handle: RecordHandle<TApp, TType>,
     ): Promise<{ recordId: string; key: string; row: Record<string, Json>; children: Record<string, Array<Record<string, Json>>> }>;

@@ -4,14 +4,47 @@
 <meta charset="utf-8" />
 <style>
   :root {
+    color-scheme: light dark;
     --bg: #f8fafc;
     --surface: #ffffff;
+    --surface-2: #f1f5f9;
     --border: #e2e8f0;
     --text: #0f172a;
     --muted: #64748b;
+    --muted-weak: #94a3b8;
     --accent: #2563eb;
-    --ok: #16a34a;
+    --accent-solid: #2563eb;
+    --accent-solid-hover: #1d4ed8;
+    --ring: rgba(37, 99, 235, 0.16);
+    --ok: #15803d;
+    --ok-solid: #16a34a;
     --ok-soft: #dcfce7;
+    --ok-border: #86efac;
+    --danger: #b91c1c;
+    --danger-soft: #fee2e2;
+    --danger-border: #fecaca;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0e131d;
+      --surface: #151c28;
+      --surface-2: #1c2534;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f1f5f9;
+      --muted: #8b9bb0;
+      --muted-weak: #64748b;
+      --accent: #60a5fa;
+      --accent-solid: #2563eb;
+      --accent-solid-hover: #2f6de5;
+      --ring: rgba(96, 165, 250, 0.24);
+      --ok: #4ade80;
+      --ok-solid: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.15);
+      --ok-border: rgba(74, 222, 128, 0.32);
+      --danger: #f87171;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --danger-border: rgba(248, 113, 113, 0.36);
+    }
   }
   * { box-sizing: border-box; }
   body {
@@ -52,28 +85,28 @@
     border-radius: 999px;
     font-size: 11.5px;
     font-weight: 600;
-    background: #f1f5f9;
+    background: var(--surface-2);
     color: var(--muted);
     border: 1px solid var(--border);
     white-space: nowrap;
   }
   .ws-pill.online {
     background: var(--ok-soft);
-    color: #15803d;
-    border-color: #86efac;
+    color: var(--ok);
+    border-color: var(--ok-border);
   }
   .dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #94a3b8;
+    background: var(--muted-weak);
   }
-  .ws-pill.online .dot { background: var(--ok); }
+  .ws-pill.online .dot { background: var(--ok-solid); }
 
   .btn-open {
     width: 100%;
-    border: 1px solid var(--accent);
-    background: var(--accent);
+    border: 1px solid var(--accent-solid);
+    background: var(--accent-solid);
     color: #fff;
     border-radius: 9px;
     padding: 9px 14px;
@@ -84,9 +117,9 @@
     align-items: center;
     justify-content: center;
     gap: 5px;
-    transition: background 0.12s;
+    transition: background 0.12s, border-color 0.12s;
   }
-  .btn-open:hover { background: #1d4ed8; border-color: #1d4ed8; }
+  .btn-open:hover { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
 
   .toast {
     display: none;
@@ -96,8 +129,8 @@
     line-height: 1.45;
   }
   .toast.show { display: block; }
-  .toast.ok { background: var(--ok-soft); color: #15803d; border: 1px solid #86efac; }
-  .toast.err { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+  .toast.ok { background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-border); }
+  .toast.err { background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger-border); }
 
   .foot {
     padding: 10px 16px 12px;
@@ -131,13 +164,14 @@
     border: 1px solid var(--border);
     border-radius: 6px;
     font-size: 12px;
-    background: #fff;
+    background: var(--surface);
+    color: var(--text);
     outline: none;
   }
-  .origin-edit input:focus { border-color: var(--accent); }
+  .origin-edit input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--ring); }
   .btn-save {
     border: 1px solid var(--border);
-    background: #fff;
+    background: var(--surface);
     color: var(--text);
     border-radius: 6px;
     padding: 4px 10px;
@@ -146,7 +180,7 @@
     cursor: pointer;
     white-space: nowrap;
   }
-  .btn-save:hover { background: #f8fafc; }
+  .btn-save:hover { background: var(--surface-2); }
   .link-btn {
     border: 0;
     background: none;

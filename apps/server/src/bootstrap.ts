@@ -1,5 +1,8 @@
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { connectPostgres } from './persistence/postgres.ts';
-import { createSecretBox } from './persistence/secrets.ts';
+import { runMigrations } from './persistence/migrations.ts';
+import { createSecretBox, resolveOrCreateSecretKey } from './persistence/secrets.ts';
 import { createSettingsStore } from './persistence/settings.ts';
 import { createMcpStore } from './persistence/mcp-store.ts';
 import { createVault } from './persistence/vault.ts';
@@ -16,14 +19,24 @@ import { createApiServer } from './http/server.ts';
 
 export type BootstrapConfig = {
   databaseUrl: string;
-  apiToken: string;
+  apiToken?: string;
   secretsKey?: string;
+  secretKeyFilePath?: string;
   proxyUrl?: string;
   localEmbeddingUrl?: string;
+  publicBaseUrl?: string;
+  webAllowedHosts?: string;
+  webDistDir?: string;
   filesRoot?: string;
+  registryDir?: string;
+  seedSystemApps?: boolean;
   host: string;
   port: number;
 };
+
+const DEFAULT_WEB_DIST_DIR = fileURLToPath(
+  new URL('../../web/dist', import.meta.url),
+);
 
 export async function bootstrap(
   config: BootstrapConfig,
@@ -31,45 +44,37 @@ export async function bootstrap(
 ) {
   const db = openDatabase(config.databaseUrl, 8);
   try {
-    const schemaCheck = await db.query(
-      `SELECT to_regclass('public.app_settings') AS settings,
-              to_regclass('public.platform_apps') AS apps,
-              to_regclass('public.platform_records') AS records,
-              to_regclass('public.platform_edges') AS edges,
-              to_regclass('public.platform_secrets') AS secrets`,
-    );
-    const missing = Object.entries(schemaCheck.rows[0] ?? {})
-      .filter(([, v]) => !v)
-      .map(([k]) => k);
-    if (missing.length) {
-      throw new Error(
-        `DATABASE_SCHEMA_MISSING (${missing.join(', ')}); run npm run db:schema`,
-      );
-    }
+    await runMigrations(db);
 
-    const secretOpts = {
-      apiToken: config.apiToken,
+    const resolvedFilesRoot = resolve(
+      config.filesRoot ?? join(process.cwd(), 'data', 'files'),
+    );
+    const secretKey = await resolveOrCreateSecretKey({
       secretKey: config.secretsKey,
-    };
-    const box = createSecretBox(secretOpts);
-    const settings = createSettingsStore(db, secretOpts);
+      seedFromToken: config.apiToken,
+      keyFilePath:
+        config.secretKeyFilePath ?? join(resolvedFilesRoot, '.secret_key'),
+    });
+
+    const box = createSecretBox(secretKey);
+    const settings = createSettingsStore(db, secretKey);
     const vault = createVault(db, box);
     const mcpStore = createMcpStore(db);
     const eventBus = createEventBus();
     const dbService = createDbService(db);
 
-    const confirmTokens = new ConfirmationTokenStore();
+    const confirmTokens = new ConfirmationTokenStore(secretKey);
     const audit = createAuditService(db);
     const graph = createGraphService(db);
     const telemetry = createTelemetryService({
       secretValues: [
-        config.apiToken,
-        ...(config.secretsKey ? [config.secretsKey] : []),
+        secretKey,
+        ...(config.apiToken ? [config.apiToken] : []),
       ],
     });
     const files = createFileService({
-      rootDir: config.filesRoot,
-      signingSecret: config.secretsKey ?? config.apiToken,
+      rootDir: resolvedFilesRoot,
+      signingSecret: secretKey,
     });
 
     const records = createRecordService({
@@ -107,12 +112,21 @@ export async function bootstrap(
       telemetry,
       defaultProxyUrl: config.proxyUrl,
       localEmbeddingUrl: config.localEmbeddingUrl,
+      registryDir: config.registryDir,
     });
+
+    if (config.seedSystemApps !== false) {
+      await apps.bootstrapSystemRegistry(config.registryDir);
+    }
 
     await apps.syncTriggers();
 
     const server = createApiServer({
+      signingSecret: secretKey,
       apiToken: config.apiToken,
+      publicBaseUrl: config.publicBaseUrl,
+      webAllowedHosts: config.webAllowedHosts,
+      webDistDir: config.webDistDir ?? DEFAULT_WEB_DIST_DIR,
       apps,
       records,
       graph,
@@ -147,6 +161,7 @@ export async function bootstrap(
       audit,
       vault,
       settings,
+      mcpStore,
       telemetry,
       async close() {
         apps.close();

@@ -1,0 +1,699 @@
+{
+  "id": "discover",
+  "name": {
+    "en": "Source Discovery & Verification",
+    "zh-CN": "专题信源持续发现与核验"
+  },
+  "version": "1.1.0",
+  "description": {
+    "en": "Four-step primary-source discovery with live RSS probing, sandbox sampling, and quality scoring.",
+    "zh-CN": "四步一手信源发现、RSS 嗅探、沙箱真抓样硬门禁与质量评分。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "discover_missions",
+      "comment": "持续信源挖掘任务纯粹配置定义表（运行态游标独立存放于 discover_mission_states，可归属任意专题应用 app_id）",
+      "primaryKey": [
+        "mission_id"
+      ],
+      "columns": [
+        {
+          "name": "mission_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "挖掘任务唯一标识（snake_case）"
+        },
+        {
+          "name": "app_id",
+          "type": "text",
+          "nullable": false,
+          "default": "'workspace'",
+          "comment": "归属的专题或应用 ID（接入的新数据源可协同服务该专题）"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "挖掘任务名称"
+        },
+        {
+          "name": "objective",
+          "type": "text",
+          "nullable": false,
+          "comment": "挖掘目标、内容范围、一手性要求与偏好语言描述"
+        },
+        {
+          "name": "seed_queries_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "种子检索词或种子起始域名/页面列表 JSON 数组"
+        },
+        {
+          "name": "enabled",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "是否启用后台周期性自动挖掘"
+        },
+        {
+          "name": "interval_hours",
+          "type": "integer",
+          "nullable": false,
+          "default": "24",
+          "comment": "周期自动挖掘间隔（小时，默认 24 小时）"
+        },
+        {
+          "name": "min_score",
+          "type": "integer",
+          "nullable": false,
+          "default": "75",
+          "comment": "合格候选源最低相关性与质量评分阈值（0~100，默认 75）"
+        },
+        {
+          "name": "auto_approve",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "高分且通过沙箱实测的候选源是否自动创建并启用数据源（默认 false 进入待审卡片）"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "app_id"
+          ]
+        },
+        {
+          "columns": [
+            "enabled"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "discover_mission_states",
+      "comment": "信源挖掘任务运行态调度游标与累计统计表",
+      "primaryKey": [
+        "mission_id"
+      ],
+      "columns": [
+        {
+          "name": "mission_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联的挖掘任务 ID"
+        },
+        {
+          "name": "next_run_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "now()",
+          "comment": "下次计划执行时间"
+        },
+        {
+          "name": "last_run_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "最近一次执行时间"
+        },
+        {
+          "name": "last_status",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近一次执行状态：succeeded 或 failed"
+        },
+        {
+          "name": "last_summary",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近一次挖掘结果摘要"
+        },
+        {
+          "name": "total_verified",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "累计通过沙箱实测核验的合格候选源数"
+        },
+        {
+          "name": "total_integrated",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "累计正式接入平台的数据源数"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "next_run_at"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "discover_candidates",
+      "comment": "经协议嗅探与沙箱真抓样验证的候选数据源及反馈黑名单表",
+      "primaryKey": [
+        "candidate_id"
+      ],
+      "columns": [
+        {
+          "name": "candidate_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "候选信源唯一标识"
+        },
+        {
+          "name": "mission_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "关联的持续挖掘任务 ID（即时对话挖掘可为空）"
+        },
+        {
+          "name": "app_id",
+          "type": "text",
+          "nullable": false,
+          "default": "'workspace'",
+          "comment": "目标归属应用或专题 ID"
+        },
+        {
+          "name": "domain",
+          "type": "text",
+          "nullable": false,
+          "comment": "规范化主域名（用于跨轮次去重与拉黑排除）"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "候选数据源推荐名称"
+        },
+        {
+          "name": "entry_url",
+          "type": "text",
+          "nullable": false,
+          "comment": "原始站点主页或栏目入口 URL"
+        },
+        {
+          "name": "target_url",
+          "type": "text",
+          "nullable": false,
+          "comment": "实际用于采集的 RSS/Atom 地址或列表页 URL"
+        },
+        {
+          "name": "recommended_type",
+          "type": "text",
+          "nullable": false,
+          "default": "'rss'",
+          "comment": "推荐采集源类型：rss、web 或 api"
+        },
+        {
+          "name": "recommended_adapter_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "推荐绑定的现有采集协议适配器 ID（如 rss_articles、web_articles）"
+        },
+        {
+          "name": "use_proxy",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "实测确认的最佳代理开关状态"
+        },
+        {
+          "name": "browser_provider",
+          "type": "text",
+          "nullable": true,
+          "comment": "实测需要的浏览器引擎（纯 HTTP 时为空）"
+        },
+        {
+          "name": "lead_origin",
+          "type": "text",
+          "nullable": false,
+          "default": "'public_search'",
+          "comment": "线索发现途径：corpus_outbound、public_search、custom_search、seed_url 或 ai_directory"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "default": "'verified'",
+          "comment": "候选状态：verified（待审合格）、integrated（已接入）、rejected（已排除）或 failed_probe（试跑淘汰）"
+        },
+        {
+          "name": "score",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "一手性与专题目标匹配度评分（0~100）"
+        },
+        {
+          "name": "reason",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "推荐理由或淘汰/拒绝原因（反馈会用于指导后续挖掘）"
+        },
+        {
+          "name": "samples_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "ingest.preview_candidate 实测抓回的真实样本列表"
+        },
+        {
+          "name": "integrated_source_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "接入后对应的 ingest_sources.source_id"
+        },
+        {
+          "name": "conversation_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "关联的 AI 助手「信源发现」频道会话 ID"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "domain"
+          ]
+        },
+        {
+          "columns": [
+            "mission_id",
+            "status",
+            "score"
+          ]
+        },
+        {
+          "columns": [
+            "status",
+            "created_at"
+          ]
+        }
+      ]
+    }
+  ],
+  "recordTypes": [
+    {
+      "type": "mission",
+      "title": {
+        "en": "Discovery Mission",
+        "zh-CN": "持续信源挖掘任务"
+      },
+      "table": "discover_missions",
+      "keyColumn": "mission_id",
+      "titleColumn": "name",
+      "inspectRoute": {
+        "route": "app:discover:workbench",
+        "keyParam": "missionId"
+      }
+    }
+  ],
+  "contributes": {
+    "extensions": [
+      {
+        "id": "channel",
+        "point": "agent.channel",
+        "order": 30,
+        "action": "channel_meta"
+      },
+      {
+        "id": "tool_ui",
+        "point": "agent.tool_ui",
+        "order": 30,
+        "action": "render_tool_ui"
+      },
+      {
+        "id": "ai_consumer",
+        "point": "agent.ai_consumer",
+        "order": 50,
+        "action": "ai_consumer_meta"
+      }
+    ],
+    "sidebar": [
+      {
+        "id": "workbench",
+        "title": {
+          "zh": "信源发现",
+          "en": "Source Discovery"
+        },
+        "icon": "🔭",
+        "group": "workbench",
+        "order": 15,
+        "entry": "ui/index.html"
+      }
+    ]
+  },
+  "triggers": {
+    "cron": [
+      {
+        "id": "mission_scheduler",
+        "intervalSeconds": 900,
+        "entry": "scheduler.ts"
+      }
+    ],
+    "events": [
+      {
+        "id": "on_record_deleted",
+        "entry": "on_record_deleted.ts",
+        "filter": {
+          "type": "discover.record_deleted"
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "explore",
+      "title": "按目标即时挖掘并实测核验新数据源",
+      "description": "Run the 4-step primary-source discovery pipeline (seed search, RSS/Atom probing, sandbox sampling via ingest.preview_candidate, and quality scoring) and post a report to the Discovery channel.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "objective": {
+            "type": "string",
+            "description": "Discovery target description (domain, publisher types, exclusions)."
+          },
+          "seedQueries": {
+            "type": "array",
+            "description": "Optional extra search keywords or seed URLs.",
+            "items": {
+              "type": "string",
+              "description": "Search keyword or seed URL."
+            }
+          },
+          "appId": {
+            "type": "string",
+            "description": "Optional owning topic app ID (default workspace)."
+          },
+          "missionId": {
+            "type": "string",
+            "description": "Optional linked recurring mission ID."
+          },
+          "maxCandidates": {
+            "type": "integer",
+            "default": 5,
+            "description": "Max candidate sites to probe in this run (1–10, default 5)."
+          },
+          "autoApprove": {
+            "type": "boolean",
+            "description": "Optional: auto-onboard high-scoring verified sources (default false)."
+          }
+        },
+        "required": [
+          "objective"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "missions_save",
+      "title": "创建或更新专题持续信源挖掘任务",
+      "description": "Create or update a recurring autonomous discovery mission record.",
+      "public": true,
+      "requiresSkills": [
+        "discover/discovery-authoring"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "missionId": {
+            "type": "string",
+            "description": "Unique snake_case mission ID."
+          },
+          "appId": {
+            "type": "string",
+            "description": "Optional owning topic app ID (default workspace)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Mission display name."
+          },
+          "objective": {
+            "type": "string",
+            "description": "Discovery target, primary-source criteria, and exclusions."
+          },
+          "seedQueries": {
+            "type": "array",
+            "description": "Optional seed keywords or URLs.",
+            "items": {
+              "type": "string",
+              "description": "Search keyword or seed URL."
+            }
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable scheduled discovery (default true)."
+          },
+          "intervalHours": {
+            "type": "integer",
+            "default": 24,
+            "description": "Run interval in hours (1–720, default 24)."
+          },
+          "minScore": {
+            "type": "integer",
+            "default": 75,
+            "description": "Minimum score threshold for qualified candidates (0–100, default 75)."
+          },
+          "autoApprove": {
+            "type": "boolean",
+            "description": "Auto-onboard qualified candidates (default false)."
+          }
+        },
+        "required": [
+          "missionId",
+          "name",
+          "objective"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "missions_list",
+      "title": "列出所有持续信源挖掘任务",
+      "description": "List configured discovery missions with last-run status and cumulative candidate stats.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "description": "Optional owning topic app ID filter."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "run_mission",
+      "title": "立即执行一次指定的持续信源挖掘任务",
+      "description": "Immediately execute one saved discovery mission and update its candidate list.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "missionId": {
+            "type": "string",
+            "description": "Mission ID to execute."
+          },
+          "maxCandidates": {
+            "type": "integer",
+            "default": 5,
+            "description": "Max candidates to verify in this run (1–10, default 5)."
+          }
+        },
+        "required": [
+          "missionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "missions_delete",
+      "title": "删除持续信源挖掘任务",
+      "description": "Delete a discovery mission config record (already-onboarded data sources remain intact).",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "missionId": {
+            "type": "string",
+            "description": "Mission ID to delete."
+          }
+        },
+        "required": [
+          "missionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "candidates_list",
+      "title": "查询已发现的候选信源列表",
+      "description": "List discovered source candidates filtered by status (verified, integrated, rejected), mission, or app.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "missionId": {
+            "type": "string",
+            "description": "Optional mission ID filter."
+          },
+          "appId": {
+            "type": "string",
+            "description": "Optional app ID filter."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "integrated",
+              "rejected",
+              "failed_probe"
+            ],
+            "description": "Optional status filter (default verified)."
+          },
+          "limit": {
+            "type": "integer",
+            "default": 20,
+            "description": "Max items to return (default 20)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "accept_candidate",
+      "title": "一键将合格候选信源正式接入平台采集并触发首采",
+      "description": "Onboard a sandbox-verified candidate into ingest_sources and trigger its initial live collection.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidateId": {
+            "type": "string",
+            "description": "Candidate ID to onboard."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable scheduled polling immediately (default true)."
+          }
+        },
+        "required": [
+          "candidateId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reject_candidate",
+      "title": "排除不合适的候选信源并记录反馈原因",
+      "description": "Mark a candidate rejected so its domain is permanently skipped in future runs.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidateId": {
+            "type": "string",
+            "description": "Candidate ID to reject."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional exclusion reason fed into future scoring context."
+          }
+        },
+        "required": [
+          "candidateId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "channel_meta",
+      "title": "向 AI 助手注册「信源发现」会话频道",
+      "description": "供 agent.channel 扩展点调用的频道元数据接口。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "render_tool_ui",
+      "title": "渲染信源挖掘流程时间轴与候选源一键接入卡片",
+      "description": "供 agent.tool_ui 扩展点调用的确定性卡片映射接口。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "actionId": {
+            "type": "string",
+            "description": "调用的方法 ID"
+          },
+          "input": {
+            "type": "object",
+            "description": "调用入参"
+          },
+          "output": {
+            "type": "object",
+            "description": "方法纯语义返回值"
+          },
+          "lang": {
+            "type": "string",
+            "description": "界面语言"
+          }
+        },
+        "required": [
+          "actionId",
+          "output"
+        ]
+      }
+    },
+    {
+      "name": "ai_consumer_meta",
+      "title": "声明信源发现的 AI 模型消费槽位",
+      "description": "向 AI 模型管理页声明 discover 的默认模型档位（fast）与用途说明。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "skills": [
+    {
+      "id": "discovery-authoring",
+      "title": "Source Discovery & Mission Authoring Guide",
+      "whenToUse": "Read before creating/updating discovery missions (discover.missions_save) or calling discover.explore.",
+      "file": "skills/discovery-authoring.md"
+    }
+  ],
+  "extensionPoints": [
+    {
+      "id": "toolbar_controls",
+      "title": "信源发现顶栏扩展控件",
+      "description": "允许基础能力提供者（如 agent 等）向信源发现工作台顶部操作栏注入标准声明式控件（select / badge / action）。",
+      "kind": "blocks"
+    }
+  ],
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

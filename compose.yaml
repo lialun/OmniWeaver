@@ -1,4 +1,4 @@
-# Single-host non-privileged deployment.
+# Standalone zero-script single-host deployment (`docker compose up -d`).
 x-logging: &logging
   driver: json-file
   options:
@@ -12,13 +12,12 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: omniweaver
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate .env with sh scripts/deploy-init.sh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omniweaver}
       POSTGRES_DB: omniweaver
     ports:
       - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
-      - ./apps/server/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U omniweaver -d omniweaver']
       interval: 5s
@@ -26,14 +25,41 @@ services:
       retries: 10
 
   embedding:
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959
+    image: ${EMBEDDING_IMAGE:-ghcr.io/ggml-org/llama.cpp:server@sha256:df64ba4823d816624f4e14e6e79da6d1f876925905a7a4fb72a1ec868d5b5959}
     logging: *logging
     restart: unless-stopped
     cpus: 1.0
     mem_limit: 1280m
     memswap_limit: 1280m
     volumes:
-      - ./data/embedding:/models:ro
+      - ./data/embedding:/models
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        MODEL=/models/Qwen3-Embedding-0.6B-Q8_0.gguf
+        SHA256=06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439
+        if [ ! -s "$$MODEL" ]; then
+          for url in ${EMBEDDING_MODEL_URL:-} \
+            "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf" \
+            "https://modelscope.cn/api/v1/models/Qwen/Qwen3-Embedding-0.6B-GGUF/repo?Revision=master&FilePath=Qwen3-Embedding-0.6B-Q8_0.gguf" \
+            "https://hf-mirror.com/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf"; do
+            [ -n "$$url" ] || continue
+            [ "$$(wc -c < "$$MODEL.part" 2>/dev/null || echo 0)" -lt 639150592 ] || rm -f "$$MODEL.part"
+            echo "[embedding] Downloading Qwen3-Embedding-0.6B from $$url ..."
+            if curl -fL -C - --connect-timeout 4 --speed-time 12 --speed-limit 102400 "$$url" -o "$$MODEL.part"; then
+              if printf '%s  %s\n' "$$SHA256" "$$MODEL.part" | sha256sum -c -; then
+                mv "$$MODEL.part" "$$MODEL"
+                break
+              fi
+              echo "[embedding] SHA-256 verification failed for $$url; discarding corrupt file." >&2
+              rm -f "$$MODEL.part"
+            fi
+          done
+        fi
+        [ -s "$$MODEL" ] || { echo "[embedding] Unable to download model from any mirror." >&2; exit 1; }
+        exec /app/llama-server "$$@"
+      - --
     command:
       - --host
       - 0.0.0.0
@@ -76,50 +102,40 @@ services:
       interval: 10s
       timeout: 4s
       retries: 10
-      start_period: 20s
+      start_period: 180s
 
-  server:
+  omniweaver:
+    image: ${OMNIWEAVER_IMAGE:-ghcr.io/lialun/omniweaver:latest}
     build:
       context: .
       args:
         NODE_IMAGE: ${NODE_IMAGE:-node:24.19.0-bookworm-slim}
-        INSTALL_CHROME: ${INSTALL_CHROME:-false}
+        INSTALL_CHROME: ${INSTALL_CHROME:-true}
     logging: *logging
     restart: unless-stopped
     init: true
     environment:
-      DATABASE_URL: postgresql://omniweaver:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/omniweaver
-      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
+      TZ: ${TZ:-UTC}
+      DATABASE_URL: postgresql://omniweaver:${POSTGRES_PASSWORD:-omniweaver}@db:5432/omniweaver
+      API_TOKEN: ${API_TOKEN:-}
       SECRETS_KEY: ${SECRETS_KEY:-}
       PROXY_URL: ${PROXY_URL:-}
       LOCAL_EMBEDDING_URL: ${LOCAL_EMBEDDING_URL:-http://embedding:8080}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      WEB_ALLOWED_HOSTS: ${WEB_ALLOWED_HOSTS:-}
+      REGISTRY_BASE_URL: ${REGISTRY_BASE_URL:-}
+      LOW_MEMORY_MODE: ${LOW_MEMORY_MODE:-}
       HOST: 0.0.0.0
-      PORT: 3000
+      PORT: 8080
     ports:
-      - '127.0.0.1:${API_PORT:-3000}:3000'
+      - '${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080'
     volumes:
       - ./data/files:/app/data/files
     healthcheck:
-      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 6
     depends_on:
       db:
-        condition: service_healthy
-
-  web:
-    build:
-      context: .
-      dockerfile: apps/web/Dockerfile
-    logging: *logging
-    restart: unless-stopped
-    environment:
-      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
-      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
-      WEB_ALLOWED_HOSTS: ${WEB_ALLOWED_HOSTS:-}
-    ports:
-      - '${WEB_BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-8080}:80'
-    depends_on:
-      server:
         condition: service_healthy

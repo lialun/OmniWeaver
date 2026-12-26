@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:brave",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "brave",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "brave.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "Brave Search API",
+    "priority": 110,
+    "provider_id": "brave",
+    "use_proxy": false
+  }
+}

@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root {
+    --bg: var(--omni-bg, #f8fafc); --surface: var(--omni-surface, #ffffff); --surface-2: var(--omni-surface-2, #f1f5f9); --surface-3: var(--omni-surface-3, #e2e8f0);
+    --border: var(--omni-border, #e2e8f0); --border-strong: var(--omni-border-strong, #cbd5e1);
+    --text: var(--omni-text, #0f172a); --text-2: var(--omni-text-2, #334155); --text-3: var(--omni-text-3, #475569); --muted: var(--omni-muted, #64748b); --muted-weak: var(--omni-muted-weak, #94a3b8);
+    --on-solid: var(--omni-on-solid, #ffffff); --ring: var(--omni-ring, rgba(37, 99, 235, 0.16));
+    --accent: var(--omni-accent, #2563eb); --accent-solid: var(--omni-accent-solid, #2563eb); --accent-solid-hover: var(--omni-accent-solid-hover, #1d4ed8);
+    --accent-soft: var(--omni-accent-soft, #eff6ff); --accent-border: var(--omni-accent-border, #bfdbfe);
+    --ok: var(--omni-ok, #15803d); --ok-solid: var(--omni-ok-solid, #16a34a); --ok-soft: var(--omni-ok-soft, #dcfce7); --ok-border: var(--omni-ok-border, #86efac);
+    --warn: var(--omni-warn, #b45309); --warn-solid: var(--omni-warn-solid, #b45309); --warn-soft: var(--omni-warn-soft, #fef3c7); --warn-border: var(--omni-warn-border, #fcd34d);
+    --danger: var(--omni-danger, #b91c1c); --danger-solid: var(--omni-danger-solid, #dc2626); --danger-soft: var(--omni-danger-soft, #fee2e2); --danger-border: var(--omni-danger-border, #fecaca);
+    --brand-tip: var(--omni-chart-2, #0d9488);
+    --shadow-sm: var(--omni-shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.05));
+    --guide-bg: linear-gradient(135deg, rgba(20, 184, 166, 0.08) 0%, var(--accent-soft) 100%);
+    --guide-border: rgba(20, 184, 166, 0.32);
+  }
+  :root[data-theme="dark"] {
+    --guide-bg: linear-gradient(135deg, rgba(45, 212, 191, 0.12) 0%, var(--accent-soft) 100%);
+    --guide-border: rgba(45, 212, 191, 0.32);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--omni-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    background: var(--bg);
+    color: var(--text);
+    padding: 0;
+    min-height: 100dvh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: var(--omni-page-max, 1080px); margin: 0 auto; width: 100%; padding: 22px 28px 44px; }
+
+  .top-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  h1 { margin: 0; font-size: 16px; font-weight: 650; }
+  .sub { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+
+  .ext-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 550;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .ext-pill.ready { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok); }
+  .ext-pill.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+
+  .ext-guide-card {
+    display: none;
+    background: var(--guide-bg);
+    border: 1px solid var(--guide-border);
+    border-radius: 13px;
+    padding: 15px 18px;
+    margin-bottom: 18px;
+    gap: 14px;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .ext-guide-card.open { display: flex; }
+
+  .toast-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .toast-bar.show { display: flex; }
+
+  .sec-title {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+    margin: 22px 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sec-count {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--surface-3);
+    color: var(--text-3);
+    font-weight: 600;
+  }
+
+  .connected-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .site-group {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    overflow: hidden;
+    box-shadow: var(--shadow-sm);
+    transition: box-shadow 0.2s, border-color 0.2s;
+  }
+  .site-group.focused {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .site-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .site-group-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .site-name { font-size: 14.5px; font-weight: 650; color: var(--text); }
+  .policy-hint { font-size: 12px; color: var(--muted); }
+
+  .conn-rows { display: flex; flex-direction: column; }
+  .conn-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .conn-row:last-child { border-bottom: none; }
+
+  .conn-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 200px;
+    flex: 1;
+  }
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    margin-top: 5px;
+    flex-shrink: 0;
+    background: var(--muted-weak);
+  }
+  .status-dot.valid { background: var(--ok-solid); }
+  .status-dot.warn { background: var(--warn-solid); box-shadow: 0 0 0 3px var(--warn-soft); }
+
+  .conn-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .conn-ident-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .conn-ident { font-size: 14px; font-weight: 600; color: var(--text); }
+  .conn-remark { font-size: 12px; color: var(--muted); }
+  .conn-sub { font-size: 12px; color: var(--muted); line-height: 1.45; word-break: break-word; }
+  .conn-sub.err { color: var(--warn); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--surface-2);
+    color: var(--text-3);
+  }
+  .badge-valid { background: var(--ok-soft); color: var(--ok); }
+  .badge-warn { background: var(--warn-soft); color: var(--warn); }
+
+  .conn-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .avail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 10px;
+  }
+  .avail-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .avail-card:hover { border-color: var(--border-strong); }
+  .avail-card.focused {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .avail-info { min-width: 0; flex: 1; }
+  .avail-name { font-size: 14px; font-weight: 650; color: var(--text); }
+  .avail-desc {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 3px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.45;
+  }
+
+  .btn {
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--text);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+  .btn-primary { background: var(--accent-solid); color: var(--on-solid); border-color: var(--accent-solid); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+  .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+  .btn-warn:hover:not(:disabled) { filter: brightness(0.96); }
+  .btn-ghost-danger { color: var(--muted); border-color: transparent; background: transparent; }
+  .btn-ghost-danger:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border); }
+  .btn-danger-solid { background: var(--danger-solid); color: var(--on-solid); border-color: var(--danger-solid); }
+  .btn-danger-solid:hover:not(:disabled) { filter: brightness(0.94); }
+
+  .empty-box {
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: 12px;
+    padding: 28px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  @media (max-width: 767px) {
+    .wrap { padding: 14px 12px 36px; }
+    .site-group-head, .conn-row { padding: 11px 13px; }
+    .conn-actions { width: 100%; justify-content: flex-end; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top-head">
+    <div>
+      <h1 data-i18n="s.title"></h1>
+      <p class="sub" data-i18n="s.sub"></p>
+    </div>
+    <a class="ext-pill" id="ext-top-badge" href="/hooks/accounts/assistant_zip" download="omniweaver-assistant.zip" data-i18n="s.dlExt"></a>
+  </div>
+
+  <div class="ext-guide-card" id="ext-guide-card"></div>
+
+  <div class="toast-bar" id="toast-bar">
+    <span id="toast-text"></span>
+    <button type="button" class="btn btn-sm" id="toast-close" data-i18n="s.gotIt"></button>
+  </div>
+
+  <div id="page-content">
+    <div class="empty-box" data-i18n="s.loading"></div>
+  </div>
+</div>
+
+<script>
+const i18n = (window.omni && window.omni.i18n) || {
+  locale: 'en',
+  t: (k, p) => {
+    const b = window.__OMNI_APP_LOCALES__ || {};
+    let s = (b.en && b.en[k]) || k;
+    if (p) for (const [pk, pv] of Object.entries(p)) s = s.replaceAll('{' + pk + '}', String(pv ?? ''));
+    return s;
+  },
+  applyDom: () => {},
+  onChange: () => () => {},
+};
+const t = (k, p) => i18n.t(k, p);
+function activeLocale() { return i18n.locale || 'en'; }
+function applyStaticI18n() {
+  document.documentElement.lang = activeLocale();
+  if (typeof i18n.applyDom === 'function') i18n.applyDom(document);
+  document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.getAttribute('data-i18n')); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => { el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder'))); });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.setAttribute('title', t(el.getAttribute('data-i18n-title'))); });
+}
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let sites = [];
+let conns = [];
+const LATEST_EXT_VER = '1.2.1';
+let extInstalled = false;
+let extVersion = '';
+
+function getExtUrl() {
+  return /\bEdg\//.test(navigator.userAgent || '') ? 'edge://extensions' : 'chrome://extensions';
+}
+
+async function copyExtUrl() {
+  const url = getExtUrl();
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(url);
+      return url;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = url;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  return url;
+}
+
+function toggleExtGuideCard(forceOpen) {
+  const card = $('ext-guide-card');
+  if (!card) return;
+  const shouldOpen = forceOpen !== undefined ? forceOpen : !card.classList.contains('open');
+  if (!shouldOpen) {
+    card.classList.remove('open');
+    return;
+  }
+  const extUrl = getExtUrl();
+  const isUpgrade = extInstalled && extVersion && extVersion !== LATEST_EXT_VER;
+  card.classList.add('open');
+  card.innerHTML =
+    '<div style="display:flex;gap:12px;align-items:flex-start;flex:1;min-width:260px;">' +
+      '<svg width="36" height="36" viewBox="0 0 40 40" style="flex-shrink:0;margin-top:2px;border-radius:10px;"><rect width="40" height="40" rx="12" fill="#14b8a6"/><path d="m10 13 10 17 10-17M10 23l10-13 10 13" fill="none" stroke="#102c32" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/></svg>' +
+      '<div style="font-size:12.5px;line-height:1.65;color:var(--text-2);">' +
+        '<div style="font-size:14px;font-weight:650;color:var(--text);margin-bottom:3px;">' +
+          (isUpgrade
+            ? (t('s.upgradeTitle', { ver: LATEST_EXT_VER, cur: extVersion }))
+            : (t('s.installTitle', { ver: LATEST_EXT_VER }))) +
+        '</div>' +
+        (isUpgrade
+          ? (t('auto_ui_settings_html_0') +
+             t('auto_ui_settings_html_1') + esc(extUrl) + t('auto_ui_settings_html_2') + LATEST_EXT_VER + '；<br/>' +
+             t('auto_ui_settings_html_3') + esc(extUrl) + t('auto_ui_settings_html_4'))
+          : (t('auto_ui_settings_html_5') + esc(extUrl) + '</code>）；<br/>' +
+             t('auto_ui_settings_html_6') + esc(extUrl) + t('auto_ui_settings_html_7') +
+             t('auto_ui_settings_html_8'))) +
+        '<div id="ext-guide-tip" style="color:var(--brand-tip);font-weight:600;margin-top:4px;"></div>' +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+      t('auto_ui_settings_html_9') +
+      t('auto_ui_settings_html_10') + esc(extUrl) + '</button>' +
+      '<button type="button" class="btn btn-sm" id="guide-close">' + esc(t('s.collapse')) + '</button>' +
+    '</div>';
+
+  $('guide-dl-zip').addEventListener('click', () => {
+    void copyExtUrl().then((u) => {
+      $('ext-guide-tip').textContent = t('s.dlCopyTip', { url: u });
+    });
+  });
+  $('guide-copy-url').onclick = async () => {
+    const u = await copyExtUrl();
+    $('ext-guide-tip').textContent = t('s.copyTip', { url: u });
+  };
+  $('guide-close').onclick = () => card.classList.remove('open');
+}
+let confirmingDeleteId = null;
+let confirmTimer = null;
+let initialFocusSite = (window.__OMNI_NAV_PARAMS__ && typeof window.__OMNI_NAV_PARAMS__.siteKey === 'string')
+  ? window.__OMNI_NAV_PARAMS__.siteKey
+  : '';
+
+function showToast(msg) {
+  if (!msg) return;
+  $('toast-text').textContent = msg;
+  $('toast-bar').classList.add('show');
+}
+$('toast-close').onclick = () => $('toast-bar').classList.remove('show');
+
+function updateExtBadgeUi() {
+  const badge = $('ext-top-badge');
+  if (!badge) return;
+  badge.removeAttribute('download');
+  badge.style.cursor = 'pointer';
+  if (extInstalled && extVersion === LATEST_EXT_VER) {
+    badge.style.background = '';
+    badge.style.borderColor = '';
+    badge.style.color = '';
+    badge.className = 'ext-pill ready';
+    badge.textContent = t('s.extActive');
+    badge.onclick = (e) => { e.preventDefault(); toggleExtGuideCard(); };
+    $('ext-guide-card')?.classList.remove('open');
+  } else if (extInstalled) {
+    badge.className = 'ext-pill warn';
+    badge.style.background = '';
+    badge.style.borderColor = '';
+    badge.style.color = '';
+    badge.textContent = t('s.extUpdate');
+    badge.onclick = (e) => { e.preventDefault(); toggleExtGuideCard(); };
+  } else {
+    badge.className = 'ext-pill';
+    badge.style.background = '';
+    badge.style.borderColor = '';
+    badge.style.color = '';
+    badge.textContent = t('s.extInstall');
+    badge.onclick = (e) => { e.preventDefault(); toggleExtGuideCard(); };
+  }
+}
+
+async function detectExtension(timeoutMs) {
+  try {
+    if (window.omni && window.omni.extension) {
+      const r = await window.omni.extension.ping(timeoutMs || 1800);
+      extInstalled = Boolean(r && r.installed);
+      extVersion = (r && r.version) || '';
+    }
+  } catch {
+    extInstalled = false;
+  }
+  updateExtBadgeUi();
+}
+
+if (window.omni && window.omni.extension && typeof window.omni.extension.onReady === 'function') {
+  window.omni.extension.onReady((ev) => {
+    extInstalled = true;
+    if (ev && ev.version) extVersion = ev.version;
+    updateExtBadgeUi();
+  });
+}
+
+function policyText(cfg) {
+  const kind = cfg && cfg.sessionKind;
+  if (kind === 'static_token') return t('s.staticToken');
+  if (kind === 'refresh_token' || kind === 'sliding_cookie' || kind === 'browser_session') return t('s.autoRefresh');
+  return t('s.autoManaged');
+}
+
+function formatConnDisplay(c, siteName) {
+  const ident = (c.identity_label || '').trim();
+  const remark = (c.remark || '').trim();
+  const primary = ident && ident !== c.site_key ? ident : (remark || siteName);
+  const showRemark = remark && remark !== primary && remark !== siteName && remark !== c.site_key;
+  return { primary, remark: showRemark ? remark : '' };
+}
+
+async function openConnectModal(params) {
+  const res = await window.omni.openModal({
+    appId: 'accounts',
+    entry: 'ui/connect.html',
+    params: { ...params, showManageLink: false },
+  });
+  await loadAll();
+  if (res && res.connected) {
+    const sObj = sites.find((s) => s.site_key === res.siteKey);
+    const label = (sObj && sObj.name) || res.siteKey || t('auto_ui_settings_html_11');
+    showToast(t('s.connectedToast') + label + (res.identityLabel ? '（' + res.identityLabel + '）' : ''));
+  }
+}
+
+function setConfirmDelete(id) {
+  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
+  confirmingDeleteId = id;
+  renderPage();
+  if (id) {
+    confirmTimer = setTimeout(() => {
+      if (confirmingDeleteId === id) {
+        confirmingDeleteId = null;
+        renderPage();
+      }
+    }, 4500);
+  }
+}
+
+async function executeDelete(conn) {
+  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
+  confirmingDeleteId = null;
+  await window.omni.action('accounts.delete_connection', { connectionId: conn.connection_id });
+  await loadAll();
+  showToast(t('s.deletedToast') + (conn.site_name || conn.site_key) + (conn.identity_label ? '（' + conn.identity_label + '）' : ''));
+}
+
+function renderPage() {
+  const bySite = new Map();
+  conns.forEach((c) => {
+    if (!bySite.has(c.site_key)) bySite.set(c.site_key, []);
+    bySite.get(c.site_key).push(c);
+  });
+
+  // Also include orphan connections whose site_key might not be in sites
+  const knownKeys = new Set(sites.map((s) => s.site_key));
+  const allSites = [...sites];
+  bySite.forEach((list, sk) => {
+    if (!knownKeys.has(sk)) {
+      allSites.push({
+        site_key: sk,
+        name: list[0].site_name || sk,
+        description: '',
+        site_config: list[0].site_config || {},
+      });
+    }
+  });
+
+  const configuredSites = [];
+  const availableSites = [];
+
+  allSites.forEach((s) => {
+    const list = bySite.get(s.site_key) || [];
+    if (list.length > 0) {
+      const hasIssue = list.some((c) => c.status !== 'valid');
+      configuredSites.push({ site: s, list, hasIssue });
+    } else {
+      availableSites.push(s);
+    }
+  });
+
+  // Sort configured sites: needs attention first, then alphabetical by name
+  configuredSites.sort((a, b) => (a.hasIssue === b.hasIssue ? 0 : (a.hasIssue ? -1 : 1)));
+
+  let html = '';
+
+  if (configuredSites.length > 0) {
+    html +=
+      '<div class="sec-title">' + esc(t('s.configured')) + ' <span class="sec-count">' + conns.length + '</span></div>' +
+      '<div class="connected-list">' +
+      configuredSites.map(({ site, list }) => {
+        const siteName = site.name || site.site_key;
+        const isFocused = initialFocusSite === site.site_key;
+        return (
+          '<div class="site-group ' + (isFocused ? 'focused' : '') + '" data-site-card="' + esc(site.site_key) + '">' +
+            '<div class="site-group-head">' +
+              '<div class="site-group-title">' +
+                '<span class="site-name">' + esc(siteName) + '</span>' +
+                '<span class="policy-hint">· ' + esc(policyText(site.site_config)) + '</span>' +
+                ((Array.isArray(site.consumers) && site.consumers.length)
+                  ? '<span class="badge badge-muted" title="' + esc(site.consumers.map((x) => x.title).join('、')) + t('auto_ui_settings_html_12') + site.consumers.length + t('auto_ui_settings_html_13')
+                  : '') +
+              '</div>' +
+              '<button type="button" class="btn btn-sm" data-add-site="' + esc(site.site_key) + t('auto_ui_settings_html_14') + esc(t('s.addAcct')) + '</button>' +
+            '</div>' +
+            '<div class="conn-rows">' +
+              list.map((c) => {
+                const isValid = c.status === 'valid';
+                const disp = formatConnDisplay(c, siteName);
+                const badgeCls = isValid ? 'badge-valid' : 'badge-warn';
+                const badgeTxt = isValid ? t('s.valid') : (c.status === 'expired' ? t('s.expired') : t('s.pending'));
+                const subText = !isValid && c.last_error
+                  ? c.last_error
+                  : (c.last_verified_at ? (t('s.lastValid') + new Date(c.last_verified_at).toLocaleString(activeLocale())) : t('s.neverVerified'));
+                const isConfirming = confirmingDeleteId === c.connection_id;
+
+                return (
+                  '<div class="conn-row">' +
+                    '<div class="conn-main">' +
+                      '<span class="status-dot ' + (isValid ? 'valid' : 'warn') + '"></span>' +
+                      '<div class="conn-info">' +
+                        '<div class="conn-ident-line">' +
+                          '<span class="conn-ident">' + esc(disp.primary) + '</span>' +
+                          (disp.remark ? '<span class="conn-remark">（' + esc(disp.remark) + '）</span>' : '') +
+                          '<span class="badge ' + badgeCls + '">' + badgeTxt + '</span>' +
+                        '</div>' +
+                        '<div class="conn-sub ' + (!isValid && c.last_error ? 'err' : '') + '">' + esc(subText) + '</div>' +
+                      '</div>' +
+                    '</div>' +
+                    '<div class="conn-actions">' +
+                      (isConfirming
+                        ? '<button type="button" class="btn btn-sm btn-danger-solid" data-confirm-del="' + esc(c.connection_id) + '">' + esc(t('s.confirmDel')) + '</button>' +
+                          '<button type="button" class="btn btn-sm" data-cancel-del="' + esc(c.connection_id) + '">' + esc(t('s.cancel')) + '</button>'
+                        : '<button type="button" class="btn btn-sm ' + (isValid ? '' : 'btn-warn') + '" data-reconnect="' + esc(c.connection_id) + '">' +
+                            (isValid ? t('s.relogin') : t('s.goLogin')) +
+                          '</button>' +
+                          '<button type="button" class="btn btn-sm btn-ghost-danger" data-ask-del="' + esc(c.connection_id) + '">' + esc(t('s.delete')) + '</button>') +
+                    '</div>' +
+                  '</div>'
+                );
+              }).join('') +
+            '</div>' +
+          '</div>'
+        );
+      }).join('') +
+      '</div>';
+  }
+
+  if (availableSites.length > 0) {
+    html +=
+      '<div class="sec-title">' + esc(t('s.available')) + ' <span class="sec-count">' + availableSites.length + '</span></div>' +
+      '<div class="avail-grid">' +
+      availableSites.map((s) => {
+        const isFocused = initialFocusSite === s.site_key;
+        return (
+          '<div class="avail-card ' + (isFocused ? 'focused' : '') + '" data-site-card="' + esc(s.site_key) + '">' +
+            '<div class="avail-info">' +
+              '<div class="avail-name">' + esc(s.name || s.site_key) + '</div>' +
+              '<div class="avail-desc">' + esc(s.description || t('s.clickConnect')) +
+              ((Array.isArray(s.consumers) && s.consumers.length)
+                ? (t('auto_ui_settings_html_15') + s.consumers.length + t('auto_ui_settings_html_16') + esc(s.consumers.slice(0, 3).map((x) => x.title).join('、')) + (s.consumers.length > 3 ? t('auto_ui_settings_html_17') : '') + '）')
+                : '') +
+              '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm btn-primary" data-connect-new="' + esc(s.site_key) + '">' + esc(t('s.connect')) + '</button>' +
+          '</div>'
+        );
+      }).join('') +
+      '</div>';
+  }
+
+  if (!html) {
+    html = '<div class="empty-box">' + esc(t('s.noDrivers')) + '</div>';
+  }
+
+  const root = $('page-content');
+  root.innerHTML = html;
+
+  root.querySelectorAll('[data-add-site]').forEach((btn) => {
+    btn.onclick = () => {
+      void openConnectModal({ siteKey: btn.getAttribute('data-add-site'), createNew: true });
+    };
+  });
+  root.querySelectorAll('[data-connect-new]').forEach((btn) => {
+    btn.onclick = () => {
+      void openConnectModal({ siteKey: btn.getAttribute('data-connect-new'), createNew: true });
+    };
+  });
+  root.querySelectorAll('[data-reconnect]').forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.getAttribute('data-reconnect');
+      const conn = conns.find((x) => x.connection_id === cid);
+      if (conn) {
+        void openConnectModal({ siteKey: conn.site_key, connectionId: conn.connection_id });
+      }
+    };
+  });
+  root.querySelectorAll('[data-ask-del]').forEach((btn) => {
+    btn.onclick = () => setConfirmDelete(btn.getAttribute('data-ask-del'));
+  });
+  root.querySelectorAll('[data-cancel-del]').forEach((btn) => {
+    btn.onclick = () => setConfirmDelete(null);
+  });
+  root.querySelectorAll('[data-confirm-del]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = t('s.deleting');
+      const cid = btn.getAttribute('data-confirm-del');
+      const conn = conns.find((x) => x.connection_id === cid);
+      if (conn) await executeDelete(conn);
+    };
+  });
+}
+
+async function loadAll() {
+  const [sRes, cRes] = await Promise.all([
+    window.omni.action('accounts.list_sites', {}),
+    window.omni.action('accounts.list_connections', {}),
+  ]);
+  sites = (sRes.output && sRes.output.items) || [];
+  conns = (cRes.output && cRes.output.items) || [];
+  renderPage();
+
+  if (initialFocusSite) {
+    const focusKey = initialFocusSite;
+    initialFocusSite = '';
+    const el = document.querySelector('[data-site-card="' + focusKey.replace(/"/g, '') + '"]');
+    if (el && el.scrollIntoView) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+}
+
+if (window.omni && window.omni.events && typeof window.omni.events.subscribe === 'function') {
+  const reloadAccountsUi = () => { void loadAll(); };
+  window.omni.events.subscribe('accounts.connection.available', reloadAccountsUi);
+  window.omni.events.subscribe('accounts.connection.expired', reloadAccountsUi);
+  window.omni.events.subscribe('accounts.connection.deleted', reloadAccountsUi);
+  window.omni.events.subscribe('accounts.connection.profile_updated', reloadAccountsUi);
+}
+
+void Promise.all([detectExtension(1800), loadAll()]);
+
+applyStaticI18n();
+i18n.onChange(() => { applyStaticI18n(); void loadAll(); });
+</script>
+</body>
+</html>

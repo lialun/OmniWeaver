@@ -1,0 +1,607 @@
+{
+  "id": "search",
+  "name": {
+    "en": "Search Infrastructure",
+    "zh-CN": "搜索引擎基建"
+  },
+  "version": "1.0.0",
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "description": {
+    "en": "Unified search gateway combining built-in browser/HTTP engines and external search APIs with priority failover, result caching, content extraction, and AI self-healing.",
+    "zh-CN": "统一搜索调度网关：整合内置引擎与第三方搜索 API，支持按优先级自动降级、结果缓存、网页正文抽取与内置引擎 AI 自动修复。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "search_providers",
+      "comment": "Pure configuration and TypeScript driver table for built-in and external search providers",
+      "primaryKey": [
+        "provider_id"
+      ],
+      "columns": [
+        {
+          "name": "provider_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "Unique snake_case search provider identifier"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "Human-readable provider display name"
+        },
+        {
+          "name": "kind",
+          "type": "text",
+          "nullable": false,
+          "default": "'builtin'",
+          "comment": "Provider category: builtin (keyless scraper/browser driver) or api (external connector)"
+        },
+        {
+          "name": "enabled",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "Whether this provider participates in priority failover routing"
+        },
+        {
+          "name": "priority",
+          "type": "integer",
+          "nullable": false,
+          "default": "100",
+          "comment": "Strict failover priority order (lower number runs first)"
+        },
+        {
+          "name": "use_proxy",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Whether outbound HTTP or browser requests use the global platform proxy"
+        },
+        {
+          "name": "browser_provider",
+          "type": "text",
+          "nullable": true,
+          "comment": "Optional bound browser engine ID (obscura, chrome, or cdp)"
+        },
+        {
+          "name": "has_secret",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Whether an encrypted API key is stored in Vault under search_key_<provider_id>"
+        },
+        {
+          "name": "auto_heal",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "Whether consecutive failures on builtin drivers trigger autonomous AI repair via agent"
+        },
+        {
+          "name": "config_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "Provider-specific configuration object validated against describe().settingsSchema"
+        },
+        {
+          "name": "code",
+          "type": "text",
+          "nullable": false,
+          "comment": "TypeScript driver source exporting describe() and search(ctx, input)"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "Last configuration update timestamp"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "enabled",
+            "priority"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "search_provider_states",
+      "comment": "High-frequency runtime health, circuit-breaker cooldown, counters, and AI self-healing debounce state",
+      "primaryKey": [
+        "provider_id"
+      ],
+      "columns": [
+        {
+          "name": "provider_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "Associated search provider identifier"
+        },
+        {
+          "name": "last_status",
+          "type": "text",
+          "nullable": true,
+          "comment": "Latest execution status: ok, failed, or cooldown"
+        },
+        {
+          "name": "consecutive_failures",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "Consecutive failed search attempts since last success"
+        },
+        {
+          "name": "cooldown_until",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "Circuit-breaker cooldown expiration timestamp"
+        },
+        {
+          "name": "last_error",
+          "type": "text",
+          "nullable": true,
+          "comment": "Latest error message for diagnostics and AI repair"
+        },
+        {
+          "name": "last_success_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "Timestamp of most recent successful query"
+        },
+        {
+          "name": "last_failure_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "Timestamp of most recent failed query"
+        },
+        {
+          "name": "avg_latency_ms",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "EWMA smoothed latency in milliseconds"
+        },
+        {
+          "name": "total_calls",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "Cumulative query attempts routed to this provider"
+        },
+        {
+          "name": "failed_calls",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "Cumulative failed query attempts"
+        },
+        {
+          "name": "last_heal_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "Timestamp of last autonomous AI repair trigger"
+        },
+        {
+          "name": "heal_attempts_24h",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "Rolling 24-hour AI auto-heal counter"
+        },
+        {
+          "name": "last_heal_conversation_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "Linked AI Assistant conversation ID for the latest repair run"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "Last runtime state update timestamp"
+        }
+      ]
+    }
+  ],
+  "recordTypes": [
+    {
+      "type": "provider",
+      "title": {
+        "en": "Search Engine Provider",
+        "zh-CN": "搜索引擎驱动"
+      },
+      "table": "search_providers",
+      "keyColumn": "provider_id",
+      "titleColumn": "name",
+      "codeColumns": [
+        "code"
+      ],
+      "redactColumns": [
+        "has_secret"
+      ]
+    }
+  ],
+  "contributes": {
+    "settings": [
+      {
+        "id": "engines",
+        "title": {
+          "en": "Search Engines",
+          "zh-CN": "搜索引擎"
+        },
+        "group": "search",
+        "groupTitle": {
+          "en": "Search Engines",
+          "zh-CN": "搜索引擎"
+        },
+        "order": 55,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "query",
+      "title": {
+        "en": "Search the Web",
+        "zh-CN": "执行联网搜索"
+      },
+      "description": "Execute a web or news search through the unified priority-failover search gateway. Use includeContent: false (default) for fast URL/snippet discovery and ingest polling; set includeContent: true when an AI agent needs clean extracted article body text from top results (0 LLM tokens consumed). Do NOT use for fetching a single known URL directly (use browser.fetch_page instead).",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Search keywords or query expression (supports site:domain, quotes, and exclusions)."
+          },
+          "topic": {
+            "type": "string",
+            "enum": [
+              "general",
+              "news"
+            ],
+            "default": "general",
+            "description": "Search vertical: general web results (default) or recent news coverage."
+          },
+          "timeRange": {
+            "type": "string",
+            "enum": [
+              "any",
+              "day",
+              "week",
+              "month",
+              "year"
+            ],
+            "default": "any",
+            "description": "Optional publication freshness filter (default any)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 8,
+            "description": "Maximum search results to return (1-20, default 8)."
+          },
+          "includeContent": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, return clean extracted article text for top results (natively from AI search APIs or via local Readability extraction). Leave false for fast list polling."
+          },
+          "extractTopN": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "default": 3,
+            "description": "Number of top results to enrich with clean page content when includeContent is true (1-5, default 3)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Optional specific providerId (e.g. google, baidu, bing, duckduckgo, tavily, exa) to bypass automatic priority failover."
+          },
+          "fresh": {
+            "type": "boolean",
+            "default": false,
+            "description": "Bypass the 15-minute in-memory TTL query cache when true (default false)."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "providers_get",
+      "title": {
+        "en": "Inspect Search Providers",
+        "zh-CN": "查看搜索引擎配置与状态"
+      },
+      "description": "Inspect search engine providers, priority ordering, encrypted multi-key pool status, quotas, and circuit-breaker health. Omit providerId to list all providers with health metrics; pass providerId to inspect full configuration, recent errors, and TypeScript driver code.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Optional provider ID (e.g. google, baidu, bing, tavily) to fetch full detail including driver code."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "test_provider",
+      "title": {
+        "en": "Dry-Run Test Search Provider",
+        "zh-CN": "沙箱实测单个搜索引擎"
+      },
+      "description": "Run a read-only sandbox test against a single search provider without mutating database state or cache. Pass optional candidateCode or candidateConfig to verify a driver fix in memory before calling search.providers_save.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Target search provider ID to test (e.g. google, baidu, bing, duckduckgo, tavily)."
+          },
+          "query": {
+            "type": "string",
+            "default": "OpenAI announcement",
+            "description": "Test search query string (default 'OpenAI announcement')."
+          },
+          "includeContent": {
+            "type": "boolean",
+            "default": false,
+            "description": "Whether to also test clean content extraction on top results (default false)."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Optional override for global proxy usage during this dry-run."
+          },
+          "browserProvider": {
+            "type": "string",
+            "description": "Optional override for browser engine (obscura, chrome, cdp, or empty string for HTTP) during this dry-run."
+          },
+          "candidateConfig": {
+            "type": "object",
+            "description": "Optional unsaved config_json override to test in memory."
+          },
+          "candidateApiKey": {
+            "type": "string",
+            "description": "Optional unsaved API key to test in memory before saving to Vault."
+          },
+          "candidateCode": {
+            "type": "string",
+            "description": "Optional unsaved TypeScript driver code to compile and test in memory before saving."
+          }
+        },
+        "required": [
+          "providerId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "providers_save",
+      "title": {
+        "en": "Save Search Provider Configuration or Driver",
+        "zh-CN": "保存搜索引擎配置或驱动代码"
+      },
+      "description": "Create or update a search provider record, priority, proxy/browser binding, encrypted Vault API key, or TypeScript driver code, and reset any active cooldown. Read skill search/provider-authoring and verify driver changes with search.test_provider first.",
+      "public": true,
+      "requiresSkills": [
+        "search/provider-authoring"
+      ],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Unique snake_case provider ID (e.g. google, baidu, tavily)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional display name update."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "builtin",
+              "api"
+            ],
+            "description": "Optional provider category (builtin or api)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable or disable participation in automatic priority routing."
+          },
+          "priority": {
+            "type": "integer",
+            "description": "Failover priority integer (lower runs earlier, e.g. 10, 20, 30)."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Route requests through the global platform proxy."
+          },
+          "browserProvider": {
+            "type": "string",
+            "description": "Optional bound browser engine (obscura, chrome, cdp, or empty string to clear)."
+          },
+          "autoHeal": {
+            "type": "boolean",
+            "description": "Enable autonomous AI self-healing on consecutive failures (builtin drivers only)."
+          },
+          "apiKey": {
+            "type": "string",
+            "description": "Optional API key (or newline-separated batch of API keys) to append into the provider's encrypted Vault key pool (search_key_<providerId>)."
+          },
+          "apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional full list of API keys to replace the provider's encrypted Vault key pool."
+          },
+          "removeKeyIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional array of masked key IDs (e.g. k_8f31c2a1) to remove from the provider's Vault key pool."
+          },
+          "keyStrategy": {
+            "type": "string",
+            "enum": [
+              "exhaust_first",
+              "round_robin"
+            ],
+            "description": "Multi-key selection strategy when 2+ API keys are configured: exhaust_first (use #1 until rate-limited/exhausted, then #2) or round_robin (distribute requests evenly across healthy keys)."
+          },
+          "clearApiKey": {
+            "type": "boolean",
+            "description": "When true, delete all stored API keys for this provider from Vault."
+          },
+          "configPatch": {
+            "type": "object",
+            "description": "Optional partial key-value patch merged into config_json."
+          },
+          "code": {
+            "type": "string",
+            "description": "Optional updated TypeScript driver source exporting describe() and search(ctx, input)."
+          }
+        },
+        "required": [
+          "providerId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "quotas_get",
+      "title": {
+        "en": "Check External Search API Quotas",
+        "zh-CN": "查询外部搜索 API 剩余额度"
+      },
+      "description": "Query remaining credit or monthly search balances for configured external search providers that expose usage APIs (Tavily, Firecrawl, SerpApi) or cached rate-limit headers (Brave).",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Optional single provider ID to query; omit to query all configured quota-capable providers."
+          },
+          "fresh": {
+            "type": "boolean",
+            "default": false,
+            "description": "Bypass the 5-minute quota snapshot cache and query the upstream usage endpoint immediately."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reorder_providers",
+      "title": {
+        "en": "Reorder Provider Priorities",
+        "zh-CN": "批量更新搜索引擎优先级顺序"
+      },
+      "description": "Internal UI action to persist a new ordered list of providerIds with clean 10-step priorities.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "orderedIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered array of provider IDs from highest priority (#1) to lowest."
+          }
+        },
+        "required": [
+          "orderedIds"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clear_cooldown",
+      "title": {
+        "en": "Reset Provider Cooldown",
+        "zh-CN": "解除引擎熔断冷却"
+      },
+      "description": "Internal UI action to clear circuit-breaker cooldown and consecutive failure count for one provider.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Target provider ID."
+          }
+        },
+        "required": [
+          "providerId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "heal_provider",
+      "title": {
+        "en": "Diagnose & Repair Built-in Search Driver",
+        "zh-CN": "AI 诊断并修复自研搜索引擎驱动"
+      },
+      "description": "Internal UI and auto-heal action that opens an AI Assistant conversation and dispatches autonomous DOM/anti-bot diagnosis for a built-in search provider.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "providerId": {
+            "type": "string",
+            "description": "Target builtin provider ID."
+          },
+          "async": {
+            "type": "boolean",
+            "description": "Return immediately with conversationId and navigate target while AI diagnosis streams in background."
+          }
+        },
+        "required": [
+          "providerId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "skills": [
+    {
+      "id": "search-guide",
+      "title": "Unified Web Search & Content Extraction Guide",
+      "whenToUse": "Read when executing web or news research via search.query, choosing includeContent (false vs true), filtering by freshness or site:, or troubleshooting empty search results. Do NOT use for fetching a single known URL (use browser.fetch_page).",
+      "file": "skills/search-guide.md"
+    },
+    {
+      "id": "provider-authoring",
+      "title": "Search Engine Driver Authoring & Self-Healing Guide",
+      "whenToUse": "MUST read before calling search.providers_save, authoring a custom search provider driver, configuring external search API keys, or diagnosing and repairing a broken built-in search engine (google, baidu, bing, duckduckgo).",
+      "file": "skills/provider-authoring.md"
+    }
+  ]
+}

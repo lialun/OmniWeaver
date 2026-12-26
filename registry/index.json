@@ -1,0 +1,1050 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T08:43:11.522Z",
+  "repo": "lialun/OmniWeaver",
+  "branch": "main",
+  "items": [
+    {
+      "id": "accounts",
+      "tier": "system",
+      "name": {
+        "en": "Site Account Framework",
+        "zh-CN": "站点账号框架"
+      },
+      "description": {
+        "en": "Encrypted site credential vault, verification, silent refresh, and sandboxed driver testing.",
+        "zh-CN": "加密站点凭据保险箱、登录态核验、静默续签与沙箱驱动测试。"
+      },
+      "version": "2.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "browser"
+      ],
+      "tablesCount": 2,
+      "skillsCount": 1,
+      "actionsCount": 24,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "assistant_webhook.ts",
+          "sha256": "02fc9e93235eadc615aae5812254a6a70e0b5c7882f98c1c0d2cc1f53d108177",
+          "bytes": 50745
+        },
+        {
+          "path": "cookies.ts",
+          "sha256": "1a524072e24913e8e11a7b418fbb56ae46433bc689afdf22fec1556e849ba930",
+          "bytes": 16273
+        },
+        {
+          "path": "index.ts",
+          "sha256": "d8e41643649353347120249bf91dbe87197801da291d59f82df16591503bc9c0",
+          "bytes": 71424
+        },
+        {
+          "path": "keepalive.ts",
+          "sha256": "0cd881725d59d1a29d40a7df917d6d55066b9619680dd8cfea75b07925c1204b",
+          "bytes": 210
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "122ef4ef55db842203b6f6432bfe69533ea99a5d9557a63001c301b54f8c09de",
+          "bytes": 16496
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "d02e5090cf146d88b5d449a86468acd4014651c9f5eee5b87b1842260b554224",
+          "bytes": 16825
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "a7e1001e1ecd98cb16ac90cf0dce9af62d11929b755b38276c2ace8956a6ea3f",
+          "bytes": 29734
+        },
+        {
+          "path": "qr_login.ts",
+          "sha256": "f87c08229d87b8bce5ee552b458e3839ae0ee02a9bef58af13048534c0f33817",
+          "bytes": 6328
+        },
+        {
+          "path": "skills/driver-authoring.md",
+          "sha256": "ed2525a4ef078ffd772e75e439e3c9458d4e9eb4255c204f8b7017f6e7347f79",
+          "bytes": 1993
+        },
+        {
+          "path": "ui/connect.html",
+          "sha256": "937a70edb8700f05e4f0dd0aef6e4663d0288f0c55c5241373d88c067d1c7eb7",
+          "bytes": 72029
+        },
+        {
+          "path": "ui/settings.html",
+          "sha256": "b931fdf989a9a412a250677f8dc8d466f79c5d4fe2a9d488cfdf75a71b697dbb",
+          "bytes": 27299
+        },
+        {
+          "path": "web_login.ts",
+          "sha256": "ea9f33fb6276e37a89b46c75ec889e969c8d264f325ad89c444f8b3c22ec6765",
+          "bytes": 19404
+        }
+      ]
+    },
+    {
+      "id": "agent",
+      "tier": "system",
+      "name": {
+        "en": "AI Assistant & Model Hub",
+        "zh-CN": "AI 助手与模型管理"
+      },
+      "description": {
+        "en": "Unified multi-provider LLM & embedding registry (OpenAI & Anthropic protocols with tool calling), per-app model routing, token accounting, and transparent multi-channel AI Assistant.",
+        "zh-CN": "统一大模型与向量模型管理中心（支持 OpenAI 与 Anthropic 工具调用）、按应用路由分账以及全透明多频道 AI 助手。"
+      },
+      "version": "2.1.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 6,
+      "skillsCount": 1,
+      "actionsCount": 33,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "8e5eb4a64758f4b63c23517a20821ca8f9ef7429f2a781b31ac2b3838e7775e0",
+          "bytes": 147504
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "645e707c785e7548bdea092e6b162aefa9c643743a17214cac094b60a6e71526",
+          "bytes": 25004
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "ca40a2d1b5a664d8372fdcabf573e5e6303144e078cecd8f5980395a1183b64b",
+          "bytes": 26226
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "bbb38a8b5723fc62f6acdf661f6a53bf01c95026d01c1b7ddd04e999f580934c",
+          "bytes": 47639
+        },
+        {
+          "path": "skills/chat-ui-authoring.md",
+          "sha256": "33735bb701db08b85a61224b9ef0073a869f992628a4401232011860d9b4d774",
+          "bytes": 3844
+        },
+        {
+          "path": "ui/assistant.html",
+          "sha256": "07472f3d0889e69de359dcf19d70a23ab38121731b2d4948bae60b55778f97bb",
+          "bytes": 60973
+        },
+        {
+          "path": "ui/settings.html",
+          "sha256": "fb277d35a40732511648468f4d0ab123092b29098cb5088b7a6da50bd7e71ee9",
+          "bytes": 81630
+        }
+      ]
+    },
+    {
+      "id": "browser",
+      "tier": "system",
+      "name": {
+        "en": "Multi-Engine Browser Pool",
+        "zh-CN": "内部多引擎浏览器池"
+      },
+      "description": {
+        "en": "Read-only HTTP and headless browser rendering (Obscura, Chrome, CDP) with anti-bot checks and network sniffing.",
+        "zh-CN": "只读 HTTP 与多引擎无头浏览器渲染（Obscura、Chrome、CDP）、风控探测与接口嗅探。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 2,
+      "skillsCount": 1,
+      "actionsCount": 7,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "8418fba2e1aee60b7f65bb8a230e2e8a827cbe7d474dee83ca3d375e983ff9f4",
+          "bytes": 47464
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "f35be0ccdd091831c208fbdbe31d4fa0868d89da232b65af95cd43b480e55108",
+          "bytes": 3478
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "ac4f48e9c736812e114f39497bd305ce165e82769c4f50b2eef8c8d9bfa89ece",
+          "bytes": 4029
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "e0523eca4d7fe98e1394b60a80ea6fa712d449d493fa25cf924a20506a1a4603",
+          "bytes": 12913
+        },
+        {
+          "path": "skills/browser-guide.md",
+          "sha256": "9c2bf9d77316d8e3306cf0361c10dc0f0d5513c8fa8922e97a56447071d46ab7",
+          "bytes": 2007
+        },
+        {
+          "path": "ui/settings.html",
+          "sha256": "eeef4dfc83d2f0b2bd21161103818a9ba352486c1ea94b4bbfa8a6be806d69fa",
+          "bytes": 21504
+        }
+      ]
+    },
+    {
+      "id": "datasets",
+      "tier": "system",
+      "name": {
+        "en": "Structured Datasets",
+        "zh-CN": "结构化数据仓库"
+      },
+      "description": {
+        "en": "Declarative PostgreSQL tabular datasets with typed columns, indexes, retention policies, and multi-format export.",
+        "zh-CN": "声明式 PostgreSQL 结构化数据集，支持字段索引、保留策略与多格式导出。"
+      },
+      "version": "1.1.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 1,
+      "skillsCount": 1,
+      "actionsCount": 12,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "da3cdfba16979d06c783710bc47cde418d7da9218e3e2064ce4142d601411a43",
+          "bytes": 35939
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "b51a976cd3e9279805792b8302fd36434befd3bdbca0da8c0313f143e034a91d",
+          "bytes": 19275
+        },
+        {
+          "path": "on_record_deleted.ts",
+          "sha256": "ac2b59eef6bc4be88336c94e91013bfb728dd2d26961f13c55ed53bc93c9fe70",
+          "bytes": 555
+        },
+        {
+          "path": "retention.ts",
+          "sha256": "981843c6e3ae85597d9cbffa499b4979c4bde190bcd3daba50c2e4052213d5f0",
+          "bytes": 197
+        },
+        {
+          "path": "skills/dataset-authoring.md",
+          "sha256": "8a64855569e123ab9583a37e9a15e75f6247908f01aca755251b6c9c866d6811",
+          "bytes": 1527
+        },
+        {
+          "path": "xlsx.ts",
+          "sha256": "c98cf6e09504d02247975712e1ada14d4f6d4e802f6a0f5215c025daa26485c0",
+          "bytes": 8092
+        }
+      ]
+    },
+    {
+      "id": "discover",
+      "tier": "system",
+      "name": {
+        "en": "Source Discovery & Verification",
+        "zh-CN": "专题信源持续发现与核验"
+      },
+      "description": {
+        "en": "Four-step primary-source discovery with live RSS probing, sandbox sampling, and quality scoring.",
+        "zh-CN": "四步一手信源发现、RSS 嗅探、沙箱真抓样硬门禁与质量评分。"
+      },
+      "version": "1.1.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "agent",
+        "ingest",
+        "ingest_sdk",
+        "search"
+      ],
+      "tablesCount": 3,
+      "skillsCount": 1,
+      "actionsCount": 11,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "f0604baefbf0d1a14ef99f98551f2f06f6c1a42523615369ee41ea75292f6940",
+          "bytes": 36590
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "000189990ce8235d194874e40bf1175c2c2014024c558d275ee3874a4de84d3a",
+          "bytes": 3209
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "b7f31deeb88cea7dd75962b2319181bd395cf008e7e2c2e73f899b3e55e453a4",
+          "bytes": 4005
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "5edc673e7af54879d9c317804ca5a380286d465187c745aebed42735eee6fc0d",
+          "bytes": 20332
+        },
+        {
+          "path": "on_record_deleted.ts",
+          "sha256": "476df030b07b6dff0c08e0da77901b8948a98c6ebbcd64e5ce67dc7bacbe575b",
+          "bytes": 649
+        },
+        {
+          "path": "scheduler.ts",
+          "sha256": "2c34bc74444e3110786c45929e964e84393a09dca81c4b61b4d4086d0339f912",
+          "bytes": 851
+        },
+        {
+          "path": "skills/discovery-authoring.md",
+          "sha256": "890ed59fc338fb7e8704786d1c27128a5f0c7b6b7423a30f5f1168cb5778d7fa",
+          "bytes": 2035
+        },
+        {
+          "path": "ui/index.html",
+          "sha256": "ce9f596ac6c6346a69d8f2b526f70504d09cf82548767114c27c15234759467c",
+          "bytes": 26271
+        }
+      ]
+    },
+    {
+      "id": "ingest",
+      "tier": "system",
+      "name": {
+        "en": "Data Ingestion",
+        "zh-CN": "数据采集"
+      },
+      "description": {
+        "en": "Scheduled, adaptive, streaming, and webhook data ingestion with reusable protocol adapters and sandbox preview.",
+        "zh-CN": "定时、自适应、实时流与 Webhook 数据采集，内置可复用协议适配器与沙箱预览。"
+      },
+      "version": "3.1.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "accounts",
+        "browser",
+        "ingest_sdk"
+      ],
+      "tablesCount": 6,
+      "skillsCount": 1,
+      "actionsCount": 32,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "adapters.ts",
+          "sha256": "031abd2b915e1f11e6a8ea2bec589df43953f70a1f325c17108b4c3bbb7f4027",
+          "bytes": 10002
+        },
+        {
+          "path": "adaptive.ts",
+          "sha256": "d0df2f1e2a305df3ce4a46874b1d67f91b7baab782bfafcf43dbbe6366cb09be",
+          "bytes": 15033
+        },
+        {
+          "path": "auth.ts",
+          "sha256": "ddeb60e2a92afd02057e965f7c8771e620a05fa675adb7f2097fc80a38e317e2",
+          "bytes": 4677
+        },
+        {
+          "path": "host_hooks.ts",
+          "sha256": "8cc8041e97e9061c079cafd857f41cd0be3e481272eead9eb654a092e7f6f463",
+          "bytes": 5394
+        },
+        {
+          "path": "index.ts",
+          "sha256": "bbba01096d69f9085dd80c8628ac5b0204fbddbc60e09d8659f61ac3414a0b20",
+          "bytes": 46765
+        },
+        {
+          "path": "items.ts",
+          "sha256": "211f8cba5a3f73711332022a5618a9defbd1327f8b83a2fd0df62a35b48d9923",
+          "bytes": 26431
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "5959a6b45b6bc3ee00cd2ff5332cb69208091183ad8d2660c1e65fe0f3dbb23d",
+          "bytes": 18552
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "4e0169c171741f1aae023434f7f0eec30a166b4ef6097ba3b8dd5877e4cac68f",
+          "bytes": 19016
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "6fd2991efb875bfeb580f51779f5767c7332d4f437568406c1c85ec405869963",
+          "bytes": 60304
+        },
+        {
+          "path": "on_account_available.ts",
+          "sha256": "6e66e0039bddbbc37509e9b89e853588599968af686b8bc1d19eb219af6dc3ee",
+          "bytes": 3582
+        },
+        {
+          "path": "on_record_deleted.ts",
+          "sha256": "dd9f67c3896059c73c5dee9cd207b5a2c5c841d3b9252d8e755af1f61291301f",
+          "bytes": 809
+        },
+        {
+          "path": "preview.ts",
+          "sha256": "f946d158197442ae4af4a1bdc653f573c29dd30c1a6161a6f9af3352d7f85e5f",
+          "bytes": 11802
+        },
+        {
+          "path": "push_webhook.ts",
+          "sha256": "85f4d28ab92b419d12f3f702e8924f887fb13616def35fcba06ea534a9fe8290",
+          "bytes": 13171
+        },
+        {
+          "path": "reader.ts",
+          "sha256": "27c2c6e162e8eab1481af37867382e788f6db62872ac444aa4c04c33f1977edb",
+          "bytes": 11119
+        },
+        {
+          "path": "retention.ts",
+          "sha256": "06dfe787baf4116fb9bcb806a8a71fcdecb3ba597e6e155831b80ab24579cee1",
+          "bytes": 9582
+        },
+        {
+          "path": "runner.ts",
+          "sha256": "9b8ad50d6161ed159df4f69970b90de14d613cacc657d07301bbfc64f6341aa7",
+          "bytes": 46305
+        },
+        {
+          "path": "scheduler.ts",
+          "sha256": "72703d46bd6fc67e06d9dfd5daf07d0ef5a2b0284e38e37140d721722e1f21b5",
+          "bytes": 48263
+        },
+        {
+          "path": "skills/source-authoring.md",
+          "sha256": "df26d7ac5b2606bc969aab8b6c13a96bd5754dbf188d4b993e89b34d46ca8ba7",
+          "bytes": 6558
+        },
+        {
+          "path": "stream.ts",
+          "sha256": "8fb74de3f7119665d06e8ddb49e1d1fb84775f89013a677762ad7dfd7cb65d75",
+          "bytes": 20717
+        },
+        {
+          "path": "stream_daemon.ts",
+          "sha256": "e6cca92b0ea02db8296cfbab9ce5aa7c44cf157faf80bcffec0d82701342291a",
+          "bytes": 201
+        },
+        {
+          "path": "ui/index.html",
+          "sha256": "bb8c424454b848f73990a081078da57b34055cf06d2da3cc21bea827ab38a1c0",
+          "bytes": 188840
+        }
+      ]
+    },
+    {
+      "id": "ingest_sdk",
+      "tier": "system",
+      "name": {
+        "en": "Ingest SDK (Shared Library)",
+        "zh-CN": "数据采集通用技术库 (SDK)"
+      },
+      "description": {
+        "en": "Stateless shared helpers, HTML/XML parsers, and types used by ingest adapters and sources.",
+        "zh-CN": "供采集适配器与数据源复用的无状态公共工具库。"
+      },
+      "version": "1.3.0",
+      "defaultLocale": "en",
+      "library": true,
+      "dependencies": [],
+      "tablesCount": 0,
+      "skillsCount": 0,
+      "actionsCount": 0,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "article.ts",
+          "sha256": "04aeda1effb353391c284ee0f19c1d8e701662b97c7c56c568b438a72698ba33",
+          "bytes": 9922
+        },
+        {
+          "path": "assets.ts",
+          "sha256": "c172cfd54dbc6782294880cd410308a7c8e77761e6323f267ffb2135e5211a18",
+          "bytes": 4895
+        },
+        {
+          "path": "hooks.ts",
+          "sha256": "29027b6c57316be804a97861e3dd4fdeeb812b2f1c335da34fdd8768c22075ad",
+          "bytes": 414
+        },
+        {
+          "path": "http.ts",
+          "sha256": "8bfe93b603ffa14b4f69e59ed40d9b968591d4eeed2ea069915bc3d983198d8d",
+          "bytes": 4667
+        },
+        {
+          "path": "index.ts",
+          "sha256": "50d45fbcab72324ccc5365041ca80a25d77b4f4ad8e80fe3a7010ed42ea5cc8c",
+          "bytes": 205
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "b8e2056b9a2bffcd72df27928f7324c05b5cbf372208e5e3ae0d3b719bae4582",
+          "bytes": 466
+        },
+        {
+          "path": "sanitize.ts",
+          "sha256": "d9ced7995011eab6644d509083e2a9b2feee30741c04449b80381106d8e7a80d",
+          "bytes": 13883
+        },
+        {
+          "path": "types.ts",
+          "sha256": "646aa7f966276da20365ba7d66fb96d40565a2217bb16728bbfbd2e1c304a4dd",
+          "bytes": 8873
+        },
+        {
+          "path": "websocket.ts",
+          "sha256": "fb30f0a006ee88758bd72862b13dd580e5ca4b75996c913caecef9b0a1a0e89b",
+          "bytes": 9859
+        }
+      ]
+    },
+    {
+      "id": "notify",
+      "tier": "system",
+      "name": {
+        "en": "Notification Center",
+        "zh-CN": "消息推送中心"
+      },
+      "description": {
+        "en": "Outbound notification channels (Feishu, Webhook, Email, Apprise, custom TS) with retries, routing, and delivery logs.",
+        "zh-CN": "飞书、Webhook、邮件、Apprise 及自定义 TS 通知渠道、路由与投递回执。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 3,
+      "skillsCount": 1,
+      "actionsCount": 10,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "82505d52805d5c4b62cf1ea7364b129e9a8a528e193fd1886a5177fc6fb1c4fe",
+          "bytes": 20219
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "939a6ed787586f98c0dce3f0c9de6f721503a1e713bf1fcabf25c717a429795e",
+          "bytes": 2143
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "3e25b07bdcd88b8237a2e32bf84512945e2b57012c8cfc40bd6850dc11f1bb28",
+          "bytes": 2368
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "fae07e52305d6b971fa87a45c5bd5dcd5fd1902a8078c75be7c1357060091b1e",
+          "bytes": 17093
+        },
+        {
+          "path": "on_record_deleted.ts",
+          "sha256": "d319043ca2c836c992b54834820f2bac7ba8bd5a4712591a26c39c2853b51faa",
+          "bytes": 540
+        },
+        {
+          "path": "presets.ts",
+          "sha256": "6813e33ef54daf549a8c9a3a065a3b651438ce471ce50ed23382ababd8e1910d",
+          "bytes": 10314
+        },
+        {
+          "path": "skills/channel-authoring.md",
+          "sha256": "691f54541d713592c66ed358fd05d07ba0159c3a82ba9f1d2f719e168b196d89",
+          "bytes": 1494
+        },
+        {
+          "path": "ui/settings.html",
+          "sha256": "2eeb1ce1d9047949e7028173d4b2484115a4379f1d0edccf0c8d5199b5ad1cb0",
+          "bytes": 15962
+        }
+      ]
+    },
+    {
+      "id": "op_cluster",
+      "tier": "system",
+      "name": {
+        "en": "Event Clustering Operator",
+        "zh-CN": "多场景通用增量聚类算子"
+      },
+      "description": {
+        "en": "Multilingual incremental event clustering with MinHash deduplication, digest isolation, and grey-zone verification.",
+        "zh-CN": "多语种自适应增量事件聚类、MinHash 去重、合集隔离与灰区结构核验。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "agent"
+      ],
+      "tablesCount": 2,
+      "skillsCount": 1,
+      "actionsCount": 7,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "d3b94beae2f24a049684f19c00669b1bfb191c14947b9bb12d7248c414096a56",
+          "bytes": 108654
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "a80527406cdff0b033081c3295c45cb41380834d73e5d3efd5d4db8cc410f516",
+          "bytes": 17711
+        },
+        {
+          "path": "skills/clustering-guide.md",
+          "sha256": "9dcf32c9f6552a58c08843268230bdecfca43f2c92bd43aa9b0460cd9c166d0b",
+          "bytes": 1513
+        }
+      ]
+    },
+    {
+      "id": "op_enrich",
+      "tier": "system",
+      "name": {
+        "en": "Content Enrichment Operator",
+        "zh-CN": "多语言翻译、概要与标签统一增强算子"
+      },
+      "description": {
+        "en": "Single-pass multilingual translation, event-aware summarization, entity extraction, and topic tagging.",
+        "zh-CN": "单次调用完成多语种翻译、事件概要提炼、实体抽取与主题标签增强。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "agent"
+      ],
+      "tablesCount": 3,
+      "skillsCount": 1,
+      "actionsCount": 6,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "2f99412d2c0ea47988f4ba5b4e71207180e8ea49f88927b682b2aacb5533efa0",
+          "bytes": 63977
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "ffc2d54cfe72fe78e5b5ac725cc8edcf34a067175843b983e0d7ecadc9c6d37b",
+          "bytes": 16055
+        },
+        {
+          "path": "skills/enrichment-guide.md",
+          "sha256": "3c4ecc2cbf0e1ba91a28644eb46d4e206d611a7ef1325a926beb8ff79e470bf0",
+          "bytes": 1572
+        }
+      ]
+    },
+    {
+      "id": "pages",
+      "tier": "system",
+      "name": {
+        "en": "Topic & App Pages",
+        "zh-CN": "专题与应用页面"
+      },
+      "description": {
+        "en": "Managed standalone HTML5 pages served at /p/<appId>/<pageId> with sandboxed bridge and open BCP-47 group labels.",
+        "zh-CN": "托管 /p/<appId>/<pageId> 独立展示页面，支持沙箱桥接与开放多语言分组标签。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 1,
+      "skillsCount": 1,
+      "actionsCount": 6,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "4084b84f9487611f012bea4cadee2222262075acf9b5b3576188b5ed75ba214d",
+          "bytes": 6182
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "54225ba6675b75b68e3ad5281b82d0d4bad0d58192bc719d7e9fb91b373b4fab",
+          "bytes": 8889
+        },
+        {
+          "path": "skills/page-authoring.md",
+          "sha256": "b6bc1f93d9941c4a115021ec9b36f7677256fbc77ab7c18d299ec6841a8c281f",
+          "bytes": 4484
+        }
+      ]
+    },
+    {
+      "id": "pipeline",
+      "tier": "system",
+      "name": {
+        "en": "Data Pipelines",
+        "zh-CN": "数据流水线"
+      },
+      "description": {
+        "en": "Multi-stage event, cron, and chained TypeScript processing pipelines with partition locks, dry-run, and per-source policies.",
+        "zh-CN": "多阶段事件、定时与串联 TypeScript 数据处理流水线，支持分区锁、沙箱试跑与信源策略。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [],
+      "tablesCount": 5,
+      "skillsCount": 1,
+      "actionsCount": 21,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "bus_daemon.ts",
+          "sha256": "ed529098182592bac7b0be68a8c6cbd0d1ec2ff6c3d19be7c0e8884da9dcdcb1",
+          "bytes": 5587
+        },
+        {
+          "path": "index.ts",
+          "sha256": "0d016b28b89b95873cc4f6f115235dcfefc370e1eb3f9f651c7fb50209dad894",
+          "bytes": 68050
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "7256f55453fff6c3b28c4bfa00ef4870aea57c8b1a46ae8cfa0e1ba90041d42d",
+          "bytes": 11753
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "8f9ef5b9b07a734bafa5d8b2c492ef7ac538e5c5871018f14ec748155c90602e",
+          "bytes": 12150
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "f76048bc7d5523343e70b5a317f6b65ad5bc5688307e0bf286823f893ff9a411",
+          "bytes": 35414
+        },
+        {
+          "path": "on_record_deleted.ts",
+          "sha256": "b9d2820af003447f16ec55d3641aa1203cfa06ff11086af6644a9c0a9a0353c7",
+          "bytes": 1006
+        },
+        {
+          "path": "scheduler.ts",
+          "sha256": "99a71d12f777199cb8aa52759725ae0f8e8e4d5519a9d79017ff949617376a54",
+          "bytes": 2826
+        },
+        {
+          "path": "skills/pipeline-authoring.md",
+          "sha256": "745e591a14fe571bbc5dfa7f37192dc4fddb98d20e1ab4a7e24af7b086cb46db",
+          "bytes": 1669
+        },
+        {
+          "path": "ui/index.html",
+          "sha256": "ef3a0e7bd2371f4dff8b6a60cb050fa6d867dbe5adcf0ef307cf5e8b42bdf334",
+          "bytes": 74774
+        }
+      ]
+    },
+    {
+      "id": "repair",
+      "tier": "system",
+      "name": {
+        "en": "AI Source Auto-Repair",
+        "zh-CN": "数据源 AI 自动修复"
+      },
+      "description": {
+        "en": "Headless AI-driven data source self-healing app: contributes diagnostic Skills, header repair actions, settings policy, and the Auto Repair channel inside the AI Assistant. Reuses public ingest, accounts, and browser actions directly.",
+        "zh-CN": "零独立页面的 AI 驱动数据源自动修复应用：在 AI 助手「自动修复」频道执行多轮协同诊断、沙箱验证与正式采验，统一提供异常源 AI 修复入口与后台无人值守自愈。"
+      },
+      "version": "2.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "accounts",
+        "agent",
+        "ingest"
+      ],
+      "tablesCount": 2,
+      "skillsCount": 1,
+      "actionsCount": 11,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "8a8a9c3d69b2a2f9a47e674f2ffd6257a8b8ed3d798bcc50c212773d7a668aa2",
+          "bytes": 34733
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "0165aef24a2fe8ca432359686e9244dec79049ada5460de049db20cc2cda3b27",
+          "bytes": 5638
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "7cb5bf56b12f27a3d2a54f45ab18608b884b9467765182ce2e69bfedc3b675be",
+          "bytes": 5651
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "41727d258d082caf76322c5d0028d04d57ee8a3f59699c14aac340b3e42579f2",
+          "bytes": 14832
+        },
+        {
+          "path": "on_source_failed.ts",
+          "sha256": "994cddc1ac57547f38e363d7f33a0ec4dabd6c6348b21f1967c3ba25a5357810",
+          "bytes": 4055
+        },
+        {
+          "path": "skills/self-healing-guide.md",
+          "sha256": "636f3d574324154d3dcdcf950492a1d3da575f6baa32f2d1fcb05e4b19f7c9f7",
+          "bytes": 6685
+        }
+      ]
+    },
+    {
+      "id": "search",
+      "tier": "system",
+      "name": {
+        "en": "Search Infrastructure",
+        "zh-CN": "搜索引擎基建"
+      },
+      "description": {
+        "en": "Unified search gateway combining built-in browser/HTTP engines and external search APIs with priority failover, result caching, content extraction, and AI self-healing.",
+        "zh-CN": "统一搜索调度网关：整合内置引擎与第三方搜索 API，支持按优先级自动降级、结果缓存、网页正文抽取与内置引擎 AI 自动修复。"
+      },
+      "version": "1.0.0",
+      "defaultLocale": "en",
+      "library": false,
+      "dependencies": [
+        "agent",
+        "browser",
+        "ingest_sdk"
+      ],
+      "tablesCount": 2,
+      "skillsCount": 2,
+      "actionsCount": 8,
+      "recordsCount": 0,
+      "files": [
+        {
+          "path": "index.ts",
+          "sha256": "664181674d344367600dc56c570dcf09c926ca5be028a4d8d1a5186f415ed597",
+          "bytes": 50956
+        },
+        {
+          "path": "locales/en.json",
+          "sha256": "1045d0740ec33b11c58344908ba8debe17abf5550925801f38b7c19001d18498",
+          "bytes": 4078
+        },
+        {
+          "path": "locales/zh-CN.json",
+          "sha256": "1f3da53a33349221ad86b974c6c2fbd659b6c8d45c2c69d02d2f4de68c325709",
+          "bytes": 4220
+        },
+        {
+          "path": "manifest.json",
+          "sha256": "8b75f131223b53998254fcaed3c37a79e36d3d178739bb2db37a80d7e8f97c74",
+          "bytes": 20867
+        },
+        {
+          "path": "skills/provider-authoring.md",
+          "sha256": "a1d77c23a5d3f2a0f53a4f0ee4ccda2f62fcb5f61f80aec702caaab6e3d41dcf",
+          "bytes": 5270
+        },
+        {
+          "path": "skills/search-guide.md",
+          "sha256": "f5d315ad9cdc3137334b81defebac2a923721688bf99ac43946f9437fbdda6a4",
+          "bytes": 3039
+        },
+        {
+          "path": "types.ts",
+          "sha256": "be3daefd84110e85d2c6b17ff5d0ec490110d88b7b6f3c6f55a7a3ce394f96a7",
+          "bytes": 4186
+        },
+        {
+          "path": "ui/settings.html",
+          "sha256": "467596da73dadf633b30b0a71de99533494fb24cb08624ca706790c8d4d378b8",
+          "bytes": 43519
+        }
+      ]
+    },
+    {
+      "id": "search_engines",
+      "tier": "app",
+      "name": {
+        "en": "Web & AI Search Engines",
+        "zh-CN": "联网与 AI 搜索引擎套件"
+      },
+      "description": {
+        "en": "12 search engine drivers (Google, Baidu, Bing, DuckDuckGo, Tavily, Exa, Firecrawl, SerpApi, Brave, LangSearch, Baidu Qianfan, SearXNG) plus the Web Search ingest subscription adapter.",
+        "zh-CN": "提供 Google、百度、Bing、DuckDuckGo 4 大免密内置引擎与 Tavily、Exa、Firecrawl、SerpApi、Brave、LangSearch、百度千帆、SearXNG 8 大外部搜索连接器驱动，并附带搜索引擎持续订阅采集适配器。"
+      },
+      "version": "0.1.0",
+      "defaultLocale": "en",
+      "minPlatformVersion": "0.1.0",
+      "maintainers": [
+        "lialun"
+      ],
+      "library": false,
+      "dependencies": [
+        "browser",
+        "ingest",
+        "ingest_sdk",
+        "search"
+      ],
+      "tablesCount": 0,
+      "skillsCount": 0,
+      "actionsCount": 0,
+      "recordsCount": 13,
+      "files": [
+        {
+          "path": "manifest.json",
+          "sha256": "fa1355dae16f2a9f43e7be4a6ea2be0be6731b63dadd9c7ef49a23a4c1ba21a8",
+          "bytes": 741
+        },
+        {
+          "path": "records/ingest/adapter/web_search.code.ts",
+          "sha256": "8e27c9cbfa6631707b75ccc244799b142d8ba915ad9853511f8f19b38f1c83ce",
+          "bytes": 4915
+        },
+        {
+          "path": "records/ingest/adapter/web_search.json",
+          "sha256": "be15a24bcb5f70caa0d44efd97d45478103e25d1ecd8a84b897218bd804c8584",
+          "bytes": 428
+        },
+        {
+          "path": "records/search/provider/baidu.code.ts",
+          "sha256": "9d3582dbe3eb50d6e04fb0887223c6c47060b16268c98998326025765a24c143",
+          "bytes": 6403
+        },
+        {
+          "path": "records/search/provider/baidu.json",
+          "sha256": "22fdba5699df89ff4d38d48711053081a22806f071b4f9990cc8ce503afbb304",
+          "bytes": 429
+        },
+        {
+          "path": "records/search/provider/baidu_qianfan.code.ts",
+          "sha256": "caa69ade464b0df646b0e0723714936ab4865b4749b6d34f7e5f115be6374f9c",
+          "bytes": 2468
+        },
+        {
+          "path": "records/search/provider/baidu_qianfan.json",
+          "sha256": "4b6eb9f67532993a29f3319a00107f5ebdfbf04d70371a87ae1d30ba635c61cb",
+          "bytes": 470
+        },
+        {
+          "path": "records/search/provider/bing.code.ts",
+          "sha256": "9ee296e2f477e659a749f8eb20539c3293617f2e3ac4ea69bd32848395de1a6d",
+          "bytes": 3847
+        },
+        {
+          "path": "records/search/provider/bing.json",
+          "sha256": "886ac7bd59d353189e8f6fb5f3f77bc057e64780a988925a9184b098260a799d",
+          "bytes": 430
+        },
+        {
+          "path": "records/search/provider/brave.code.ts",
+          "sha256": "b560f8207bf941cb3773f94d6be85e1ee7284137709d0399b09d8f47f726b5f8",
+          "bytes": 3352
+        },
+        {
+          "path": "records/search/provider/brave.json",
+          "sha256": "b78231b4f37b794fe0f99675c805433cce72882e46a8062e0b8f2fdd01b44d54",
+          "bytes": 432
+        },
+        {
+          "path": "records/search/provider/duckduckgo.code.ts",
+          "sha256": "d95f7fe634ef96477b4834f10002c3940507a8c8873f054605c4bd76cd46964c",
+          "bytes": 3399
+        },
+        {
+          "path": "records/search/provider/duckduckgo.json",
+          "sha256": "ef4e28130246e26c6771bf3230ef46a261dcb61801031a32913eeadc78909cef",
+          "bytes": 450
+        },
+        {
+          "path": "records/search/provider/exa.code.ts",
+          "sha256": "61c61462e0c37cb2fb2e74c696135a6505592b6c1b3e428c5cb69ebd8aecc94a",
+          "bytes": 2858
+        },
+        {
+          "path": "records/search/provider/exa.json",
+          "sha256": "cd0814e626f620ce627e6c0634279002ae8be084e97d057d01eade839b5052ac",
+          "bytes": 426
+        },
+        {
+          "path": "records/search/provider/firecrawl.code.ts",
+          "sha256": "dfd14cb1f4fa9dc5e1ef601add6b0f83eabab8eb7a10f37799d579a921f73450",
+          "bytes": 4120
+        },
+        {
+          "path": "records/search/provider/firecrawl.json",
+          "sha256": "3d518965f3cc20c668db2471dd957ba53ea4ccfdf8aa16ee497d6b757aff3295",
+          "bytes": 447
+        },
+        {
+          "path": "records/search/provider/google.code.ts",
+          "sha256": "df5a41d033377e0c54bfd2f48f653a017afabe42141bd8b221169612bdb97422",
+          "bytes": 8792
+        },
+        {
+          "path": "records/search/provider/google.json",
+          "sha256": "59c3b3e316ec1f4415520250d5edbd4862599488dfb346bd4acbf9903534a67e",
+          "bytes": 470
+        },
+        {
+          "path": "records/search/provider/langsearch.code.ts",
+          "sha256": "1b9c367aa10fffe1226c669176ac3e49fa44652e6f32e6f37f6297ce1568640c",
+          "bytes": 2568
+        },
+        {
+          "path": "records/search/provider/langsearch.json",
+          "sha256": "6843a87664756adfbf5a37f8dce4031b3820c4889daca981d412a91e39f377ae",
+          "bytes": 449
+        },
+        {
+          "path": "records/search/provider/searxng.code.ts",
+          "sha256": "9daed734853bfb19cb28f6de8fd7e0518a363b35a96061d8757d659b0c5d5f35",
+          "bytes": 3621
+        },
+        {
+          "path": "records/search/provider/searxng.json",
+          "sha256": "e6f7da124c0953d6fc94f94c5b6bfdb0729e6ecf4c1248609ce0af31a9181d93",
+          "bytes": 440
+        },
+        {
+          "path": "records/search/provider/serpapi.code.ts",
+          "sha256": "2a4f6bf6210592bb451ecc6576288e35b469d3e407e2552721e9799812b1cb97",
+          "bytes": 4301
+        },
+        {
+          "path": "records/search/provider/serpapi.json",
+          "sha256": "07e2fa7e96c4b705a5ca18056413d527e995e8194c09e7b0b1abed9df9b2e2ac",
+          "bytes": 478
+        },
+        {
+          "path": "records/search/provider/tavily.code.ts",
+          "sha256": "2f1e15114128d524a3a20921772773753f86d571618847dc89d8ad4520be7340",
+          "bytes": 4077
+        },
+        {
+          "path": "records/search/provider/tavily.json",
+          "sha256": "a69ea05203dbbba47c6746b09e4f0c79579774655e6f76d5ef2ef634ba646074",
+          "bytes": 435
+        }
+      ]
+    }
+  ]
+}

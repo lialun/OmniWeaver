@@ -1,17 +1,15 @@
-import { readFile } from 'node:fs/promises';
 import { connectPostgres } from '../apps/server/src/persistence/postgres.ts';
+import { runMigrations } from '../apps/server/src/persistence/migrations.ts';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
-  console.error('Set DATABASE_URL in .env. See .env.example.');
+  console.error('Set DATABASE_URL to run database migrations.');
   process.exitCode = 1;
 } else {
   const db = connectPostgres(databaseUrl);
   try {
-    await db.exec(
-      await readFile(new URL('../apps/server/schema.sql', import.meta.url), 'utf8'),
-    );
-    console.log('Database schema applied');
+    const res = await runMigrations(db);
+    console.log(`Database schema ready (version ${res.currentVersion})`);
   } finally {
     await db.close();
   }

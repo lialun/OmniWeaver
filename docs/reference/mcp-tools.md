@@ -26,8 +26,13 @@ OmniWeaver 在底座直接提供两套职责正交的 Streamable HTTP MCP 网关
 | `app_actions_list` | 检索已注册的 App Actions、公开状态与 JSON Schema |
 | `app_action_call` | 直接调用任意 `appId.actionName`（自动执行 `requiresSkills` 会话门禁校验） |
 | `app_attach_record` / `app_detach_record` | 将配置记录划入指定应用，或移回「自定义应用 `workspace`」 |
+| `app_pack` | **打包 MCP**：`mode: "inspect"` 执行依赖闭包校验、本机凭据/账号连接/游标剥离与安全隐私扫描；`mode: "export"`（需先读 `platform/package-review`）生成离线 `.zip` 下载包 |
+| `app_publish` | **发布 MCP**：经 `platform/package-review` 与 `platform/security-review` 双重门禁校验后，使用发布者自己的 GitHub Token（Vault `github:publish_token`）通过 GitHub `Git Trees API` 自动 Fork 主仓库、在 `registry/apps/<appId>/` 提交纯文本展开文件（零 `.zip`）并创建待人工审核的 Pull Request |
+| `registry_list` | 查询线上 GitHub 应用市场目录（或自定义镜像源）并对比本机已安装版本与可更新状态 |
+| `app_import` | 从应用市场或离线 `.zip` 包执行三路差异规划（`mode: "plan"`）或原子安装/升级写入（`mode: "commit"`，自动保存升级前快照并幂等演进 `datasets` 物理表） |
+| `app_rollback` | 一键将应用代码、版本号与随包配置原子回退至上一快照版本，**绝不删除或清空已沉淀的业务数据表记录** |
 | `app_uninstall_preview` / `app_uninstall` | 类 `apt` 两步卸载预览（反向依赖阻塞检查、自有表与关联配置、文件空间，签发一次性 `confirmToken`）及确认卸载（受保护应用禁止卸载；无停用状态） |
-| `skills_list` / `skills_read` | 渐进式检索并读取微内核内置规范（`engineering-principles`、`security-review`）与各应用配套 Skill |
+| `skills_list` / `skills_read` | 渐进式检索并读取微内核内置规范（`engineering-principles`、`package-review`、`security-review`）与各应用配套 Skill |
 
 ### 2. 配置登记、版本回滚、依赖图与审计
 

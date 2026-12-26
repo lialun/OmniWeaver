@@ -9,9 +9,9 @@ export interface SettingsStore {
 
 export function createSettingsStore(
   db: Database,
-  options: { apiToken: string; secretKey?: string },
+  secretKey: string,
 ): SettingsStore {
-  const box = createSecretBox(options);
+  const box = createSecretBox(secretKey);
   async function write(session: SqlSession, key: string, value: string | null | undefined) {
     if (!value) {
       await session.query('DELETE FROM app_settings WHERE key=$1', [key]);
@@ -47,4 +47,3 @@ export function createSettingsStore(
     set: (key, value) => write(db, key, value),
   };
 }
-

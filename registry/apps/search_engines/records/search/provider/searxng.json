@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:searxng",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "searxng",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "searxng.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "External SearXNG",
+    "priority": 120,
+    "provider_id": "searxng",
+    "use_proxy": false
+  }
+}

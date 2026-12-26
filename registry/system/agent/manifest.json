@@ -1,0 +1,1587 @@
+{
+  "id": "agent",
+  "name": {
+    "en": "AI Assistant & Model Hub",
+    "zh-CN": "AI 助手与模型管理"
+  },
+  "version": "2.1.0",
+  "description": {
+    "en": "Unified multi-provider LLM & embedding registry (OpenAI & Anthropic protocols with tool calling), per-app model routing, token accounting, and transparent multi-channel AI Assistant.",
+    "zh-CN": "统一大模型与向量模型管理中心（支持 OpenAI 与 Anthropic 工具调用）、按应用路由分账以及全透明多频道 AI 助手。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "agent_models",
+      "comment": "AI 模型配置档案表，支持 smart（主力对话）、fast（轻量快速）与 embedding（外部独立向量服务绑定）三类路由",
+      "primaryKey": [
+        "profile_id"
+      ],
+      "columns": [
+        {
+          "name": "profile_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "模型配置档案唯一标识"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "人类可读的模型配置名称"
+        },
+        {
+          "name": "protocol",
+          "type": "text",
+          "nullable": false,
+          "comment": "模型协议：openai 或 anthropic"
+        },
+        {
+          "name": "base_url",
+          "type": "text",
+          "nullable": false,
+          "comment": "模型 API 基础地址"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "具体模型标识，如 gpt-4o、deepseek-chat"
+        },
+        {
+          "name": "secret_name",
+          "type": "text",
+          "nullable": true,
+          "comment": "对应 Vault 中的 API Key 密钥名（agent_* 前缀）"
+        },
+        {
+          "name": "tier",
+          "type": "text",
+          "nullable": false,
+          "default": "'smart'",
+          "comment": "智能层级：smart（主力高智能）、fast（轻量快速）或 embedding（语义向量）"
+        },
+        {
+          "name": "is_default",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "是否为所属智能层级的默认路由模型"
+        },
+        {
+          "name": "use_proxy",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "请求该模型时是否使用平台全局代理"
+        },
+        {
+          "name": "enabled",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "是否启用该模型配置"
+        },
+        {
+          "name": "dimensions",
+          "type": "integer",
+          "nullable": true,
+          "comment": "向量输出维度（仅 tier=embedding 时有效，留空则在探测或首次调用时自动写回）"
+        },
+        {
+          "name": "context_tokens",
+          "type": "integer",
+          "nullable": true,
+          "comment": "模型上下文窗口大小（Tokens），留空或 0 表示自动识别"
+        },
+        {
+          "name": "max_output_tokens",
+          "type": "integer",
+          "nullable": true,
+          "comment": "模型单次最大输出上限（Tokens），留空或 0 表示自动识别"
+        },
+        {
+          "name": "timeout_seconds",
+          "type": "integer",
+          "nullable": true,
+          "comment": "单次请求超时秒数，留空默认 180 秒"
+        },
+        {
+          "name": "max_concurrency",
+          "type": "integer",
+          "nullable": true,
+          "comment": "单模型端点最大并发请求数（舱壁限流，留空默认 32）"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "tier",
+            "is_default",
+            "enabled"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "agent_usage",
+      "comment": "AI 模型调用日志与 Token 用量统计表（不含价格字段，支持 trace_id 全链路归因）",
+      "primaryKey": [
+        "call_id"
+      ],
+      "columns": [
+        {
+          "name": "call_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "单次模型调用唯一标识"
+        },
+        {
+          "name": "profile_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联的模型档案 ID"
+        },
+        {
+          "name": "tier",
+          "type": "text",
+          "nullable": false,
+          "comment": "调用时请求的智能层级：smart、fast 或 embedding"
+        },
+        {
+          "name": "caller_module",
+          "type": "text",
+          "nullable": false,
+          "comment": "发起调用的应用 ID"
+        },
+        {
+          "name": "trace_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选全链路事件追踪 ID（关联源头事件 ID）"
+        },
+        {
+          "name": "input_tokens",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "消耗的输入 Token 数"
+        },
+        {
+          "name": "output_tokens",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "生成的输出 Token 数"
+        },
+        {
+          "name": "reasoning_tokens",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "推理模型内部思考阶段消耗的 Reasoning/Thinking Token 数"
+        },
+        {
+          "name": "cache_read_tokens",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "命中缓存的 Token 数"
+        },
+        {
+          "name": "latency_ms",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "调用耗时（毫秒）"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "调用结果状态：ok 或 error"
+        },
+        {
+          "name": "error_message",
+          "type": "text",
+          "nullable": true,
+          "comment": "失败时的错误摘要"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "caller_module",
+            "created_at"
+          ]
+        },
+        {
+          "columns": [
+            "created_at"
+          ]
+        },
+        {
+          "columns": [
+            "profile_id",
+            "created_at"
+          ]
+        },
+        {
+          "columns": [
+            "trace_id"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "embedding_calibrations",
+      "comment": "向量模型空间自动基准校准刻度表（自动探测任意内置或外部向量模型的底噪、同行业干扰与同事件余弦分布）",
+      "primaryKey": [
+        "embedding_space"
+      ],
+      "columns": [
+        {
+          "name": "embedding_space",
+          "type": "text",
+          "nullable": false,
+          "comment": "向量空间唯一指纹（模型+维度+指令配置哈希）"
+        },
+        {
+          "name": "model_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "向量模型标识 ID"
+        },
+        {
+          "name": "source",
+          "type": "text",
+          "nullable": false,
+          "comment": "模型来源：builtin（平台内置）或 external（外部配置）"
+        },
+        {
+          "name": "dimensions",
+          "type": "integer",
+          "nullable": false,
+          "comment": "向量空间维度"
+        },
+        {
+          "name": "noise_mean",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "多语种完全无关文本对的平均余弦底噪"
+        },
+        {
+          "name": "hard_neg_mean",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "同行业不同主体干扰对的平均余弦警戒值"
+        },
+        {
+          "name": "same_event_mean",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "同语种同一事件改写对的平均余弦基准值"
+        },
+        {
+          "name": "cross_lang_mean",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "跨语种同一事件报道对的平均余弦基准值"
+        },
+        {
+          "name": "high_threshold",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "自动推导的高置信直通合并余弦阈值"
+        },
+        {
+          "name": "low_threshold",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "自动推导的灰区候选召回下界余弦阈值"
+        },
+        {
+          "name": "cross_lang_offset",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "自动推导的跨语种语义对齐补偿量"
+        }
+      ]
+    },
+    {
+      "table": "agent_conversations",
+      "comment": "AI 智能体对话会话元数据表",
+      "primaryKey": [
+        "conversation_id"
+      ],
+      "columns": [
+        {
+          "name": "conversation_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "对话会话唯一标识"
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "nullable": false,
+          "comment": "会话标题"
+        },
+        {
+          "name": "profile_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "会话绑定的模型档案 ID，空则走默认 chat 路由"
+        },
+        {
+          "name": "pinned",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "是否置顶会话"
+        },
+        {
+          "name": "channel",
+          "type": "text",
+          "nullable": false,
+          "default": "'chat'",
+          "comment": "会话所属频道标识（默认 chat，上层自动化应用可通过 agent.channel 扩展点注册如 repair 自动修复、discover 信源发现等频道）"
+        },
+        {
+          "name": "system_prompt",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选，会话级持久化系统背景（如关联对象 ID，每轮对话自动注入 role=system 且不展示为 user 气泡）"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "pinned",
+            "updated_at"
+          ]
+        },
+        {
+          "columns": [
+            "channel",
+            "pinned",
+            "updated_at"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "agent_messages",
+      "comment": "AI 智能体对话消息与工具调用轨迹表",
+      "primaryKey": [
+        "message_id"
+      ],
+      "columns": [
+        {
+          "name": "message_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "消息唯一标识"
+        },
+        {
+          "name": "conversation_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "所属对话会话 ID"
+        },
+        {
+          "name": "role",
+          "type": "text",
+          "nullable": false,
+          "comment": "消息角色：user、assistant 或 tool"
+        },
+        {
+          "name": "content_md",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "Markdown 格式正文内容"
+        },
+        {
+          "name": "tool_calls_json",
+          "type": "jsonb",
+          "nullable": true,
+          "comment": "本条消息触发的工具调用与结果轨迹"
+        },
+        {
+          "name": "ui_blocks_json",
+          "type": "jsonb",
+          "nullable": true,
+          "comment": "对话富交互卡片渲染块数组"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "conversation_id",
+            "created_at"
+          ]
+        }
+      ]
+    },
+    {
+      "table": "agent_routes",
+      "comment": "按调用模块/流水线存储的 AI 模型路由覆写配置表（未覆写则跟随各模块声明的默认档位）",
+      "primaryKey": [
+        "consumer_key"
+      ],
+      "columns": [
+        {
+          "name": "consumer_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "AI 消费模块或流水线唯一标识，如 agent、op_enrich、repair、pipeline:topic_stock_intel_realtime"
+        },
+        {
+          "name": "route_mode",
+          "type": "text",
+          "nullable": false,
+          "default": "'tier'",
+          "comment": "路由覆写模式：tier（强制指定 smart/fast 档位）或 profile（绑定具体模型档案）"
+        },
+        {
+          "name": "tier",
+          "type": "text",
+          "nullable": true,
+          "comment": "当 route_mode=tier 时指定的模型档位（smart 或 fast）"
+        },
+        {
+          "name": "profile_id",
+          "type": "text",
+          "nullable": true,
+          "comment": "当 route_mode=profile 时绑定的具体模型档案 ID"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "路由覆写最后更新时间"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "profile_id"
+          ]
+        }
+      ]
+    }
+  ],
+  "contributes": {
+    "sidebar": [
+      {
+        "id": "assistant",
+        "title": {
+          "zh": "AI 助手",
+          "en": "AI Assistant"
+        },
+        "icon": "✨",
+        "group": "workbench",
+        "order": 30,
+        "entry": "ui/assistant.html"
+      }
+    ],
+    "settings": [
+      {
+        "id": "models",
+        "title": {
+          "zh": "AI 模型与用量",
+          "en": "AI Models & Usage"
+        },
+        "group": "ai",
+        "groupTitle": {
+          "zh": "AI 模型与用量",
+          "en": "AI Models & Usage"
+        },
+        "order": 10,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ],
+    "extensions": [
+      {
+        "id": "ingest_source_settings",
+        "point": "ingest.source_settings",
+        "title": {
+          "zh": "AI 助手调整采集源",
+          "en": "AI Assistant Source Tuning"
+        },
+        "order": 80,
+        "action": "ingest_source_settings"
+      },
+      {
+        "id": "pipeline_inspector_actions",
+        "point": "pipeline.inspector_actions",
+        "title": {
+          "zh": "AI 定制流水线与节点",
+          "en": "AI Customize Pipeline"
+        },
+        "order": 10,
+        "action": "pipeline_inspector_actions"
+      },
+      {
+        "id": "discover_toolbar_controls",
+        "point": "discover.toolbar_controls",
+        "order": 10,
+        "action": "discover_toolbar_controls"
+      },
+      {
+        "id": "packages_channel",
+        "point": "agent.channel",
+        "order": 15,
+        "action": "packages_channel"
+      },
+      {
+        "id": "packages_tool_ui",
+        "point": "agent.tool_ui",
+        "order": 15,
+        "action": "packages_tool_ui"
+      },
+      {
+        "id": "packages_ai_consumer",
+        "point": "agent.ai_consumer",
+        "order": 15,
+        "action": "packages_ai_consumer"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "discover",
+      "title": "Discover Apps & Public Actions (Internal)",
+      "description": "Internal progressive discovery helper for the AI Assistant UI and chat loop. External MCP clients must use /api/mcp discover instead.",
+      "public": false,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "description": "Target application ID."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional keyword search filter."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_skill",
+      "title": "Read Skill Document (Internal)",
+      "description": "Internal skill loader for the AI Assistant loop. External MCP clients must use /api/mcp read_skill instead.",
+      "public": false,
+      "uiHint": "markdown",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "appId": {
+            "type": "string",
+            "description": "Target application ID."
+          },
+          "skillId": {
+            "type": "string",
+            "description": "Skill ID without slash prefix."
+          }
+        },
+        "required": [
+          "appId",
+          "skillId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "invoke",
+      "title": "Invoke Public Action (Internal)",
+      "description": "Internal SkillGate-checked action dispatcher for the AI Assistant loop. External MCP clients must use /api/mcp invoke instead.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "actionId": {
+            "type": "string",
+            "description": "Action ID formatted as <appId>.<actionName>."
+          },
+          "input": {
+            "type": "object",
+            "description": "JSON input object matching the target action schema."
+          }
+        },
+        "required": [
+          "actionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "complete",
+      "title": "Unified LLM Completion",
+      "description": "Call OpenAI-compatible or Anthropic models routed by tier (smart/fast), profileId, or caller consumer key, with streaming tool calling and token accounting.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Logical intelligence tier: \"smart\" or \"fast\"."
+          },
+          "callerModule": {
+            "type": "string",
+            "description": "Calling app/consumer key for routing and token accounting."
+          },
+          "messages": {
+            "type": "array",
+            "description": "Ordered chat messages [{ role, content, tool_calls?, tool_call_id? }].",
+            "items": {
+              "type": "object"
+            }
+          },
+          "tools": {
+            "type": "array",
+            "description": "Optional OpenAI-style function tool definitions.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "temperature": {
+            "type": "number",
+            "description": "Optional sampling temperature (0-2)."
+          },
+          "maxTokens": {
+            "type": "integer",
+            "description": "Optional maximum output tokens (clamped to model limit)."
+          },
+          "streamRunId": {
+            "type": "string",
+            "description": "Optional stream key emitting agent.stream.<id> events."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional end-to-end trace ID."
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "model_info",
+      "title": {
+        "en": "Get Active Model Window",
+        "zh-CN": "查询当前模型窗口容量"
+      },
+      "description": "Return effective contextTokens, maxOutputTokens, and metadata source for the active model on a tier, profileId, or caller route.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Logical intelligence tier: \"smart\" or \"fast\"."
+          },
+          "refreshCatalog": {
+            "type": "boolean",
+            "description": "When true, force-refresh public model catalog metadata."
+          },
+          "callerModule": {
+            "type": "string",
+            "description": "Calling app/consumer key for routing and token accounting."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "discover_models",
+      "title": "Discover Gateway Models",
+      "description": "Query GET /models on a provider endpoint to list available model IDs and context window limits.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "baseUrl": {
+            "type": "string",
+            "description": "Provider API base URL (e.g. https://api.openai.com/v1)."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "anthropic"
+            ],
+            "description": "Provider protocol: \"openai\" or \"anthropic\"."
+          },
+          "apiKey": {
+            "type": "string",
+            "description": "Optional temporary API key (encrypted when saved)."
+          },
+          "reuseProfileId": {
+            "type": "string",
+            "description": "Optional existing profile ID to reuse stored credentials."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Whether to route requests through the platform HTTP proxy."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "embedding_info",
+      "title": {
+        "en": "Get Active Embedding Model",
+        "zh-CN": "查看当前向量模型状态"
+      },
+      "description": "Inspect the active embedding source (built-in Qwen3-Embedding-0.6B or external), dimensions, container health, and saved space calibration.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "refreshStatus": {
+            "type": "boolean",
+            "description": "When true, re-probe the built-in embedding container health."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "calibrate_embedding",
+      "title": {
+        "en": "Calibrate Embedding Space",
+        "zh-CN": "校准向量空间刻度"
+      },
+      "description": "Run multilingual anchor pairs through the active or specified embedding model to compute and persist optimal clustering thresholds.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "When true, bypass cached calibration and re-measure."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "select_slot",
+      "title": "Switch Active Model Slot",
+      "description": "Set the active model profile for smart, fast (__follow_smart__ supported), or embedding (builtin supported).",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "slot": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast",
+              "embedding"
+            ],
+            "description": "Target slot: \"smart\", \"fast\", or \"embedding\"."
+          },
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          }
+        },
+        "required": [
+          "slot",
+          "profileId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "embed",
+      "title": "Generate Text Embeddings",
+      "description": "Generate L2-normalized embedding vectors using the active built-in or external embedding service.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Single input text to embed."
+          },
+          "texts": {
+            "type": "array",
+            "description": "Array of 1-32 input texts to embed in one batch.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "inputType": {
+            "type": "string",
+            "enum": [
+              "clustering",
+              "query",
+              "passage"
+            ],
+            "description": "Embedding task hint: \"clustering\", \"query\", or \"passage\"."
+          },
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "callerModule": {
+            "type": "string",
+            "description": "Calling app/consumer key for routing and token accounting."
+          },
+          "traceId": {
+            "type": "string",
+            "description": "Optional end-to-end trace ID."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_routes",
+      "title": "List Per-App Model Routes",
+      "description": "List discovered AI consumers and their active tier/profile model routing overrides.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_route",
+      "title": "Get One Consumer Model Route",
+      "description": "Return resolved routing options and active model summary for a single consumerKey.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "consumerKey": {
+            "type": "string",
+            "description": "Consumer key (e.g. \"agent\", \"repair\", \"discover\", \"pipeline:<id>\")."
+          },
+          "defaultTier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Fallback default tier when no override is configured."
+          }
+        },
+        "required": [
+          "consumerKey"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_route",
+      "title": "Save Consumer Model Route",
+      "description": "Persist a model routing override (default, tier:fast, tier:smart, or profile:<id>) for a consumerKey.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "consumerKey": {
+            "type": "string",
+            "description": "Consumer key (e.g. \"agent\", \"repair\", \"discover\", \"pipeline:<id>\")."
+          },
+          "value": {
+            "type": "string",
+            "description": "Routing value: \"default\", \"tier:fast\", \"tier:smart\", or \"profile:<id>\"."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "default",
+              "tier",
+              "profile"
+            ],
+            "description": "Explicit routing mode: \"default\", \"tier\", or \"profile\"."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Logical intelligence tier: \"smart\" or \"fast\"."
+          },
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "defaultTier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Fallback default tier when no override is configured."
+          }
+        },
+        "required": [
+          "consumerKey"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_models",
+      "title": "List Model Profiles",
+      "description": "List configured LLM and embedding profiles plus active slot metadata.",
+      "public": false,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "enabledOnly": {
+            "type": "boolean",
+            "description": "When true, return only enabled model profiles."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_model",
+      "title": "Save Model Profile",
+      "description": "Create or update an OpenAI-compatible or Anthropic model profile with encrypted API key storage.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable profile name."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "anthropic"
+            ],
+            "description": "Provider protocol: \"openai\" or \"anthropic\"."
+          },
+          "baseUrl": {
+            "type": "string",
+            "description": "Provider API base URL (e.g. https://api.openai.com/v1)."
+          },
+          "modelId": {
+            "type": "string",
+            "description": "Provider model identifier."
+          },
+          "apiKey": {
+            "type": "string",
+            "description": "Optional temporary API key (encrypted when saved)."
+          },
+          "reuseProfileId": {
+            "type": "string",
+            "description": "Optional existing profile ID to reuse stored credentials."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast",
+              "embedding"
+            ],
+            "description": "Logical intelligence tier: \"smart\" or \"fast\"."
+          },
+          "dimensions": {
+            "type": "integer",
+            "description": "Optional explicit embedding vector dimensions."
+          },
+          "contextTokens": {
+            "type": "integer",
+            "description": "Optional context window override in tokens."
+          },
+          "maxOutputTokens": {
+            "type": "integer",
+            "description": "Optional max output token override."
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "description": "Optional request timeout in seconds (10-600)."
+          },
+          "isDefault": {
+            "type": "boolean",
+            "description": "Whether to mark this profile as default for its tier."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Whether to route requests through the platform HTTP proxy."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether this profile is active."
+          },
+          "maxConcurrency": {
+            "type": "integer",
+            "description": "Optional per-endpoint concurrency limit (1-256)."
+          }
+        },
+        "required": [
+          "protocol",
+          "baseUrl",
+          "modelId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_model",
+      "title": "Delete Model Profile",
+      "description": "Delete a model profile and its associated Vault secret.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          }
+        },
+        "required": [
+          "profileId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "probe_model",
+      "title": "Probe Model Connectivity",
+      "description": "Verify connectivity and response latency for a chat model (bounded maxTokens) or calibrate an embedding model.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          }
+        },
+        "required": [
+          "profileId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "usage_summary",
+      "title": {
+        "en": "Summarize AI Token Usage",
+        "zh-CN": "统计 AI 用量汇总"
+      },
+      "description": "Aggregate calls, tokens, and latency by model and consumer app over the specified day window.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "integer",
+            "default": 30,
+            "description": "Lookback window in days (1-365, default 30)."
+          },
+          "limit": {
+            "type": "integer",
+            "default": 30,
+            "description": "Maximum items to return."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_conversations",
+      "title": "List Conversations",
+      "description": "List AI Assistant conversations optionally filtered by channel, including activeConversationIds.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "default": 50,
+            "description": "Maximum items to return."
+          },
+          "channel": {
+            "type": "string",
+            "description": "Channel ID filter or assignment."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_channels",
+      "title": "List Assistant Channels",
+      "description": "Aggregate dynamic agent.channel extensions (with policy addons and localized metadata) and per-channel counts.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "open_channel_thread",
+      "title": "Open or Update Channel Thread",
+      "description": "Create or update a channel conversation thread with optional persistent systemPrompt anchor and live run marker.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "Channel ID filter or assignment."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short display title."
+          },
+          "triggerSummary": {
+            "type": "string",
+            "description": "Concise user-facing opening message."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          },
+          "markLive": {
+            "type": "boolean",
+            "description": "Set true when starting a background run, false when finished."
+          },
+          "systemPrompt": {
+            "type": "string",
+            "description": "Persistent conversation-scoped system prompt anchor."
+          }
+        },
+        "required": [
+          "channel",
+          "title"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "emit_tool_progress",
+      "title": "Emit Live Step Progress",
+      "description": "Publish real-time step progress events for multi-step background operations.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "actionId": {
+            "type": "string",
+            "description": "Action ID formatted as <appId>.<actionName>."
+          },
+          "stepId": {
+            "type": "string",
+            "description": "Stable step identifier within the action."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short display title."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "ok",
+              "skip",
+              "warn",
+              "error"
+            ],
+            "description": "Step status: running, ok, skip, warn, or error."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Short human-readable step detail."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          },
+          "runId": {
+            "type": "string",
+            "description": "Optional live stream run ID."
+          }
+        },
+        "required": [
+          "actionId",
+          "stepId",
+          "title",
+          "status"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "append_channel_result",
+      "title": "Append Channel Result Card",
+      "description": "Persist an assistant result message with deterministic agent.tool_ui rich cards.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          },
+          "channel": {
+            "type": "string",
+            "description": "Channel ID filter or assignment."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short display title."
+          },
+          "summaryMarkdown": {
+            "type": "string",
+            "description": "Markdown summary rendered above the card."
+          },
+          "actionId": {
+            "type": "string",
+            "description": "Action ID formatted as <appId>.<actionName>."
+          },
+          "actionInput": {
+            "type": "object",
+            "description": "Original action input payload."
+          },
+          "actionOutput": {
+            "type": "object",
+            "description": "Action semantic output payload."
+          }
+        },
+        "required": [
+          "conversationId",
+          "summaryMarkdown",
+          "actionId",
+          "actionOutput"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_messages",
+      "title": "Get Conversation Messages",
+      "description": "Return ordered messages plus live activeRun snapshot for mid-flight streaming reconnect.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          }
+        },
+        "required": [
+          "conversationId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_conversation",
+      "title": "Delete Conversation",
+      "description": "Delete a conversation and all its messages, clearing any in-memory live run state.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          }
+        },
+        "required": [
+          "conversationId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "is_run_active",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          }
+        },
+        "required": [
+          "conversationId"
+        ],
+        "additionalProperties": false
+      },
+      "title": "Check Active Conversation Run",
+      "description": "Return whether a conversation currently has an alive in-memory execution loop (used for zombie ticket recovery).",
+      "public": false
+    },
+    {
+      "name": "chat_send",
+      "title": "Send Assistant Message",
+      "description": "Execute a streaming multi-round tool-calling assistant turn on a conversation thread with channel-level DIP policies.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "description": "Conversation UUID."
+          },
+          "message": {
+            "type": "string",
+            "description": "User message text."
+          },
+          "profileId": {
+            "type": "string",
+            "description": "Optional model profile ID."
+          },
+          "channel": {
+            "type": "string",
+            "description": "Channel ID filter or assignment."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short display title."
+          },
+          "maxRounds": {
+            "type": "integer",
+            "description": "Maximum tool-calling rounds (1-20, default 12)."
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "smart",
+              "fast"
+            ],
+            "description": "Logical intelligence tier: \"smart\" or \"fast\"."
+          },
+          "skipUserMessage": {
+            "type": "boolean",
+            "description": "When true, reuse the message already inserted by open_channel_thread."
+          },
+          "systemInstruction": {
+            "type": "string",
+            "description": "Per-turn system instructions not shown in user bubbles."
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ingest_source_settings",
+      "title": "Source Settings Assistant Hook",
+      "description": "Contribute the AI Assistant tuning link to ingest.source_settings.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sourceId": {
+            "type": "string",
+            "description": "Optional data source ID."
+          },
+          "source": {
+            "type": "object",
+            "description": "Optional source summary object."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "discover_toolbar_controls",
+      "title": "Discover Toolbar Model Control",
+      "description": "Contribute the discovery model selector to discover.toolbar_controls.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "pipeline_inspector_actions",
+      "title": "Pipeline Inspector Assistant Controls",
+      "description": "Contribute model routing and AI edit shortcuts to pipeline.inspector_actions.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "Inspector scope: \"pipeline\" or \"node\"."
+          },
+          "pipelineId": {
+            "type": "string",
+            "description": "Target pipeline ID."
+          },
+          "nodeKey": {
+            "type": "string",
+            "description": "Target pipeline node key."
+          },
+          "nodeName": {
+            "type": "string",
+            "description": "Display name of the target node."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "packages_channel",
+      "title": "Package Copilot Channel Metadata",
+      "description": "Contribute the Package Copilot channel metadata and policies to agent.channel.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "lang": {
+            "type": "string",
+            "description": "Active language code."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "packages_tool_ui",
+      "title": "Package Lifecycle Tool Card Renderer",
+      "description": "Render structured install, upgrade, export, publish, and rollback action cards for platform.package_* and platform.registry_publish.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "actionId": {
+            "type": "string",
+            "description": "Invoked public action identifier."
+          },
+          "input": {
+            "type": "object",
+            "description": "Action input payload."
+          },
+          "output": {
+            "type": "object",
+            "description": "Action output payload."
+          },
+          "lang": {
+            "type": "string",
+            "description": "Active language code."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "packages_ai_consumer",
+      "title": "Package Copilot AI Consumer Declaration",
+      "description": "Register Package Copilot in per-module AI model routing settings.",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "lang": {
+            "type": "string",
+            "description": "Active language code."
+          }
+        },
+        "required": []
+      }
+    }
+  ],
+  "extensionPoints": [
+    {
+      "id": "channel",
+      "title": "AI 助手左侧会话分类频道",
+      "description": "向上层能力应用（如 repair 自动修复、discover 信源发现）开放左侧会话栏分类频道注册，返回 { id, title: { zh, en }, icon, order }。",
+      "kind": "blocks"
+    },
+    {
+      "id": "tool_ui",
+      "title": "AI 对话工具执行轨迹与富交互结果卡片",
+      "description": "将公开或内部工具的纯语义业务输出（{ actionId, input, output, lang }）映射为分步执行时间轴、变更对比、样本列表与一键交互动作卡片。",
+      "kind": "blocks"
+    },
+    {
+      "id": "ai_consumer",
+      "title": "AI 模型消费模块声明",
+      "description": "允许调用 AI 的应用或流水线声明自身 AI 消费场景（key、title、description、defaultTier），由 AI 模型设置页统一汇总展示并支持按模块覆写模型档位或具体模型。",
+      "kind": "blocks"
+    }
+  ],
+  "skills": [
+    {
+      "id": "chat-ui-authoring",
+      "title": "AI Assistant Channels & Tool Card Guide",
+      "whenToUse": "Use when integrating an app with agent.channel (filter tab, policies, starter card) or agent.tool_ui (rich structured cards), or when streaming background progress into the AI Assistant. Do NOT hardcode app rules inside agent/index.ts.",
+      "file": "skills/chat-ui-authoring.md"
+    }
+  ],
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

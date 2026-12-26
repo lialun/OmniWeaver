@@ -1,12 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
+import { vector } from '@electric-sql/pglite-pgvector';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import type { Database, SqlSession } from '../src/persistence/database.ts';
-import { createSecretBox } from '../src/persistence/secrets.ts';
+import { runMigrations } from '../src/persistence/migrations.ts';
+import { createSecretBox, resolveOrCreateSecretKey } from '../src/persistence/secrets.ts';
 import { createSettingsStore } from '../src/persistence/settings.ts';
 import { createMcpStore } from '../src/persistence/mcp-store.ts';
 import { createVault, inspectSecretPayloadMeta } from '../src/persistence/vault.ts';
@@ -21,9 +25,17 @@ import { createTelemetryService } from '../src/kernel/telemetry.ts';
 import { createAppService, parseManifest } from '../src/apps/service.ts';
 import { scanHtmlDependencies, scanTypeScriptSource } from '../src/apps/compiler.ts';
 import { createDevMcpServer, SkillGate } from '../src/mcp/dev-server.ts';
-import { createAppMcpGateway } from '../src/mcp/app-gateway.ts';
 import { createApiServer } from '../src/http/server.ts';
 import { createTranslator, normalizeLocaleTag, resolveLocalizedText } from '../src/apps/i18n.ts';
+import {
+  decodeZipArchive,
+  encodeZipArchive,
+  expandBundleToFileTree,
+  parseFileTreeToBundle,
+  readBundleFromDir,
+  scanBundleRisks,
+  type AppPackageBundle,
+} from '../src/apps/package.ts';
 
 test('i18n 8-step non-empty fallback handles BCP-47 variants and single-locale plugins', () => {
   assert.equal(normalizeLocaleTag('zh'), 'zh-CN');
@@ -51,33 +63,59 @@ test('SkillGate on business MCP gateway points to read_skill (never skills_read)
 });
 
 async function openTestDb(): Promise<Database> {
-  const pg = new PGlite();
-  const schema = await readFile(new URL('../schema.sql', import.meta.url), 'utf8');
-  await pg.exec(schema);
-  const query = async (sql: string, params?: unknown[]) => {
-    const res = await pg.query(sql, params);
-    return { rows: res.rows as Record<string, unknown>[] };
+  const pg = new PGlite({ extensions: { vector } });
+  const activeTx = new AsyncLocalStorage<SqlSession>();
+  let mutex: Promise<void> = Promise.resolve();
+
+  function withMutex<T>(run: () => Promise<T>): Promise<T> {
+    const prev = mutex;
+    let release!: () => void;
+    mutex = new Promise<void>((r) => {
+      release = r;
+    });
+    return prev.then(run).finally(release);
+  }
+
+  const rawSession: SqlSession = {
+    query: async (sql: string, params?: unknown[]) => {
+      const res = await pg.query(sql, params);
+      return { rows: res.rows as Record<string, unknown>[] };
+    },
+    exec: async (sql: string) => {
+      await pg.exec(sql);
+    },
   };
-  const exec = async (sql: string) => {
-    await pg.exec(sql);
-  };
-  return {
-    query,
-    exec,
+
+  const db: Database = {
+    query: (sql: string, params?: unknown[]) => {
+      const tx = activeTx.getStore();
+      return tx ? tx.query(sql, params) : withMutex(() => rawSession.query(sql, params));
+    },
+    exec: (sql: string) => {
+      const tx = activeTx.getStore();
+      return tx ? tx.exec(sql) : withMutex(() => rawSession.exec(sql));
+    },
     transaction: async (fn) => {
-      const session: SqlSession = { query, exec };
-      await pg.exec('BEGIN');
-      try {
-        const result = await fn(session);
-        await pg.exec('COMMIT');
-        return result;
-      } catch (error) {
-        await pg.exec('ROLLBACK');
-        throw error;
+      const existing = activeTx.getStore();
+      if (existing) {
+        return fn(existing);
       }
+      return withMutex(async () => {
+        await pg.exec('BEGIN');
+        try {
+          const result = await activeTx.run(rawSession, () => fn(rawSession));
+          await pg.exec('COMMIT');
+          return result;
+        } catch (error) {
+          await pg.exec('ROLLBACK');
+          throw error;
+        }
+      });
     },
     close: () => pg.close(),
   };
+  await runMigrations(db);
+  return db;
 }
 
 test('extractSqlTables accurately distinguishes CTEs, SQL functions, and real physical tables', () => {
@@ -119,18 +157,18 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
   const db = await openTestDb();
   const filesRoot = await mkdtemp(join(tmpdir(), 'omniweaver-kernel-test-'));
   const apiToken = 'test-token-for-omniweaver-microkernel-32b';
+  const secretKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
   const eventBus = createEventBus();
-  const secretOpts = { apiToken };
-  const box = createSecretBox(secretOpts);
-  const settings = createSettingsStore(db, secretOpts);
+  const box = createSecretBox(secretKey);
+  const settings = createSettingsStore(db, secretKey);
   const mcpStore = createMcpStore(db);
   const vault = createVault(db, box);
   const dbService = createDbService(db);
   const confirmTokens = new ConfirmationTokenStore();
   const audit = createAuditService(db);
   const graph = createGraphService(db);
-  const telemetry = createTelemetryService({ secretValues: [apiToken, 'super-secret-cookie-val'] });
-  const files = createFileService({ rootDir: filesRoot, signingSecret: apiToken });
+  const telemetry = createTelemetryService({ secretValues: [secretKey, apiToken, 'super-secret-cookie-val'] });
+  const files = createFileService({ rootDir: filesRoot, signingSecret: secretKey });
 
   const records = createRecordService({
     db,
@@ -180,14 +218,12 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
     telemetry,
     skillGate,
   });
-  const appMcp = createAppMcpGateway({ apps, skillGate });
 
   const [devClientTx, devServerTx] = InMemoryTransport.createLinkedPair();
-  const [appClientTx, appServerTx] = InMemoryTransport.createLinkedPair();
   const devClient = new Client({ name: 'dev-test', version: '1.0.0' });
-  const appClient = new Client({ name: 'app-test', version: '1.0.0' });
 
   const httpServer = createApiServer({
+    signingSecret: secretKey,
     apiToken,
     apps,
     records,
@@ -222,8 +258,6 @@ test('microkernel: unified single-tier apps, virtual imports, per-app isolation,
     await Promise.all([
       devMcp.connect(devServerTx),
       devClient.connect(devClientTx),
-      appMcp.connect(appServerTx),
-      appClient.connect(appClientTx),
     ]);
 
     // 1. SkillGate blocks code app_create before reading platform/engineering-principles
@@ -773,6 +807,51 @@ export async function collect() { return { site: tiktokSite.key }; }
     });
     assert.equal(cachedResp.status, 304);
 
+    // Sandboxed Workbench `srcdoc` iframes send `Sec-Fetch-Site: cross-site` (opaque origin):
+    // untokenized cross-site requests MUST still be rejected with 401, while Workbench-signed `?wt=` requests succeed.
+    const crossSiteBlocked = await fetch(`${baseUrl}${copied.url}`, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    assert.equal(crossSiteBlocked.status, 401);
+
+    const uiContribResp = await fetch(`${baseUrl}/api/contributions`, {
+      headers: { 'x-omniweaver-ui': '1' },
+    });
+    assert.equal(uiContribResp.status, 200);
+    const wt = uiContribResp.headers.get('x-omni-file-token');
+    assert.ok(wt && wt.includes('.'), 'Workbench API responses must issue x-omni-file-token');
+
+    const sandboxIframeMediaResp = await fetch(`${baseUrl}${copied.url}?wt=${encodeURIComponent(wt)}`, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    assert.equal(sandboxIframeMediaResp.status, 200);
+    assert.equal(await sandboxIframeMediaResp.text(), '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+
+    const forgedTokenResp = await fetch(`${baseUrl}${copied.url}?wt=forged.token`, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    });
+    assert.equal(forgedTokenResp.status, 401);
+
+    const evilHostStatus = await new Promise<number>((resolveStatus, rejectReq) => {
+      const targetUrl = new URL(`${baseUrl}${copied.url}?wt=${encodeURIComponent(wt)}`);
+      const req = httpRequest(
+        {
+          hostname: targetUrl.hostname,
+          port: targetUrl.port,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          method: 'GET',
+          headers: { host: 'evil.example.com', 'sec-fetch-site': 'cross-site' },
+        },
+        (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+    assert.equal(evilHostStatus, 401);
+
     // 10. Standalone Public Page (`/p/:appId/:pageId`), frontend `<script type="module">` virtual import & allowlist
     await callDev('app_create', {
       origin: 'builtin',
@@ -972,10 +1051,9 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     });
     assert.equal(blockedAppRpc.status, 403);
 
-    // 11. Business App MCP Gateway (`/api/mcp`)
-    const discovered = await appClient.callTool({ name: 'discover', arguments: {} });
-    assert.equal(discovered.isError, undefined);
-    const discApps = ((discovered.structuredContent as { apps: Array<{ appId: string }> }).apps).map((a) => a.appId);
+    // 11. Unified MCP Public Action Discovery (`app_actions_list`)
+    const discovered = await callDev<{ items: Array<{ appId: string }> }>('app_actions_list', { publicOnly: true });
+    const discApps = discovered.items.map((a) => a.appId);
     assert.ok(discApps.includes('datasets'));
 
     // 12. Unified `apt` Uninstall Preview & Shared vs Package vs Local Record Selection
@@ -1131,14 +1209,11 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     const apiLogsJson = (await apiLogsResp.json()) as { items: Array<{ target: string }> };
     assert.equal(apiLogsJson.items[0]?.target, 'keepalive');
 
-    const platformDiscover = await appClient.callTool({
-      name: 'discover',
-      arguments: { appId: 'platform' },
+    const platformActions = await callDev<{ items: Array<{ actionId: string }> }>('app_actions_list', {
+      appId: 'platform',
+      publicOnly: true,
     });
-    const pdJson = JSON.parse((platformDiscover.content as Array<{ text: string }>)[0]!.text) as {
-      actions: Array<{ actionId: string }>;
-    };
-    const pdIds = pdJson.actions.map((a) => a.actionId);
+    const pdIds = platformActions.items.map((a) => a.actionId);
     for (const id of [
       'platform.runtime_logs',
       'platform.events_recent',
@@ -1146,36 +1221,18 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
       'platform.record_revisions',
       'platform.graph_inspect',
     ]) {
-      assert.ok(pdIds.includes(id), `Expected ${id} in discover(platform)`);
+      assert.ok(pdIds.includes(id), `Expected ${id} in app_actions_list(platform)`);
     }
 
-    const appLogsRes = await appClient.callTool({
-      name: 'invoke',
-      arguments: { actionId: 'platform.runtime_logs', input: { appId: 'accounts', limit: 5 } },
+    const appLogsRes = await callDev<{ output: { items: Array<{ target: string }> } }>('app_action_call', {
+      actionId: 'platform.runtime_logs',
+      input: { appId: 'accounts', limit: 5 },
     });
-    assert.equal(appLogsRes.isError, undefined);
-    const appLogsObj = JSON.parse((appLogsRes.content as Array<{ text: string }>)[0]!.text) as {
-      items: Array<{ target: string }>;
-    };
-    assert.ok(appLogsObj.items.some((x) => x.target === 'keepalive'));
+    assert.ok(appLogsRes.output.items.some((x) => x.target === 'keepalive'));
 
-    const appEventsRes = await appClient.callTool({
-      name: 'invoke',
-      arguments: { actionId: 'platform.events_recent', input: { limit: 5 } },
-    });
-    assert.equal(appEventsRes.isError, undefined);
-
-    const appDaemonsRes = await appClient.callTool({
-      name: 'invoke',
-      arguments: { actionId: 'platform.daemons_status', input: {} },
-    });
-    assert.equal(appDaemonsRes.isError, undefined);
-
-    const appGraphRes = await appClient.callTool({
-      name: 'invoke',
-      arguments: { actionId: 'platform.graph_inspect', input: { kind: 'app', id: 'accounts' } },
-    });
-    assert.equal(appGraphRes.isError, undefined);
+    await callDev('app_action_call', { actionId: 'platform.events_recent', input: { limit: 5 } });
+    await callDev('app_action_call', { actionId: 'platform.daemons_status', input: {} });
+    await callDev('app_action_call', { actionId: 'platform.graph_inspect', input: { kind: 'app', id: 'accounts' } });
 
     // Page principal MUST be denied platform.* diagnostics
     await assert.rejects(
@@ -1202,9 +1259,7 @@ export async function save_page(ctx: AppContext, input: { pageId: string; appId:
     httpServer.closeAllConnections();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await devClient.close();
-    await appClient.close();
     await devMcp.close();
-    await appMcp.close();
     await db.close();
     await rm(filesRoot, { recursive: true, force: true });
   }
@@ -1241,7 +1296,7 @@ test('telemetry ring buffer enforces capacity, filtering, and redaction; inspect
   assert.ok(meta.cookies.some((c) => c.name === 'sid' && c.valueLength === secretVal.length));
 });
 
-test('dbService and business MCP gateway normalize Date values to ISO strings instead of {} or ZodError', async () => {
+test('dbService and unified MCP server normalize Date values to ISO strings and sanitize oversized base64 blobs', async () => {
   const db = await openTestDb();
   const dbService = createDbService(db);
   const owned = new Set(['date_items']);
@@ -1285,24 +1340,1343 @@ test('dbService and business MCP gateway normalize Date values to ISO strings in
   const browsed = await dbService.browseTable('date_items', { page: 1, pageSize: 10 });
   assert.equal(browsed.rows[0]?.event_at, iso);
 
+  const bigBase64 = 'data:image/png;base64,' + 'A'.repeat(16_000);
   const mockApps = {
     listActions: async () => [{ actionId: 'demo.read_date', requiresSkills: [] }],
-    callAction: async () => ({ output: { published_at: new Date(iso), nested: { arr: [new Date(iso)] } } }),
-  } as unknown as Parameters<typeof createAppMcpGateway>[0]['apps'];
-  const appMcp = createAppMcpGateway({ apps: mockApps, skillGate: new SkillGate() });
-  const appClient = new Client({ name: 'date-test-client', version: '1.0.0' });
+    callAction: async () => ({ output: { published_at: new Date(iso), screenshot: bigBase64, nested: { arr: [new Date(iso)] } } }),
+  } as unknown as Parameters<typeof createDevMcpServer>[0]['apps'];
+  const unifiedMcp = createDevMcpServer({
+    apps: mockApps,
+    records: {} as never,
+    graph: {} as never,
+    audit: {} as never,
+    dbService,
+    eventBus: {} as never,
+    vault: {} as never,
+    skillGate: new SkillGate(),
+  });
+  const mcpClient = new Client({ name: 'date-test-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await appMcp.connect(serverTransport);
-  await appClient.connect(clientTransport);
+  await unifiedMcp.connect(serverTransport);
+  await mcpClient.connect(clientTransport);
   try {
-    const res = await appClient.callTool({ name: 'invoke', arguments: { actionId: 'demo.read_date', input: {} } });
+    const res = await mcpClient.callTool({ name: 'app_action_call', arguments: { actionId: 'demo.read_date', input: {} } });
     const text = ((res.content as Array<{ type: string; text?: string }>)[0]?.text) ?? '';
-    const parsed = JSON.parse(text) as { published_at: unknown; nested: { arr: unknown[] } };
-    assert.equal(parsed.published_at, iso);
-    assert.deepEqual(parsed.nested.arr, [iso]);
+    const parsed = JSON.parse(text) as { output: { published_at: unknown; screenshot: string; nested: { arr: unknown[] } } };
+    assert.equal(parsed.output.published_at, iso);
+    assert.deepEqual(parsed.output.nested.arr, [iso]);
+    assert.match(parsed.output.screenshot, /^\[omitted screenshot:/);
   } finally {
-    await appClient.close();
-    await appMcp.close();
+    await mcpClient.close();
+    await unifiedMcp.close();
     await db.close();
+  }
+});
+
+test('unified single-port server: versioned DB migrations, persistent .secret_key, static web shell, browser guard & unified MCP tokens', async () => {
+  const db = await openTestDb();
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'omniweaver-unified-test-'));
+  const webDistDir = join(tmpRoot, 'web-dist');
+  const filesRoot = join(tmpRoot, 'files');
+  const keyFilePath = join(filesRoot, '.secret_key');
+
+  try {
+    // 1. Ordered transactional migrations are idempotent and roll back atomically on failure
+    const noopRun = await runMigrations(db);
+    assert.equal(noopRun.applied.length, 0);
+    assert.equal(noopRun.currentVersion, 4);
+
+    const upgRun = await runMigrations(db, [
+      {
+        version: 5,
+        name: 'test_upgrade_column',
+        sql: `ALTER TABLE public.mcp_clients ADD COLUMN IF NOT EXISTS note text NOT NULL DEFAULT '';`,
+      },
+    ]);
+    assert.deepEqual(upgRun.applied, [5]);
+    assert.equal(upgRun.currentVersion, 5);
+
+    await assert.rejects(() =>
+      runMigrations(db, [
+        { version: 5, name: 'test_upgrade_column', sql: 'SELECT 1;' },
+        { version: 6, name: 'broken_migration', sql: 'ALTER TABLE public.nonexistent_tbl ADD COLUMN bad int;' },
+      ]),
+    );
+    const afterFail = await runMigrations(db, [
+      { version: 5, name: 'test_upgrade_column', sql: 'SELECT 1;' },
+    ]);
+    assert.equal(afterFail.currentVersion, 5);
+
+    // 2. Auto-generated persistent secret key (0600, reused across restarts)
+    const generatedKey1 = await resolveOrCreateSecretKey({ keyFilePath });
+    assert.match(generatedKey1, /^[a-f0-9]{64}$/);
+    const keyStat = await stat(keyFilePath);
+    assert.equal(keyStat.mode & 0o777, 0o600);
+    const generatedKey2 = await resolveOrCreateSecretKey({ keyFilePath });
+    assert.equal(generatedKey2, generatedKey1);
+
+    // 3. Unified server WITHOUT static API_TOKEN serves Web Shell, enforces browser guard, and gates /mcp by token scope
+    await mkdir(join(webDistDir, 'assets'), { recursive: true });
+    await writeFile(join(webDistDir, 'index.html'), '<!doctype html><title>OmniWeaver Workbench</title>');
+    await writeFile(join(webDistDir, 'assets', 'app-123.js'), 'console.log("omni");');
+
+    const box = createSecretBox(generatedKey1);
+    const settings = createSettingsStore(db, generatedKey1);
+    const mcpStore = createMcpStore(db);
+    const vault = createVault(db, box);
+    const dbService = createDbService(db);
+    const confirmTokens = new ConfirmationTokenStore();
+    const audit = createAuditService(db);
+    const graph = createGraphService(db);
+    const eventBus = createEventBus();
+    const files = createFileService({ rootDir: filesRoot, signingSecret: generatedKey1 });
+    const records = createRecordService({
+      db,
+      graph,
+      audit,
+      eventBus,
+      confirmTokens,
+      getAppManifest: async () => undefined,
+      appExists: async () => false,
+    });
+    const apps = createAppService({
+      db,
+      dbService,
+      eventBus,
+      graph,
+      files,
+      records,
+      audit,
+      confirmTokens,
+      vault,
+      settings,
+    });
+
+    const httpServer = createApiServer({
+      signingSecret: generatedKey1,
+      publicBaseUrl: 'https://omni.example.com',
+      webAllowedHosts: 'my-nas.local',
+      webDistDir,
+      apps,
+      records,
+      graph,
+      files,
+      audit,
+      dbService,
+      eventBus,
+      vault,
+      settings,
+      mcpStore,
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (httpServer.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // Static shell & SPA history fallback
+      const rootRes = await fetch(`${baseUrl}/`);
+      assert.equal(rootRes.status, 200);
+      assert.match(await rootRes.text(), /OmniWeaver Workbench/);
+
+      const spaRes = await fetch(`${baseUrl}/settings/mcp`);
+      assert.equal(spaRes.status, 200);
+      assert.match(await spaRes.text(), /OmniWeaver Workbench/);
+
+      const assetRes = await fetch(`${baseUrl}/assets/app-123.js`);
+      assert.equal(assetRes.status, 200);
+      assert.match(assetRes.headers.get('cache-control') ?? '', /immutable/);
+      const assetEtag = assetRes.headers.get('etag')!;
+      const cachedAsset = await fetch(`${baseUrl}/assets/app-123.js`, {
+        headers: { 'if-none-match': assetEtag },
+      });
+      assert.equal(cachedAsset.status, 304);
+
+      const missingAsset = await fetch(`${baseUrl}/assets/missing.js`);
+      assert.equal(missingAsset.status, 404);
+
+      // Browser security guard: blocks missing UI header, cross-site fetch, and mismatched Origin
+      const noHeaderApi = await fetch(`${baseUrl}/api/apps`);
+      assert.equal(noHeaderApi.status, 401);
+
+      const crossSiteApi = await fetch(`${baseUrl}/api/apps`, {
+        headers: { 'x-omniweaver-ui': '1', 'sec-fetch-site': 'cross-site' },
+      });
+      assert.equal(crossSiteApi.status, 401);
+
+      const badOriginApi = await fetch(`${baseUrl}/api/apps`, {
+        headers: { 'x-omniweaver-ui': '1', origin: 'https://evil.example.org' },
+      });
+      assert.equal(badOriginApi.status, 401);
+
+      const validUiApi = await fetch(`${baseUrl}/api/apps`, {
+        headers: { 'x-omniweaver-ui': '1', origin: baseUrl },
+      });
+      assert.equal(validUiApi.status, 200);
+
+      // Browser UI header MUST NOT bypass /mcp Bearer authentication
+      const uiBypassMcp = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'x-omniweaver-ui': '1', 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(uiBypassMcp.status, 401);
+
+      // Legacy /api/mcp endpoint is no longer exposed
+      const removedApiMcp = await fetch(`${baseUrl}/api/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(removedApiMcp.status, 401);
+
+      // Create unified MCP client token via Workbench UI API
+      const createClientRes = await fetch(`${baseUrl}/api/mcp-clients`, {
+        method: 'POST',
+        headers: { 'x-omniweaver-ui': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Cursor IDE' }),
+      });
+      assert.equal(createClientRes.status, 201);
+      const tokenPayload = (await createClientRes.json()) as {
+        client: { id: string; name: string; tokenPrefix: string };
+        token: string;
+      };
+      assert.match(tokenPayload.token, /^ow_mcp_/);
+      assert.equal(tokenPayload.client.name, 'Cursor IDE');
+
+      // Issued token is accepted on unified `/mcp`
+      const mcpInitRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${tokenPayload.token}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1.0' },
+          },
+        }),
+      });
+      assert.equal(mcpInitRes.status, 200);
+
+      // Listing tokens never leaks plaintext token, records `lastUsedAt`, and revoking immediately blocks access
+      const listRes = await fetch(`${baseUrl}/api/mcp-clients`, {
+        headers: { 'x-omniweaver-ui': '1' },
+      });
+      const listBody = await listRes.text();
+      assert.equal(listBody.includes(tokenPayload.token), false);
+      const listJson = JSON.parse(listBody) as {
+        items: Array<{ id: string; lastUsedAt: string | null }>;
+      };
+      assert.ok(listJson.items.find((c) => c.id === tokenPayload.client.id)?.lastUsedAt);
+
+      const revokeRes = await fetch(
+        `${baseUrl}/api/mcp-clients/${encodeURIComponent(tokenPayload.client.id)}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-omniweaver-ui': '1' },
+        },
+      );
+      assert.equal(revokeRes.status, 200);
+
+      const afterRevoke = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${tokenPayload.token}`,
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      });
+      assert.equal(afterRevoke.status, 401);
+    } finally {
+      apps.close();
+      await eventBus.drain(500);
+      httpServer.closeAllConnections();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  } finally {
+    await db.close();
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('systematic record reference resolution: containment auto-unlink, multi-source detach, exclusive anti-wildcard cascade, and refFields onDelete', async () => {
+  const db = await openTestDb();
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'omniweaver-ref-del-'));
+  try {
+    const secretKey = 'a'.repeat(64);
+    const eventBus = createEventBus();
+    const box = createSecretBox(secretKey);
+    const settings = createSettingsStore(db, secretKey);
+    const vault = createVault(db, box);
+    const dbService = createDbService(db);
+    const confirmTokens = new ConfirmationTokenStore();
+    const audit = createAuditService(db);
+    const graph = createGraphService(db);
+    const telemetry = createTelemetryService({ secretValues: [secretKey] });
+    const files = createFileService({ rootDir: join(tmpRoot, 'files'), signingSecret: secretKey });
+
+    const records = createRecordService({
+      db,
+      graph,
+      audit,
+      eventBus,
+      confirmTokens,
+      getAppManifest: async (appId) => {
+        const res = await db.query(`SELECT files FROM public.platform_apps WHERE id = $1`, [appId]);
+        if (!res.rows[0]) return undefined;
+        try {
+          return parseManifest((res.rows[0].files ?? {}) as Record<string, string>);
+        } catch {
+          return undefined;
+        }
+      },
+      appExists: async (appId) => {
+        const res = await db.query(`SELECT 1 FROM public.platform_apps WHERE id = $1`, [appId]);
+        return Boolean(res.rows[0]);
+      },
+    });
+
+    const apps = createAppService({
+      db,
+      dbService,
+      eventBus,
+      graph,
+      files,
+      records,
+      audit,
+      confirmTokens,
+      vault,
+      settings,
+      telemetry,
+    });
+
+    const lifecycleEvents: string[] = [];
+    eventBus.subscribe('*', (ev) => {
+      if (ev.type.endsWith('.record_updated') || ev.type.endsWith('.record_deleted')) {
+        lifecycleEvents.push(`${ev.type}:${String((ev.data as Record<string, unknown>)?.recordId ?? '')}`);
+      }
+    });
+
+    try {
+      await apps.create({
+        origin: 'builtin',
+        protected: true,
+        files: {
+          'manifest.json': JSON.stringify({
+            id: 'ingest',
+            name: { en: 'Data Ingestion', 'zh-CN': '数据采集' },
+            version: '1.0.0',
+            entry: 'index.ts',
+            tables: [
+              {
+                table: 'ingest_sources',
+                comment: 'Test sources table',
+                columns: [
+                  { name: 'source_id', type: 'text', primaryKey: true, comment: 'PK' },
+                  { name: 'name', type: 'text', comment: 'Title' },
+                ],
+              },
+            ],
+            recordTypes: [
+              {
+                type: 'source',
+                title: { en: 'Data Source', 'zh-CN': '数据采集源' },
+                table: 'ingest_sources',
+                keyColumn: 'source_id',
+                titleColumn: 'name',
+                inspectRoute: { route: 'app:ingest:workbench', keyParam: 'sourceId' },
+              },
+            ],
+            actions: [
+              {
+                name: 'save_source',
+                title: 'Save source',
+                description: 'Save test source record.',
+                inputSchema: {
+                  type: 'object',
+                  required: ['id', 'name'],
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: 'string', description: 'Source ID' },
+                    name: { type: 'string', description: 'Source name' },
+                    appId: { type: 'string', description: 'Optional topic app ID' },
+                  },
+                },
+              },
+            ],
+          }),
+          'index.ts': `import type { AppContext } from '@omniweaver/sdk';
+export async function save_source(ctx: AppContext, input: { id: string; name: string; appId?: string }) {
+  return ctx.records.save('source', input.id, {
+    row: { source_id: input.id, name: input.name },
+    appId: input.appId,
+  });
+}
+`,
+        },
+      });
+
+      await apps.create({
+        origin: 'builtin',
+        protected: true,
+        files: {
+          'manifest.json': JSON.stringify({
+            id: 'pipeline',
+            name: { en: 'Data Pipelines', 'zh-CN': '数据流水线' },
+            version: '1.0.0',
+            entry: 'index.ts',
+            tables: [
+              {
+                table: 'pipelines',
+                comment: 'Test pipelines table',
+                columns: [
+                  { name: 'pipeline_id', type: 'text', primaryKey: true, comment: 'PK' },
+                  { name: 'name', type: 'text', comment: 'Title' },
+                  { name: 'subscription_json', type: 'jsonb', default: "'{}'::jsonb", comment: 'Filter' },
+                  { name: 'fallback_source_id', type: 'text', nullable: true, comment: 'Optional fallback source' },
+                ],
+              },
+            ],
+            recordTypes: [
+              {
+                type: 'pipeline',
+                title: { en: 'Data Pipeline', 'zh-CN': '数据工作流' },
+                table: 'pipelines',
+                keyColumn: 'pipeline_id',
+                titleColumn: 'name',
+                subscriptionColumn: 'subscription_json',
+                refFields: [
+                  { field: 'fallback_source_id', target: 'ingest:source', onDelete: 'set_null' },
+                ],
+                inspectRoute: { route: 'app:pipeline:workbench', keyParam: 'pipelineId' },
+              },
+            ],
+            actions: [
+              {
+                name: 'save_flow',
+                title: 'Save flow',
+                description: 'Save test pipeline record.',
+                inputSchema: {
+                  type: 'object',
+                  required: ['id', 'name', 'subscription'],
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: 'string', description: 'Pipeline ID' },
+                    name: { type: 'string', description: 'Pipeline name' },
+                    subscription: { type: 'object', description: 'Event filter' },
+                    fallbackSourceId: { type: 'string', description: 'Optional nullable fallback source' },
+                  },
+                },
+              },
+            ],
+          }),
+          'index.ts': `import type { AppContext, Json } from '@omniweaver/sdk';
+export async function save_flow(ctx: AppContext, input: { id: string; name: string; subscription: Record<string, Json>; fallbackSourceId?: string }) {
+  return ctx.records.save('pipeline', input.id, {
+    row: {
+      pipeline_id: input.id,
+      name: input.name,
+      subscription_json: input.subscription,
+      fallback_source_id: input.fallbackSourceId ?? null,
+    },
+  });
+}
+`,
+        },
+      });
+
+      await apps.create({ id: 'topic_stock_intel', name: '股票情报' });
+
+      await apps.callAction('ingest.save_source', {
+        id: 'feishu_9',
+        name: '飞书 · 六合一9群',
+        appId: 'topic_stock_intel',
+      });
+      await apps.callAction('ingest.save_source', {
+        id: 'feishu_8',
+        name: '飞书 · 六合一8群',
+        appId: 'topic_stock_intel',
+      });
+
+      // Flow 1: Multi-source subscription (2 sources) + nullable refField pointing to feishu_9
+      await apps.callAction('pipeline.save_flow', {
+        id: 'stock_realtime',
+        name: '股票信息实时流',
+        subscription: {
+          type: 'ingest.item.ready',
+          record: ['ingest:source:feishu_9', 'ingest:source:feishu_8'],
+        },
+        fallbackSourceId: 'feishu_9',
+      });
+
+      // Flow 2: Exclusive single-source subscription (solely feishu_9)
+      await apps.callAction('pipeline.save_flow', {
+        id: 'feishu_9_only_archive',
+        name: '九群专属归档流',
+        subscription: {
+          type: 'ingest.item.ready',
+          record: ['ingest:source:feishu_9'],
+        },
+      });
+
+      const preview = await records.previewDelete('ingest:source:feishu_9', { locale: 'zh-CN' });
+      assert.equal(preview.canDelete, true);
+      assert.ok(preview.confirmToken);
+
+      // Stateless token survives across a restarted ConfirmationTokenStore instance with the same key
+      const restartedStore = new ConfirmationTokenStore();
+      assert.equal(
+        restartedStore.issue('record:ingest:source:feishu_9', {
+          recordId: 'ingest:source:feishu_9',
+          revision: preview.record.revision,
+          hardBlockersCount: 0,
+          resolvablePlans: [
+            { recordId: 'pipeline:pipeline:feishu_9_only_archive', revision: 1, resolution: 'cascade' },
+            { recordId: 'pipeline:pipeline:stock_realtime', revision: 1, resolution: 'detach' },
+          ],
+        }),
+        preview.confirmToken,
+      );
+      assert.equal(preview.blockers.length, 0);
+      assert.deepEqual(preview.containedInApps, [{ appId: 'topic_stock_intel', title: '股票情报' }]);
+      assert.equal(preview.references.length, 2);
+
+      const multiRef = preview.references.find((r) => r.fromId === 'pipeline:pipeline:stock_realtime')!;
+      assert.equal(multiRef.title, '股票信息实时流');
+      assert.equal(multiRef.recordTypeTitle, '数据工作流');
+      assert.equal(multiRef.resolution, 'detach');
+      assert.equal(multiRef.defaultChecked, true);
+      assert.deepEqual(multiRef.inspectNavigate, {
+        route: 'app:pipeline:workbench',
+        params: { pipelineId: 'stock_realtime' },
+      });
+
+      const soloRef = preview.references.find((r) => r.fromId === 'pipeline:pipeline:feishu_9_only_archive')!;
+      assert.equal(soloRef.title, '九群专属归档流');
+      assert.equal(soloRef.reasonKind, 'subscription_exclusive');
+      assert.equal(soloRef.resolution, 'cascade');
+      assert.equal(soloRef.defaultChecked, false);
+
+      // Anti-wildcard guard: attempting to detach an exclusive subscriber instead of cascading is rejected
+      await assert.rejects(
+        () =>
+          records.delete('ingest:source:feishu_9', {
+            confirmToken: preview.confirmToken!,
+            detachRecordIds: ['pipeline:pipeline:stock_realtime', 'pipeline:pipeline:feishu_9_only_archive'],
+          }),
+        (err: unknown) => (err as { code?: string }).code === 'INVALID_DETACH_TARGET',
+      );
+
+      // Re-issue preview token (previous one-time token was consumed above) and execute atomic detach + cascade + delete
+      const preview2 = await records.previewDelete('ingest:source:feishu_9', { locale: 'zh-CN' });
+      assert.ok(preview2.confirmToken);
+
+      const delResult = await records.delete('ingest:source:feishu_9', {
+        confirmToken: preview2.confirmToken!,
+        detachRecordIds: ['pipeline:pipeline:stock_realtime'],
+        cascadeDeleteRecordIds: ['pipeline:pipeline:feishu_9_only_archive'],
+        actor: 'ui',
+      });
+      assert.equal(delResult.deleted, true);
+      assert.deepEqual(delResult.detachedRecordIds, ['pipeline:pipeline:stock_realtime']);
+      assert.deepEqual(delResult.cascadedRecordIds, ['pipeline:pipeline:feishu_9_only_archive']);
+
+      assert.equal(await records.exists('ingest:source:feishu_9'), false);
+      assert.equal(await records.exists('pipeline:pipeline:feishu_9_only_archive'), false);
+      assert.equal(await records.exists('ingest:source:feishu_8'), true);
+
+      const updatedRealtime = await records.get('pipeline:pipeline:stock_realtime');
+      assert.equal(updatedRealtime.meta.revision, 2);
+      assert.equal(updatedRealtime.snapshot.row.fallback_source_id, null);
+      assert.deepEqual(updatedRealtime.snapshot.row.subscription_json, {
+        type: 'ingest.item.ready',
+        record: ['ingest:source:feishu_8'],
+      });
+
+      await eventBus.drain(500);
+      assert.ok(lifecycleEvents.includes('pipeline.record_updated:pipeline:pipeline:stock_realtime'));
+      assert.ok(lifecycleEvents.includes('pipeline.record_deleted:pipeline:pipeline:feishu_9_only_archive'));
+      assert.ok(lifecycleEvents.includes('ingest.record_deleted:ingest:source:feishu_9'));
+    } finally {
+      apps.close();
+      await eventBus.drain(500);
+    }
+  } finally {
+    await db.close();
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('package codec, .zip round-trip & zip-slip defense, and deterministic zero-privacy risk scanner', () => {
+  const sampleBundle: AppPackageBundle = {
+    appId: 'topic_sample',
+    version: '1.0.0',
+    files: {
+      'manifest.json': JSON.stringify({
+        id: 'topic_sample',
+        name: 'Sample Topic',
+        version: '1.0.0',
+        description: 'Sample packaged topic app',
+      }),
+    },
+    records: [
+      {
+        recordId: 'ingest:source:hn_rss',
+        hostApp: 'ingest',
+        recordType: 'source',
+        recordKey: 'hn_rss',
+        row: {
+          source_id: 'hn_rss',
+          name: 'HN RSS',
+          url: 'https://news.ycombinator.com/rss',
+          code: 'export async function collect() { return []; }',
+        },
+        children: {},
+      },
+      {
+        recordId: 'pages:page:sample_home',
+        hostApp: 'pages',
+        recordType: 'page',
+        recordKey: 'sample_home',
+        row: {
+          page_id: 'sample_home',
+          app_id: 'topic_sample',
+          title: 'Home',
+          html: '<!doctype html><html><body><h1>Hello</h1></body></html>',
+        },
+        children: {},
+      },
+    ],
+  };
+
+  const tree = expandBundleToFileTree(sampleBundle);
+  assert.ok('records/ingest/source/hn_rss.json' in tree);
+  assert.ok('records/ingest/source/hn_rss.code.ts' in tree);
+  assert.ok('records/pages/page/sample_home.html.html' in tree);
+
+  const zipBytes = encodeZipArchive(tree);
+  const decodedTree = decodeZipArchive(zipBytes);
+  const roundTripped = parseFileTreeToBundle(decodedTree);
+  assert.equal(roundTripped.appId, 'topic_sample');
+  assert.equal(roundTripped.records.length, 2);
+  assert.equal(
+    roundTripped.records.find((r) => r.recordKey === 'hn_rss')?.row.code,
+    'export async function collect() { return []; }',
+  );
+  assert.equal(
+    roundTripped.records.find((r) => r.recordKey === 'sample_home')?.row.html,
+    '<!doctype html><html><body><h1>Hello</h1></body></html>',
+  );
+
+  // Reject path traversal in both encoder and raw tampered .zip decoder (Zip-Slip defense)
+  assert.throws(
+    () => encodeZipArchive({ '../escape.ts': 'export const x = 1;' }),
+    (err: unknown) => (err as { code?: string }).code === 'PACKAGE_PATH_TRAVERSAL',
+  );
+  const tamperedZip = Buffer.from(encodeZipArchive({ 'manifest.json': '{}' }));
+  const targetBytes = Buffer.from('manifest.json', 'utf8');
+  const evilBytes = Buffer.from('../manifest.j', 'utf8');
+  let idx = tamperedZip.indexOf(targetBytes);
+  while (idx >= 0) {
+    evilBytes.copy(tamperedZip, idx);
+    idx = tamperedZip.indexOf(targetBytes, idx + 1);
+  }
+  assert.throws(
+    () => decodeZipArchive(tamperedZip),
+    (err: unknown) => (err as { code?: string }).code === 'PACKAGE_PATH_TRAVERSAL',
+  );
+
+  // Clean bundle passes risk scan with 0 findings
+  const cleanScan = scanBundleRisks(sampleBundle);
+  assert.equal(cleanScan.findings.length, 0);
+  assert.deepEqual(cleanScan.inventory.externalUrls, [
+    { location: 'records/ingest/source/hn_rss.json', url: 'https://news.ycombinator.com/rss' },
+  ]);
+
+  // Dirty bundle with hardcoded API key, personal host path, LAN IP, and inline URL token is caught
+  const dirtyBundle: AppPackageBundle = {
+    ...sampleBundle,
+    files: {
+      ...sampleBundle.files,
+      'index.ts': `
+        const leak = "sk-proj-1234567890abcdefghijklmnop";
+        const localFile = "/Users/alice/Documents/private.csv";
+        const lanApi = "http://192.168.1.88:9000/feed?api_key=supersecret999999";
+        export { leak, localFile, lanApi };
+      `,
+    },
+  };
+  const dirtyScan = scanBundleRisks(dirtyBundle);
+  const codes = new Set(dirtyScan.findings.map((f) => f.code));
+  assert.ok(codes.has('HARDCODED_API_KEY'));
+  assert.ok(codes.has('HOST_PERSONAL_PATH'));
+  assert.ok(codes.has('PRIVATE_NETWORK_ADDRESS'));
+  assert.ok(codes.has('URL_INLINE_CREDENTIAL'));
+});
+
+test('cold-start system registry seeding, packaging/import .zip, datasets table sync, 3-way upgrade merge, 1-click rollback & GitHub PR publishing', async () => {
+  const { createServer } = await import('node:http');
+
+  // 1. Verify cold-start seeding of all 14 pure builtin system apps from registry/system/
+  const coldDb = await openTestDb();
+  const coldTmp = await mkdtemp(join(tmpdir(), 'omniweaver-cold-seed-'));
+  try {
+    const eventBus = createEventBus();
+    const dbService = createDbService(coldDb);
+    const audit = createAuditService(coldDb);
+    const graph = createGraphService(coldDb);
+    const confirmTokens = new ConfirmationTokenStore('cold-seed-key');
+    const box = createSecretBox('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    const settings = createSettingsStore(coldDb, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+    const vault = createVault(coldDb, box);
+    const files = createFileService({ rootDir: coldTmp, signingSecret: 'cold-seed-key' });
+    const records = createRecordService({
+      db: coldDb,
+      graph,
+      audit,
+      eventBus,
+      confirmTokens,
+      getAppManifest: async (appId) => {
+        const r = await coldDb.query('SELECT files FROM public.platform_apps WHERE id = $1', [appId]);
+        return r.rows[0] ? parseManifest(r.rows[0].files as Record<string, string>) : undefined;
+      },
+      appExists: async (appId) =>
+        Boolean((await coldDb.query('SELECT 1 FROM public.platform_apps WHERE id = $1', [appId])).rows[0]),
+    });
+    const apps = createAppService({
+      db: coldDb,
+      dbService,
+      eventBus,
+      graph,
+      files,
+      records,
+      audit,
+      confirmTokens,
+      vault,
+      settings,
+    });
+
+    try {
+      const seeded = await apps.bootstrapSystemRegistry();
+      assert.equal(seeded.installed.length, 14);
+      assert.equal(seeded.upgraded.length, 0);
+
+      // Pure system cold start must contain ZERO pre-installed configuration records (no site drivers, adapters, or sources)
+      const allRecs = await records.list({});
+      assert.equal(allRecs.length, 0);
+      const emptySearchProvs = (await apps.callAction('search.providers_get', {})).output as {
+        items: unknown[];
+      };
+      assert.equal(emptySearchProvs.items.length, 0);
+
+      // Verify official Marketplace package `registry/apps/search_engines` v0.1.0 installs, exposes 12 providers + web_search adapter, and uninstalls cleanly
+      const searchEnginesBundle = await readBundleFromDir(join(process.cwd(), 'registry', 'apps', 'search_engines'));
+      assert.equal(searchEnginesBundle.version, '0.1.0');
+      assert.equal(scanBundleRisks(searchEnginesBundle).findings.length, 0);
+      const installedSearchPkg = await apps.commitPackageInstall({
+        bundle: searchEnginesBundle,
+        origin: 'store',
+        actor: 'test',
+      });
+      assert.equal(installedSearchPkg.version, '0.1.0');
+      assert.equal(installedSearchPkg.recordsCount, 13);
+      const loadedSearchProvs = (await apps.callAction('search.providers_get', {})).output as {
+        items: Array<{ providerId: string; enabled: boolean }>;
+      };
+      assert.equal(loadedSearchProvs.items.length, 12);
+      assert.equal(await records.exists('ingest:adapter:web_search'), true);
+      const seUninstPrev = await apps.previewUninstall('search_engines');
+      assert.equal(seUninstPrev.canUninstall, true);
+      await apps.uninstall('search_engines', {
+        confirmToken: seUninstPrev.confirmToken!,
+      });
+      assert.equal((await records.list({})).length, 0);
+
+      // Second bootstrap call is a 0-op idempotent pass
+      const secondSeed = await apps.bootstrapSystemRegistry();
+      assert.equal(secondSeed.installed.length, 0);
+      assert.equal(secondSeed.upgraded.length, 0);
+
+      // Agent registers the built-in `packages` copilot channel via agent.channel extension
+      const channelsOut = (await apps.callAction('agent.list_channels', {})).output as {
+        channels: Array<{ id: string }>;
+      };
+      assert.ok(channelsOut.channels.some((c) => c.id === 'packages'));
+
+      // 2. Author a self-contained topic app v1.0.0 with dataset + ingest source (having local auth_connection_id) + pipeline
+      await apps.create(
+        {
+          mode: 'save',
+          files: {
+            'manifest.json': JSON.stringify({
+              id: 'topic_alpha',
+              name: { en: 'Alpha Intel', 'zh-CN': 'Alpha 情报' },
+              version: '1.0.0',
+              description: 'Self-contained topic package test',
+              maintainers: ['octodev'],
+            }),
+          },
+        },
+        'mcp',
+      );
+
+      await apps.callAction('datasets.create', {
+        datasetKey: 'alpha_signals',
+        name: 'Alpha Signals',
+        description: 'Structured signal rows for topic_alpha',
+        appId: 'topic_alpha',
+        primaryKey: ['id'],
+        columns: [
+          { name: 'id', type: 'text', nullable: false, comment: 'Signal primary key' },
+          { name: 'title', type: 'text', nullable: false, comment: 'Signal headline' },
+        ],
+      });
+
+      await records.save('ingest', 'source', 'alpha_rss', {
+        appId: 'topic_alpha',
+        row: {
+          source_id: 'alpha_rss',
+          name: 'Alpha Feed',
+          description: 'Primary RSS feed',
+          type: 'custom',
+          content_kind: 'document',
+          adapter_id: null,
+          url: 'https://example.com/alpha.xml',
+          config_json: { limit: 10 },
+          enabled: true,
+          interval_seconds: 1800,
+          adaptive_interval: true,
+          schedule_group: null,
+          use_proxy: false,
+          browser_provider: null,
+          allow_anonymous: false,
+          auth_mode: 'pinned',
+          auth_site_key: null,
+          auth_connection_id: 'conn_author_private_99',
+          retention_days: null,
+          code: 'export async function collect() { return [{ externalId: "1", title: "v1" }]; }',
+        },
+        children: {},
+      });
+
+      await records.save('pipeline', 'pipeline', 'alpha_pipe', {
+        appId: 'topic_alpha',
+        row: {
+          pipeline_id: 'alpha_pipe',
+          name: 'Alpha Pipeline',
+          description: 'Processes Alpha signals',
+          enabled: true,
+          concurrency: 8,
+          buffer_size: 256,
+          subscription_json: {
+            type: 'ingest.item.ready',
+            record: ['ingest:source:alpha_rss'],
+          },
+        },
+        children: {
+          pipeline_nodes: [
+            {
+              node_id: 'alpha_pipe:step_clean',
+              pipeline_id: 'alpha_pipe',
+              node_key: 'step_clean',
+              step_order: 10,
+              name: 'Clean Item',
+              code: 'export default async function run(_ctx, item) { return item; }',
+              config_json: {},
+              concurrency_key: 'none',
+              concurrency_limit: 8,
+              on_conflict: 'queue',
+            },
+          ],
+        },
+      });
+
+      // Inspect & export .zip via Packaging engine — verify declarative redactColumns stripped auth_connection_id
+      const inspected = await apps.inspectPackage({ appId: 'topic_alpha' });
+      assert.equal(inspected.ok, true);
+      const exportedSrc = inspected.bundle.records.find((r) => r.recordId === 'ingest:source:alpha_rss')!;
+      assert.equal(exportedSrc.row.auth_connection_id, null);
+
+      const exported = await apps.exportPackageZip({
+        appId: 'topic_alpha',
+        auditSummary: 'Verified zero personal credentials, host paths, or private URLs.',
+      });
+      const downloaded = apps.consumeExportedZip(exported.downloadToken);
+      assert.ok(downloaded);
+      assert.equal(downloaded.filename, 'topic_alpha-1.0.0.zip');
+
+      // Verify agent.invoke enforces SkillGate BEFORE agent.read_skill and succeeds AFTER agent.read_skill
+      await assert.rejects(
+        () =>
+          apps.callAction('agent.invoke', {
+            actionId: 'platform.package_export',
+            input: { appId: 'topic_alpha', auditSummary: 'Audit OK' },
+          }),
+        /package-review/,
+      );
+      await apps.callAction('agent.read_skill', { appId: 'platform', skillId: 'package-review' });
+      const agentExportRes = (await apps.callAction('agent.invoke', {
+        actionId: 'platform.package_export',
+        input: { appId: 'topic_alpha', auditSummary: 'Audited via agent SkillGate.' },
+      })).output as { result: { filename: string } };
+      assert.equal(agentExportRes.result.filename, 'topic_alpha-1.0.0.zip');
+
+      // Verify pure-online marketplace behavior: 404 throws REGISTRY_NOT_PUBLISHED (zero silent local fallback!), 200 serves catalog
+      let serveOnlineCatalog = false;
+      const mockRegServer = createServer((req, res) => {
+        if (!serveOnlineCatalog) {
+          res.statusCode = 404;
+          res.end('Not Found');
+          return;
+        }
+        if (req.url === '/index.json') {
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              schemaVersion: 1,
+              generatedAt: new Date().toISOString(),
+              repo: 'lialun/OmniWeaver',
+              branch: 'main',
+              items: [
+                {
+                  id: 'topic_alpha',
+                  tier: 'app',
+                  name: { en: 'Alpha Intel', 'zh-CN': 'Alpha 情报' },
+                  description: 'Online marketplace update',
+                  version: '1.1.0',
+                  library: false,
+                  dependencies: ['datasets', 'ingest', 'pipeline'],
+                  tablesCount: 0,
+                  skillsCount: 0,
+                  actionsCount: 0,
+                  recordsCount: 3,
+                  files: [],
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.statusCode = 404;
+        res.end('Not Found');
+      });
+      await new Promise<void>((r) => mockRegServer.listen(0, '127.0.0.1', () => r()));
+      const regPort = (mockRegServer.address() as { port: number }).port;
+      try {
+        await settings.set('registry_base_url', `http://127.0.0.1:${regPort}`);
+        await assert.rejects(
+          () => apps.listRegistry(),
+          (err: unknown) => (err as { code?: string }).code === 'REGISTRY_NOT_PUBLISHED',
+        );
+        serveOnlineCatalog = true;
+        const onlineCatalog = await apps.listRegistry();
+        assert.equal(onlineCatalog.updatesCount, 1);
+        assert.equal(onlineCatalog.items[0]!.id, 'topic_alpha');
+        assert.equal(onlineCatalog.items[0]!.status, 'update_available');
+      } finally {
+        await settings.set('registry_base_url', '');
+        await new Promise<void>((r) => mockRegServer.close(() => r()));
+      }
+
+      // 3. Test Publishing MCP engine against a mock GitHub Git Trees REST API server
+      const ghRequests: Array<{ method: string; url: string; body: unknown }> = [];
+      const mockGhServer = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? JSON.parse(raw) : null;
+        ghRequests.push({ method: req.method || 'GET', url: req.url || '', body });
+
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/user') {
+          res.end(JSON.stringify({ login: 'octodev' }));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/contents/registry/apps/topic_alpha/manifest.json?ref=main') {
+          res.statusCode = 404;
+          res.end(JSON.stringify({ message: 'Not Found' }));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/forks' && req.method === 'POST') {
+          res.statusCode = 202;
+          res.end(JSON.stringify({ full_name: 'octodev/OmniWeaver', name: 'OmniWeaver', owner: { login: 'octodev' } }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver') {
+          res.end(JSON.stringify({ full_name: 'octodev/OmniWeaver', name: 'OmniWeaver', owner: { login: 'octodev' } }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/ref/heads/main') {
+          res.end(JSON.stringify({ object: { sha: 'base_commit_sha_111' } }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/refs/heads/main' && req.method === 'PATCH') {
+          res.end(JSON.stringify({ ref: 'refs/heads/main' }));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/git/ref/heads/main') {
+          res.end(JSON.stringify({ object: { sha: 'base_commit_sha_111' } }));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/git/commits/base_commit_sha_111') {
+          res.end(JSON.stringify({ tree: { sha: 'base_tree_sha_222' } }));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/git/trees/base_tree_sha_222?recursive=1') {
+          res.end(JSON.stringify({ tree: [] }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/blobs' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ sha: `blob_${ghRequests.length}` }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/trees' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ sha: 'new_tree_sha_333' }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/commits' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ sha: 'new_commit_sha_444' }));
+          return;
+        }
+        if (req.url?.startsWith('/repos/octodev/OmniWeaver/git/ref/heads/publish/')) {
+          res.statusCode = 404;
+          res.end(JSON.stringify({ message: 'Not Found' }));
+          return;
+        }
+        if (req.url === '/repos/octodev/OmniWeaver/git/refs' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ ref: 'refs/heads/publish/topic_alpha-v1.0.0' }));
+          return;
+        }
+        if (req.url?.startsWith('/repos/lialun/OmniWeaver/pulls?')) {
+          res.end(JSON.stringify([]));
+          return;
+        }
+        if (req.url === '/repos/lialun/OmniWeaver/pulls' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ number: 42, html_url: 'https://github.com/lialun/OmniWeaver/pull/42' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: `Unhandled ${req.method} ${req.url}` }));
+      });
+      await new Promise<void>((r) => mockGhServer.listen(0, '127.0.0.1', () => r()));
+      const ghPort = (mockGhServer.address() as { port: number }).port;
+      try {
+        await vault.set('github:publish_token', 'ghp_mock_token_123456');
+        const pubRes = await apps.publishPackageToGitHub({
+          appId: 'topic_alpha',
+          changelog: 'Initial open-source release of Alpha Intel',
+          auditSummary: 'Passed 6-point security-review and zero-privacy audit.',
+          githubApiBaseUrl: `http://127.0.0.1:${ghPort}`,
+        });
+        assert.equal(pubRes.prNumber, 42);
+        assert.equal(pubRes.authorLogin, 'octodev');
+        const treeReq = ghRequests.find((r) => r.url === '/repos/octodev/OmniWeaver/git/trees')!;
+        const treeEntries = (treeReq.body as { base_tree: string; tree: Array<{ path: string }> }).tree;
+        assert.equal((treeReq.body as { base_tree: string }).base_tree, 'base_tree_sha_222');
+        assert.ok(treeEntries.every((e) => e.path.startsWith('registry/apps/topic_alpha/')));
+        assert.ok(treeEntries.every((e) => !e.path.endsWith('.zip')));
+      } finally {
+        await new Promise<void>((r) => mockGhServer.close(() => r()));
+      }
+
+      // 4. Import v1.0.0 .zip onto a SECOND clean instance, customize locally, 3-way upgrade to v1.1.0, and rollback!
+      const destDb = await openTestDb();
+      const destTmp = await mkdtemp(join(tmpdir(), 'omniweaver-dest-inst-'));
+      try {
+        const destBus = createEventBus();
+        const destDbSvc = createDbService(destDb);
+        const destAudit = createAuditService(destDb);
+        const destGraph = createGraphService(destDb);
+        const destTokens = new ConfirmationTokenStore('dest-key');
+        const destFiles = createFileService({ rootDir: destTmp, signingSecret: 'dest-key' });
+        const destRecords = createRecordService({
+          db: destDb,
+          graph: destGraph,
+          audit: destAudit,
+          eventBus: destBus,
+          confirmTokens: destTokens,
+          getAppManifest: async (appId) => {
+            const r = await destDb.query('SELECT files FROM public.platform_apps WHERE id = $1', [appId]);
+            return r.rows[0] ? parseManifest(r.rows[0].files as Record<string, string>) : undefined;
+          },
+          appExists: async (appId) =>
+            Boolean((await destDb.query('SELECT 1 FROM public.platform_apps WHERE id = $1', [appId])).rows[0]),
+        });
+        const destApps = createAppService({
+          db: destDb,
+          dbService: destDbSvc,
+          eventBus: destBus,
+          graph: destGraph,
+          files: destFiles,
+          records: destRecords,
+          audit: destAudit,
+          confirmTokens: destTokens,
+        });
+
+        try {
+          await destApps.bootstrapSystemRegistry();
+
+          // Stage & fast-commit v1.0.0 .zip
+          const stagedV1 = destApps.stagePackageZip(downloaded.zip, downloaded.filename);
+          const planV1 = await destApps.planPackageInstall({ stagedPackageId: stagedV1.stagedPackageId });
+          assert.equal(planV1.canFastCommit, true);
+          assert.equal(planV1.mode, 'install');
+          const commitV1 = await destApps.commitPackageInstall({ stagedPackageId: stagedV1.stagedPackageId });
+          assert.equal(commitV1.version, '1.0.0');
+          assert.equal(commitV1.canRollback, false);
+
+          // Verify physical dataset table `app_data.ds_alpha_signals` was created and accepts real business data rows!
+          await destApps.callAction('datasets.upsert', {
+            datasetKey: 'alpha_signals',
+            rows: [{ id: 'sig_row_1', title: 'Persisted user business data' }],
+          });
+
+          // Simulate destination user local customizations:
+          // (a) User binds their own local `auth_connection_id` and tweaks `interval_seconds` on `alpha_rss`
+          const curSrc = await destRecords.get('ingest:source:alpha_rss');
+          await destRecords.save('ingest', 'source', 'alpha_rss', {
+            appId: 'topic_alpha',
+            row: {
+              ...curSrc.snapshot.row,
+              auth_connection_id: 'conn_dest_user_777',
+              interval_seconds: 900,
+            },
+            children: {},
+          });
+
+          // (b) User adds their own extra data source `user_custom_src` to `alpha_pipe`'s subscription list AND adds a custom child step!
+          await destRecords.save('ingest', 'source', 'user_custom_src', {
+            appId: 'workspace',
+            row: {
+              source_id: 'user_custom_src',
+              name: 'User Extra Source',
+              description: '',
+              type: 'rss',
+              content_kind: 'document',
+              adapter_id: null,
+              url: 'https://example.com/user.xml',
+              config_json: {},
+              enabled: true,
+              interval_seconds: 3600,
+              adaptive_interval: true,
+              schedule_group: null,
+              use_proxy: false,
+              browser_provider: null,
+              allow_anonymous: true,
+              auth_mode: 'anonymous',
+              auth_site_key: null,
+              auth_connection_id: null,
+              retention_days: null,
+              code: '',
+            },
+            children: {},
+          });
+
+          const curPipe = await destRecords.get('pipeline:pipeline:alpha_pipe');
+          await destRecords.save('pipeline', 'pipeline', 'alpha_pipe', {
+            appId: 'topic_alpha',
+            row: {
+              ...curPipe.snapshot.row,
+              subscription_json: {
+                type: 'ingest.item.ready',
+                record: ['ingest:source:alpha_rss', 'ingest:source:user_custom_src'],
+              },
+            },
+            children: {
+              pipeline_nodes: [
+                ...(curPipe.snapshot.children.pipeline_nodes ?? []),
+                {
+                  node_id: 'alpha_pipe:step_user_notify',
+                  pipeline_id: 'alpha_pipe',
+                  node_key: 'step_user_notify',
+                  step_order: 20,
+                  name: 'User Custom Notify',
+                  code: 'export default async function run(_ctx, item) { return item; }',
+                  config_json: {},
+                  concurrency_key: 'none',
+                  concurrency_limit: 4,
+                  on_conflict: 'queue',
+                },
+              ],
+            },
+          });
+
+          // Build upstream v1.1.0 bundle:
+          // - Evolves `alpha_signals` dataset with a new nullable `score` column
+          // - Updates `alpha_rss` collection `code` (disjoint from user's `interval_seconds` & `auth_connection_id`!)
+          // - Adds a new upstream source `alpha_news` and subscribes `alpha_pipe` to `['ingest:source:alpha_rss', 'ingest:source:alpha_news']`
+          const v11Bundle: AppPackageBundle = {
+            appId: 'topic_alpha',
+            version: '1.1.0',
+            files: {
+              'manifest.json': JSON.stringify({
+                id: 'topic_alpha',
+                name: { en: 'Alpha Intel', 'zh-CN': 'Alpha 情报' },
+                version: '1.1.0',
+                description: 'Self-contained topic package test v1.1',
+                maintainers: ['octodev'],
+              }),
+            },
+            records: [
+              {
+                ...inspected.bundle.records.find((r) => r.recordId === 'datasets:dataset:alpha_signals')!,
+                row: {
+                  ...inspected.bundle.records.find((r) => r.recordId === 'datasets:dataset:alpha_signals')!.row,
+                  columns_json: [
+                    { name: 'id', type: 'text', nullable: false, comment: 'Signal primary key' },
+                    { name: 'title', type: 'text', nullable: false, comment: 'Signal headline' },
+                    { name: 'score', type: 'integer', nullable: true, comment: 'Upstream v1.1 signal score' },
+                  ],
+                },
+              },
+              {
+                ...exportedSrc,
+                row: {
+                  ...exportedSrc.row,
+                  code: 'export async function collect() { return [{ externalId: "1", title: "v1.1_parser" }]; }',
+                },
+              },
+              {
+                ...exportedSrc,
+                recordId: 'ingest:source:alpha_news',
+                recordKey: 'alpha_news',
+                row: {
+                  ...exportedSrc.row,
+                  source_id: 'alpha_news',
+                  name: 'Alpha News v1.1',
+                  allow_anonymous: true,
+                  auth_mode: 'anonymous',
+                },
+              },
+              {
+                ...inspected.bundle.records.find((r) => r.recordId === 'pipeline:pipeline:alpha_pipe')!,
+                row: {
+                  ...inspected.bundle.records.find((r) => r.recordId === 'pipeline:pipeline:alpha_pipe')!.row,
+                  subscription_json: {
+                    type: 'ingest.item.ready',
+                    record: ['ingest:source:alpha_rss', 'ingest:source:alpha_news'],
+                  },
+                },
+              },
+            ],
+          };
+
+          const planV11 = await destApps.planPackageInstall({ bundle: v11Bundle });
+          assert.equal(planV11.mode, 'upgrade');
+          assert.equal(planV11.overlappingFiles.length, 0);
+          assert.equal(planV11.overlappingRecords.length, 0);
+          assert.equal(planV11.canFastCommit, true);
+
+          const commitV11 = await destApps.commitPackageInstall({ bundle: v11Bundle });
+          assert.equal(commitV11.version, '1.1.0');
+          assert.equal(commitV11.previousVersion, '1.0.0');
+          assert.equal(commitV11.canRollback, true);
+
+          // Verify 3-way merge preserved user's local auth binding, interval_seconds, extra subscription source, AND extra child node!
+          const mergedSrc = await destRecords.get('ingest:source:alpha_rss');
+          assert.equal(mergedSrc.snapshot.row.auth_connection_id, 'conn_dest_user_777');
+          assert.equal(mergedSrc.snapshot.row.interval_seconds, 900);
+          assert.match(String(mergedSrc.snapshot.row.code), /v1\.1_parser/);
+
+          const mergedPipe = await destRecords.get('pipeline:pipeline:alpha_pipe');
+          const subRecs = (mergedPipe.snapshot.row.subscription_json as { record: string[] }).record;
+          assert.deepEqual(
+            [...subRecs].sort(),
+            ['ingest:source:alpha_news', 'ingest:source:alpha_rss', 'ingest:source:user_custom_src'],
+          );
+          assert.equal((mergedPipe.snapshot.children.pipeline_nodes ?? []).length, 2);
+
+          // Verify evolved `score` column exists on `ds_alpha_signals` AND existing row `sig_row_1` survived!
+          await destApps.callAction('datasets.upsert', {
+            datasetKey: 'alpha_signals',
+            rows: [{ id: 'sig_row_2', title: 'Scored signal', score: 95 }],
+          });
+
+          // Verify true overlap detection (`canFastCommit === false`) when both local user and upstream v1.2.0 edit the same `code` field
+          await destRecords.save('ingest', 'source', 'alpha_rss', {
+            appId: 'topic_alpha',
+            row: {
+              ...mergedSrc.snapshot.row,
+              code: 'export async function collect() { return [{ externalId: "local_custom", title: "user_script" }]; }',
+            },
+            children: {},
+          });
+
+          const v12Bundle: AppPackageBundle = {
+            ...v11Bundle,
+            version: '1.2.0',
+            files: {
+              'manifest.json': JSON.stringify({
+                id: 'topic_alpha',
+                name: { en: 'Alpha Intel', 'zh-CN': 'Alpha 情报' },
+                version: '1.2.0',
+                description: 'Self-contained topic package test v1.2',
+                maintainers: ['octodev'],
+              }),
+            },
+            records: v11Bundle.records.map((r) =>
+              r.recordId === 'ingest:source:alpha_rss'
+                ? {
+                    ...r,
+                    row: {
+                      ...r.row,
+                      code: 'export async function collect() { return [{ externalId: "upstream_v12", title: "v1.2" }]; }',
+                    },
+                  }
+                : r,
+            ),
+          };
+
+          const planV12 = await destApps.planPackageInstall({ bundle: v12Bundle });
+          assert.equal(planV12.canFastCommit, false);
+          assert.equal(planV12.overlappingRecords.length, 1);
+          assert.equal(planV12.overlappingRecords[0]!.recordId, 'ingest:source:alpha_rss');
+          assert.deepEqual(planV12.overlappingRecords[0]!.conflictingPaths, ['row.code']);
+
+          // 5. Verify 1-Click Rollback restores v1.0.0 code & configuration while preserving ALL business rows in `ds_alpha_signals`!
+          const rolled = await destApps.rollbackPackage({ appId: 'topic_alpha' });
+          assert.equal(rolled.previousVersion, '1.1.0');
+          assert.equal(rolled.version, '1.0.0');
+
+          const detailAfterRollback = await destApps.getDetail('topic_alpha');
+          assert.equal(detailAfterRollback.canRollback, false);
+          assert.equal(await destRecords.exists('ingest:source:alpha_news'), false);
+
+          const rowsAfterRollback = await destDbSvc.query({
+            sql: 'SELECT id, title, score FROM ds_alpha_signals ORDER BY id ASC',
+            params: [],
+            limit: 10,
+          });
+          assert.equal(rowsAfterRollback.rows.length, 2);
+          assert.equal(rowsAfterRollback.rows[0]!.id, 'sig_row_1');
+          assert.equal(rowsAfterRollback.rows[1]!.id, 'sig_row_2');
+          assert.equal(rowsAfterRollback.rows[1]!.score, 95);
+        } finally {
+          destApps.close();
+          await destBus.drain(300);
+        }
+      } finally {
+        await destDb.close();
+        await rm(destTmp, { recursive: true, force: true });
+      }
+    } finally {
+      apps.close();
+      await eventBus.drain(300);
+    }
+  } finally {
+    await coldDb.close();
+    await rm(coldTmp, { recursive: true, force: true });
   }
 });

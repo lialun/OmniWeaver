@@ -33,9 +33,9 @@
 
 为解决专题（如股票投研、AI 前沿追踪）初期信源不全及需要持续发掘最新一手渠道的需求，`discover` 提供即时挖掘（`discover.explore`）与挂载在专题应用下的周期性挖掘任务配置记录（`discover:mission:<id>`），将传统易超时的巨型单轮调用拆解为**四步短流水线**：
 
-1. **Step 1 · 存量一手外链顺藤摸瓜 + 公开聚合检索扩源**：
+1. **Step 1 · 存量一手外链顺藤摸瓜 + 统一搜索基建（`search`）扩源**：
    - 自动比对全平台已有 `ingest_sources` 与历史已排除域名（`rejected`）去重；
-   - 从平台已采集高价值文章中提取未接入的一手外部机构/专栏域名（零搜索成本、高信噪比），结合公开新闻/技术聚合检索及可选自定义 HTTP JSON 搜索网关（如自建 SearXNG）收集候选站点。
+   - 从平台已采集高价值文章中提取未接入的一手外部机构/专栏域名（零搜索成本、高信噪比），并通过虚拟导入 `import { query } from '@omniweaver/apps/search'` 统一调用搜索引擎基建（自动按优先级在内置引擎与外部搜索 API 间降级）收集全新一手候选站点。
 2. **Step 2 · 原生 RSS / Atom 协议优先嗅探与代理自适应**：
    - 自动兼容直连与平台代理访问候选站点，优先探测 `<link rel="alternate">` 与 `/feed`、`/rss.xml`、`/atom.xml` 等原生结构化订阅流（优先绑定轻量稳定的 `rss_articles`，无原生订阅流时匹配 `web_articles`）。
 3. **Step 3 · `ingest.preview_candidate` 内存沙箱真抓样硬门禁**：
@@ -44,6 +44,5 @@
    - 基于实测抓回的真实文章样本按专题目标打 `0–100` 分，在 `AI 助手 → 🔭 信源发现` 渲染样本预览及 **「✅ 一键接入并启用采集」「🚫 排除此域名」** 按钮（排除原因会自动沉淀并指导下一轮挖掘；任务开启 `auto_approve` 时高分源可自动完成接入）。
 
 ### 数据表（`app_data`）
-- `discover_config`：可选通用 HTTP JSON 搜索端点模板与 Vault 密钥配置
 - `discover_missions` / `discover_mission_states`：定义与运行游标分离的周期挖掘任务表
 - `discover_candidates`：经沙箱真抓样核验的候选信源、真实样本、评分与排除反馈记录

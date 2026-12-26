@@ -1,0 +1,402 @@
+{
+  "id": "browser",
+  "name": {
+    "en": "Multi-Engine Browser Pool",
+    "zh-CN": "内部多引擎浏览器池"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "Read-only HTTP and headless browser rendering (Obscura, Chrome, CDP) with anti-bot checks and network sniffing.",
+    "zh-CN": "只读 HTTP 与多引擎无头浏览器渲染（Obscura、Chrome、CDP）、风控探测与接口嗅探。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "systemDriver": true,
+  "tables": [
+    {
+      "table": "browser_config",
+      "comment": "内部多引擎浏览器池运行参数配置表（无全局默认浏览器，引擎由各数据源与驱动显式指定）",
+      "primaryKey": [
+        "config_id"
+      ],
+      "columns": [
+        {
+          "name": "config_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "配置标识，固定为 default"
+        },
+        {
+          "name": "obscura_executable_path",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选，自定义 Obscura 可执行文件路径"
+        },
+        {
+          "name": "chrome_executable_path",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选，自定义 Google Chrome / Chromium 可执行文件路径"
+        },
+        {
+          "name": "cdp_url",
+          "type": "text",
+          "nullable": true,
+          "comment": "可选，远程 CDP WebSocket 或 HTTP 地址"
+        },
+        {
+          "name": "headless",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "是否以无头模式启动浏览器"
+        },
+        {
+          "name": "idle_close_seconds",
+          "type": "integer",
+          "nullable": false,
+          "default": "300",
+          "comment": "无活跃页面后自动关闭共享浏览器进程的空闲秒数"
+        },
+        {
+          "name": "default_timeout_ms",
+          "type": "integer",
+          "nullable": false,
+          "default": "30000",
+          "comment": "默认页面导航与等待超时毫秒数"
+        },
+        {
+          "name": "allow_private_network",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "是否允许无头浏览器访问局域网与私有网络地址"
+        }
+      ]
+    },
+    {
+      "table": "browser_usage",
+      "comment": "浏览器引擎按调用方与引擎类型的调用耗时与健康度记录表",
+      "primaryKey": [
+        "call_id"
+      ],
+      "columns": [
+        {
+          "name": "call_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "单次浏览器调用唯一 ID"
+        },
+        {
+          "name": "caller_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "自动透传的调用方主体标识（app:<id> 或 record:<id>）"
+        },
+        {
+          "name": "provider",
+          "type": "text",
+          "nullable": false,
+          "comment": "实际使用的浏览器引擎（obscura / chrome / cdp）"
+        },
+        {
+          "name": "ok",
+          "type": "boolean",
+          "nullable": false,
+          "default": "true",
+          "comment": "本次调用是否成功"
+        },
+        {
+          "name": "latency_ms",
+          "type": "integer",
+          "nullable": false,
+          "default": "0",
+          "comment": "本次浏览器上下文总耗时（毫秒）"
+        },
+        {
+          "name": "error_message",
+          "type": "text",
+          "nullable": true,
+          "comment": "失败时的摘要错误信息"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "default": "clock_timestamp()",
+          "comment": "调用时间"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "caller_key",
+            "created_at"
+          ]
+        },
+        {
+          "columns": [
+            "created_at"
+          ]
+        }
+      ]
+    }
+  ],
+  "contributes": {
+    "settings": [
+      {
+        "id": "browser",
+        "title": {
+          "zh": "浏览器引擎",
+          "en": "Browser Engines"
+        },
+        "group": "browser",
+        "groupTitle": {
+          "zh": "浏览器引擎",
+          "en": "Browser Engines"
+        },
+        "order": 40,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "save_config",
+      "title": "保存浏览器池运行参数",
+      "description": "更新 Obscura/Chrome 自定义路径、远程 CDP 地址、无头模式、空闲回收秒数与默认超时毫秒数，并自动回收空闲实例使新参数生效（不会修改任何数据源绑定的浏览器引擎）。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "obscuraExecutablePath": {
+            "type": "string",
+            "description": "可选，自定义 Obscura 可执行文件路径，留空使用内置探测路径"
+          },
+          "chromeExecutablePath": {
+            "type": "string",
+            "description": "可选，自定义 Google Chrome / Chromium 可执行文件路径，留空使用内置探测路径"
+          },
+          "cdpUrl": {
+            "type": "string",
+            "description": "可选，远程 CDP HTTP/WebSocket 地址（供绑定 provider=cdp 的数据源使用）"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "Chrome 引擎是否以无头模式运行（默认 true）"
+          },
+          "idleCloseSeconds": {
+            "type": "integer",
+            "description": "各引擎活跃页面归零后的独立自动退出空闲秒数（30~3600）"
+          },
+          "defaultTimeoutMs": {
+            "type": "integer",
+            "description": "默认页面导航与操作超时毫秒数（5000~120000）"
+          },
+          "allowPrivateNetwork": {
+            "type": "boolean",
+            "description": "是否允许无头浏览器访问局域网与私有网络地址（默认 false）"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "status",
+      "title": "查看多引擎运行状态",
+      "description": "Return Obscura, Chrome, and CDP binary availability, running status, active contexts, and global config.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "close_browser",
+      "title": "回收浏览器引擎进程",
+      "description": "主动关闭指定引擎（obscura/chrome/cdp）或全部浏览器引擎实例以释放内存。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "obscura",
+              "chrome",
+              "cdp"
+            ],
+            "description": "可选，仅关闭指定引擎；不传则关闭全部引擎实例"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "fetch_page",
+      "title": "使用指定方式只读探测或抓取网页",
+      "description": "Fetch or render a URL read-only using an explicit provider (http / obscura / chrome / cdp), returning status, text, anti-bot hints, optional HTML snippet, links/feeds, and redacted XHR JSON summaries.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "http",
+              "obscura",
+              "chrome",
+              "cdp"
+            ],
+            "description": "Required engine: http, obscura, chrome, or cdp."
+          },
+          "url": {
+            "type": "string",
+            "description": "Target HTTP/HTTPS URL to fetch or render."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Whether to route through the global platform proxy."
+          },
+          "waitUntil": {
+            "type": "string",
+            "enum": [
+              "domcontentloaded",
+              "load",
+              "networkidle"
+            ],
+            "description": "Browser wait strategy (default domcontentloaded)."
+          },
+          "waitForSelector": {
+            "type": "string",
+            "description": "Optional CSS selector to wait for before extracting."
+          },
+          "includeHtml": {
+            "type": "boolean",
+            "description": "Optional: return a redacted truncated HTML snippet (max 20,000 chars)."
+          },
+          "htmlQuery": {
+            "type": "string",
+            "description": "Optional keyword to locate surrounding HTML context."
+          },
+          "includeLinks": {
+            "type": "boolean",
+            "description": "Optional: extract RSS/Atom feeds and top 40 navigation links."
+          },
+          "captureNetwork": {
+            "type": "boolean",
+            "description": "Optional: capture redacted XHR/Fetch/JSON summaries in browser mode."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Optional: return a base64 PNG screenshot in browser mode (default false; keep false in AI loops)."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "description": "Optional probe timeout in ms."
+          }
+        },
+        "required": [
+          "provider",
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "test_engines",
+      "title": "多浏览器引擎兼容性对比实测",
+      "description": "Test one URL across multiple browser engines (default obscura and chrome) to compare status, latency, text length, and anti-bot signals, returning a recommended provider.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Target website URL to test."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "obscura",
+                "chrome",
+                "cdp"
+              ]
+            },
+            "description": "Optional engine list to test; defaults to available local engines."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Whether to route through the global platform proxy."
+          },
+          "waitUntil": {
+            "type": "string",
+            "enum": [
+              "domcontentloaded",
+              "load",
+              "networkidle"
+            ],
+            "description": "Browser wait strategy (default domcontentloaded)."
+          },
+          "screenshot": {
+            "type": "boolean",
+            "description": "Optional: capture PNG screenshots for human visual inspection (default false to save tokens)."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "description": "Per-engine timeout in ms (default 25000)."
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_providers",
+      "title": "列出可用浏览器引擎元信息",
+      "description": "返回平台支持的全部浏览器引擎列表（id、中文标签、说明与当前可用状态），供上层应用动态渲染选择器，杜绝前端硬编码引擎清单。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "consumers_overview",
+      "title": "查询浏览器引擎调用方与近 7 日健康度",
+      "description": "Summarize all apps, drivers, adapters, and sources depending on browser capabilities along with 7-day success rates and latency.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "integer",
+            "description": "Reporting window in days (default 7)."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "defaultLocale": "en",
+  "skills": [
+    {
+      "id": "browser-guide",
+      "title": "Browser Fetching & Anti-Bot Diagnosis",
+      "whenToUse": "Read before using browser.fetch_page or browser.test_engines to choose engine tiers, diagnose anti-bot blocks, and keep screenshot: false by default.",
+      "file": "skills/browser-guide.md"
+    }
+  ],
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

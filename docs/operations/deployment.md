@@ -1,67 +1,117 @@
-# 自托管部署与安全模型
+# 自托管部署、高阶裁剪与安全模型
 
-OmniWeaver 推荐且默认使用 **Docker Compose** 进行单机自托管部署，单进程即可稳定运行。
+OmniWeaver 遵循 **「默认满血开箱即用，高阶按需无损裁剪」** 的部署设计：默认仅需一个独立的 `compose.yaml` 文件即可在 Windows、macOS、Linux 或 NAS 上全自动完成所有初始化；进阶用户与运维 AI 可通过标准 `compose.override.yaml` 将内置数据库与向量服务按需替换为外部基础设施。
 
-## 1. 标准 Docker Compose 部署与内置向量模型选配
+## 1. 默认满血部署架构（3 容器 · 单端口 · 零脚本）
 
-### 完整部署（含内置 `Qwen3-Embedding-0.6B` 多语种向量容器）
-
-平台内置向量组件默认采用官方 Apache-2.0 开源权重 **`Qwen/Qwen3-Embedding-0.6B-GGUF`（`Qwen3-Embedding-0.6B-Q8_0.gguf`）**：
-- **规格与优势**：`1024` 维语义向量、原生支持 **100+ 语种跨语言语义对齐**（中↔英、中↔日、英↔法等同一事件可直接跨语种聚类）、长上下文窗口（容器默认开启 `4096` Tokens 并使用 `--pooling last` EOS 池化）；
-- **资源占用**：模型文件约 `610 MB`，容器常驻物理内存（RSS）约 **`870 MiB`**（`mem_limit: 1280m`，纯 CPU 2 线程毫秒级推理，无需 GPU）。
+直接下载 [`compose.yaml`](https://github.com/lialun/OmniWeaver/blob/main/compose.yaml) 到任意空目录并运行：
 
 ```sh
-sh scripts/deploy-init.sh
-mkdir -p data/embedding
-curl -fL "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf" \
-  -o data/embedding/Qwen3-Embedding-0.6B-Q8_0.gguf
 docker compose up -d
 ```
 
-### 轻量免内置向量部署（节省 ~870 MiB 内存）
+首次启动时平台在容器内部自动完成以下初始化闭环，无需任何外部 `.sh` 脚本或前置 `.env`：
 
-若部署主机内存较小或不希望在本地运行向量容器，可直接跳过 `embedding` 服务，仅启动 `db`、`server` 与 `web`：
+1. **前后端一体微内核（`omniweaver`，监听 `:8080`）**：
+   - 自动在 `./data/files/.secret_key` 生成并持久化 256 位随机主加密密钥（`0600` 权限，用于 `platform_secrets` 保险箱与文件/独立站签名，与外部 MCP 令牌彻底解耦——**备份或迁移服务器时请务必将 `./data/files/.secret_key` 与 `./data/postgres` 一并备份**）；
+   - 通过 PostgreSQL 事务级咨询锁（`pg_advisory_xact_lock`）自动按序执行内置数据库版本迁移，并按依赖拓扑顺序幂等预装/对齐 `registry/system/*` 下的 14 个纯净核心系统应用（不含任何预置站点登录驱动、采集适配器或第三方业务数据）；
+   - 多架构（`linux/amd64` 与 `linux/arm64`）开箱即用：镜像内置 `Obscura` 轻量隐身引擎，并在 `amd64` 默认预装 `Google Chrome`、在 `arm64` 默认预装 Debian `Chromium`，无需任何兼容垫片即可统一调度；
+   - 单一端口统一托管 Web 工作台静态资源、`/api/*` 微内核接口、`/mcp` 与 `/api/mcp` 双网关、`/files/apps/:appId/*` HTTP 206 流媒体及 `/p/:appId/:pageId` 独立公开专题站。
+2. **内置数据库（`db`，PostgreSQL 17 + `pgvector`）**：
+   - 默认仅在 Docker 内部隔离网络通信（不向宿主机暴露 `5432` 端口），数据持久化于 `./data/postgres`。
+3. **内置多语种向量服务（`embedding`，`Qwen3-Embedding-0.6B-Q8_0`）**：
+   - 模型体积约 `610 MB`，常驻内存约 `870 MiB`（`1024` 维，`4096` 上下文，原生支持 100+ 语种跨语言语义对齐）；
+   - **海内外自适应下载与强校验**：首次未检测到 `./data/embedding/Qwen3-Embedding-0.6B-Q8_0.gguf` 时，容器按快速超时熔断与跨源断点续传（`curl -C -`）依次尝试 **HuggingFace 官方源 → ModelScope 魔搭国内骨干网官方源 → HF-Mirror 国内镜像源**，下载完成后强制核对官方固定 `SHA-256`（`06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439`）再原子落盘，一套配置无缝适配中国大陆与海外网络。
+
+常用运维命令：
 
 ```sh
-sh scripts/deploy-init.sh
-docker compose up -d db server web
+# 升级至最新版本（自动执行增量数据库表结构迁移）
+docker compose pull && docker compose up -d
+
+# 从本地源码重新构建并启动
+docker compose up -d --build
+
+# 查看主服务或向量下载进度日志
+docker compose logs -f omniweaver
+docker compose logs -f embedding
 ```
 
-- **自动在位检测与默认勾选联动**：`agent` 应用会实时探测内置向量容器的健康状态（`builtinDeployed`）——**已部署在线**且未指定外部默认向量时，前端「系统设置 → AI 模型与用量」会**默认勾选**内置模型；**未部署**时绝不默认勾选（置灰并提示未检测到内置容器），用户在界面添加并勾选外部 OpenAI `/embeddings` 兼容服务后即可无缝接管，且平台会自动对该外部向量空间做一次 10 句多语种基准刻度探测与阈值校准。
-- 升级服务：`git pull && docker compose up -d --build`（轻量模式加 `db server web`）
-- 查看日志：`docker compose logs -f server`
-- 备份数据：备份 `./data/postgres`（或使用 `pg_dump` 导出 `omniweaver` 数据库）
+## 2. 高阶定制方案（通过 `compose.override.yaml` 按需裁剪）
 
-如需自定义持久化数据路径、限制容器内存或接入外部已有 PostgreSQL，均通过 `compose.override.yaml` 覆盖，无需修改主 `compose.yaml`，详见 [快速上手：常见按需调整](/guide/getting-started#四、常见按需调整（仍在-docker-compose-内完成）)。
+所有定制建议写在同目录的 `compose.override.yaml` 中，保持主 `compose.yaml` 纯净以便随时升级：
 
-## 2. 核心环境变量（`.env`）
+### 方案 A：使用外部已有 PostgreSQL（关闭内置 `db`）
 
-| 变量名 | 必填 | 说明 |
-| --- | :-: | --- |
-| `POSTGRES_PASSWORD` | 是（使用内置 PG） | 内置 `db` 容器的数据库密码 |
-| `API_TOKEN` | 是 | 平台管理与 MCP Bearer 鉴权令牌（请使用高强度随机值） |
-| `SECRETS_KEY` | 否 | 加密凭据保险箱（Vault）的独立主密钥，未设置时由 `API_TOKEN` 派生 |
-| `API_PORT` | 否 | 宿主机暴露的后端与 `/mcp` 端口，默认 `3000` |
-| `LOW_MEMORY_MODE` | 否 | 设为 `true` 降低并发编译与内存占用，适合 2 GiB 等低配主机 |
-| `PROXY_URL` | 否 | 默认出站 HTTP / SOCKS5 代理 |
-| `NETWORK_DNS` | 否 | 设为 `doh` 启用 DNS-over-HTTPS（在代理 TUN / 虚拟 DNS 环境下推荐） |
-| `NETWORK_DOH_URL` | 否 | DoH 解析地址（如 `https://dns.alidns.com/dns-query`） |
-| `NETWORK_DOH_BOOTSTRAP` | 否 | DoH 端点的公网 IP，避免递归依赖系统 DNS |
+1. 确保外部 PostgreSQL（`>= 16`）已安装 `pgvector`（在目标库执行 `CREATE EXTENSION IF NOT EXISTS vector;`）；
+2. 创建 `compose.override.yaml`：
+   ```yaml
+   services:
+     db:
+       profiles: [disabled]
+     omniweaver:
+       environment:
+         DATABASE_URL: postgresql://<user>:<password>@<pg-host>:5432/<db-name>
+       depends_on: !reset {}
+   ```
+3. 运行 `docker compose up -d --remove-orphans`。`omniweaver` 连接外部库后会自动在 `public` 与 `app_data` Schema 中完成建表与版本演进。
 
-## 3. 安全边界设计
+### 方案 B：去掉内置 `embedding` 容器（低配主机 / 改用外部向量 API）
 
-1. **非特权容器与对象能力隔离边界**：
-   - 服务端运行在普通非特权 Docker 容器内（无需 `privileged`、不挂载宿主机 `docker.sock`、不引入沉重的 DinD / gVisor 嵌套沙箱）。
-   - 应用、配置脚本与专题页面遵循**对象能力模型（Object-Capability）**：无自声明 `manifest.permissions`，编译期封禁底层宿主模块（`fs`、`child_process`、`pg`、`process.env`），运行期严格按主体所有权与虚拟 `import` 依赖图（`public.platform_edges`）隔离数据表（`TABLE_NOT_OWNED`）、专属文件树（`data/files/apps/<appId>/*`）与事件命名空间。
-2. **数据库物理隔离（`app_data`）**：
-   - 平台登记表与加密凭据表位于 `public` Schema；所有业务表强制锁定在 `app_data` Schema 内，拒绝跨应用表访问、跨 Schema 访问与多语句 SQL。
-3. **凭据保险箱（Vault）与上架双审**：
-   - 密钥使用 AES-256-GCM 对称加密存储于 `public.platform_secrets`，列表接口永不回显明文；应用 `<A>` 及其配置记录只能访问 `<A>_*` / `<A>:*` 密钥（如 `accounts_*`、`agent_*`、`notify_ch_*`）。
-   - 应用打包发布至社区/应用商店时，结合内置 `platform/security-review` Skill 执行「6 项强制基线清单 + 开放式意图一致性深度审计」。
-4. **前端沙箱画布与独立站硬白名单**：
-   - 工作台内应用界面运行在无 `allow-same-origin` 的 `sandboxed iframe` 中，仅注入 `--omni-*` CSS 变量与 Action-only `window.omni` Bridge；独立专题页 `/p/:appId/:pageId` 由服务端按该页面静态虚拟 `import` 白名单严格鉴权。
+1. 在 `compose.override.yaml` 中停用 `embedding`：
+   ```yaml
+   services:
+     embedding:
+       profiles: [disabled]
+   ```
+2. 运行 `docker compose up -d --remove-orphans`（立省约 `870 MiB` 内存）；
+3. `agent` 模块会自动检测到内置向量未部署（不默认勾选），前往工作台 **「系统设置 → AI 模型与用量」** 添加并启用任意外部 OpenAI `/embeddings` 兼容接口即可。
 
-## 4. 发布文档站
+### 方案 C：极致云原生单容器部署（外部 PG + 外部向量 API）
 
-- **GitHub Pages**：推送到 `main` 分支后，`.github/workflows/docs.yml` 会自动执行 `npm run docs:build` 并发布到 `https://<org>.github.io/<repo>/`（在仓库 Settings → Pages 中将 Source 设为 **GitHub Actions**）。
-- **私有静态托管**：执行 `npm run docs:build`，将生成的 `docs/.vitepress/dist/` 部署到任意 Nginx、Cloudflare Pages 或对象存储静态网站即可。
+当数据库与向量服务均使用外部托管服务时，全平台仅需运行 **`omniweaver` 单个无状态容器**（非常适合 Kubernetes、Railway、Fly.io、Zeabur 等 PaaS 平台）：
+
+```sh
+docker run -d \
+  --name omniweaver \
+  -p 127.0.0.1:8080:8080 \
+  -e DATABASE_URL="postgresql://<user>:<password>@<pg-host>:5432/<db-name>" \
+  -v $(pwd)/data/files:/app/data/files \
+  ghcr.io/lialun/omniweaver:latest
+```
+
+## 3. 可选环境变量参考
+
+默认部署**不需要设置任何环境变量**。按需覆盖时可在环境变量或 `.env` 中指定：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BIND_ADDRESS` | `127.0.0.1` | 宿主机监听绑定地址（局域网/NAS 直连或前置反代时改为 `0.0.0.0`，并同步配置 `WEB_ALLOWED_HOSTS` 或 `PUBLIC_BASE_URL`） |
+| `PORT` | `8080` | 宿主机统一对外端口（同时承载 Web 工作台、`/mcp`、`/api/mcp`、`/files/*` 与 `/p/*`） |
+| `PUBLIC_BASE_URL` | 空 | 外部访问根地址（如 `https://omni.example.com`，自动将其域名加入工作台同源白名单） |
+| `WEB_ALLOWED_HOSTS` | 空 | 额外允许访问工作台的主机名列表（逗号分隔、不含端口，如 `192.168.1.50,100.64.0.10,nas.local`） |
+| `TZ` | `UTC` | 容器时区（如 `Asia/Shanghai`，用于定时调度、24h 作息降频窗口与日志时间） |
+| `REGISTRY_BASE_URL` | 官方 GitHub `registry` | 可选自定义线上应用市场镜像目录地址（默认直连官方 GitHub 仓库 `registry/`） |
+| `DATABASE_URL` | 内置 `db` 连接串 | 指向外部 PostgreSQL 时覆盖此项 |
+| `SECRETS_KEY` | 自动生成落盘 | 32 字节 hex/base64 主密钥；未设置时自动生成并持久化于 `./data/files/.secret_key` |
+| `API_TOKEN` | 空 | 可选静态无头自动化 Bearer 令牌；日常 AI 客户端推荐在「系统设置 → AI 与 MCP 接入」按客户端创建可独立吊销的令牌 |
+| `EMBEDDING_MODEL_URL` | 空 | 可选私有内网 GGUF 模型下载地址（优先于内置海内外三源列表） |
+| `LOCAL_EMBEDDING_URL` | `http://embedding:8080` | 内置本地向量容器地址 |
+| `PROXY_URL` | 空 | 默认全局出站 HTTP / SOCKS5 代理（界面设置项优先级更高） |
+| `LOW_MEMORY_MODE` | 空 | 设为 `true` 降低并发编译与内存占用，适合 1~2 GiB 低配主机 |
+
+## 4. 安全边界设计
+
+1. **工作台同源守卫与外部 MCP 分权鉴权分离**：
+   - Web 工作台默认仅绑定本地回环 `127.0.0.1`，服务端内置严格的 `Host` 白名单、`Origin` / `Sec-Fetch-Site` 跨站拦截与 `X-OmniWeaver-UI` 校验，阻断跨站请求伪造（CSRF）与 DNS Rebinding 攻击；若需将工作台暴露至公网，请务必置于带身份认证的反向代理或零信任隧道（如 Cloudflare Access / Tailscale）之后。
+   - 外部 `/mcp` 与 `/api/mcp` 网关**不接受任何浏览器环境头放行**，强制要求 `Authorization: Bearer <token>` 鉴权；在「系统设置 → AI 与 MCP 接入」签发的 `ow_mcp_*` 令牌在数据库中仅存储 SHA-256 哈希，并严格区分 **`dev`（全栈研发 + 业务）** 与 **`app`（仅公开业务 `/api/mcp`）** 作用域，支持随时单设备吊销。
+2. **非特权容器与对象能力隔离边界**：
+   - 服务端运行在普通非特权容器内（无需 `privileged`、不挂载 `docker.sock`）。
+   - 应用、脚本与页面遵循**对象能力模型（Object-Capability）**：编译期封禁底层宿主模块（`fs`、`child_process`、`pg`、`process.env`），运行期按主体所有权与虚拟 `import` 依赖图（`public.platform_edges`）严格隔离数据表（`TABLE_NOT_OWNED`）、专属文件树（`data/files/apps/<appId>/*`）与 Vault 密钥前缀（`<appId>_*` / `<appId>:*`）。
+3. **前端沙箱画布与独立站硬白名单**：
+   - 工作台内应用界面运行在无 `allow-same-origin` 的 `sandboxed iframe` 中；独立公开专题页 `/p/:appId/:pageId` 由服务端按该页面静态虚拟 `import` 白名单严格鉴权，无需开放工作台权限即可安全对外分享。
+
+## 5. 发布文档站
+
+- **GitHub Pages**：推送到 `main` 分支后，`.github/workflows/docs.yml` 会自动执行 `npm run docs:build` 并发布到 GitHub Pages。
+- **私有静态托管**：执行 `npm run docs:build`，将生成的 `docs/.vitepress/dist/` 部署到任意静态网站托管服务即可。

@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title data-i18n="pageTitle">Source Discovery · OmniWeaver</title>
+<style>
+  :root {
+    --bg: var(--omni-bg, #f8fafc);
+    --surface: var(--omni-surface, #ffffff);
+    --surface-2: var(--omni-surface-2, #f1f5f9);
+    --backdrop: var(--omni-backdrop, rgba(15, 23, 42, 0.45));
+    --border: var(--omni-border, #e2e8f0);
+    --text: var(--omni-text, #0f172a);
+    --text-2: var(--omni-text-2, #334155);
+    --muted: var(--omni-muted, #64748b);
+    --on-solid: var(--omni-on-solid, #ffffff);
+    --ring: var(--omni-ring, rgba(37, 99, 235, 0.16));
+    --accent: var(--omni-accent, #2563eb);
+    --accent-solid: var(--omni-accent-solid, #2563eb);
+    --accent-solid-hover: var(--omni-accent-solid-hover, #1d4ed8);
+    --accent-soft: var(--omni-accent-soft, #eff6ff);
+    --ok: var(--omni-ok, #15803d);
+    --ok-soft: var(--omni-ok-soft, #dcfce7);
+    --warn: var(--omni-warn, #b45309);
+    --warn-soft: var(--omni-warn-soft, #fef3c7);
+    --danger: var(--omni-danger, #b91c1c);
+    --danger-soft: var(--omni-danger-soft, #fee2e2);
+    --danger-border: var(--omni-danger-border, #fecaca);
+    --shadow-lg: var(--omni-shadow-lg, 0 20px 44px rgba(15, 23, 42, 0.22));
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--omni-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 22px 24px 52px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 20px;
+  }
+  .hero-title h1 { margin: 0; font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .hero-title p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 560;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-solid); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-solid-hover); border-color: var(--accent-solid-hover); }
+  .btn-danger { color: var(--danger); border-color: var(--danger-border); background: var(--surface); }
+  .btn-danger:hover:not(:disabled) { background: var(--danger-soft); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 16px;
+  }
+  .kpi span { font-size: 12px; color: var(--muted); display: block; }
+  .kpi strong { font-size: 22px; font-weight: 720; margin-top: 4px; display: block; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .section-head h2 { margin: 0; font-size: 15px; font-weight: 680; }
+  .pills { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 560;
+    cursor: pointer;
+  }
+  .pill.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .mission-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 14px;
+  }
+  .m-card {
+    container-type: inline-size;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .m-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .m-title { font-size: 14.5px; font-weight: 680; margin: 0; line-height: 1.4; }
+  .m-id { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 620;
+    white-space: nowrap;
+  }
+  .badge-on { background: var(--ok-soft); color: var(--ok); }
+  .badge-off { background: var(--surface-2); color: var(--muted); }
+  .badge-app { background: var(--accent-soft); color: var(--accent); }
+  .badge-warn { background: var(--warn-soft); color: var(--warn); }
+  .m-obj {
+    font-size: 12.8px;
+    line-height: 1.6;
+    color: var(--text-2);
+    background: var(--surface-2);
+    border-radius: 9px;
+    padding: 10px 12px;
+    white-space: pre-wrap;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .m-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.8px;
+    color: var(--muted);
+  }
+  .m-foot {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cand-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .c-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .c-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .samples {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 8px;
+  }
+  .sample-box {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .empty {
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: 12px;
+    padding: 28px 18px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: var(--backdrop);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    padding: 16px;
+  }
+  .modal-mask.open { display: flex; }
+  .modal {
+    background: var(--surface);
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-lg);
+    width: 100%;
+    max-width: 620px;
+    max-height: 92dvh;
+    overflow-y: auto;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .modal h3 { margin: 0; font-size: 16px; }
+  .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 560; color: var(--text-2); }
+  .field input, .field textarea, .field select {
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: inherit;
+    color: var(--text);
+    background: var(--surface);
+    outline: none;
+  }
+  .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+  @media (max-width: 767px) {
+    .wrap { padding: 14px 12px 36px; }
+    .mission-grid { grid-template-columns: 1fr; }
+    .row-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div class="hero-title">
+      <h1 data-i18n="heroTitle"></h1>
+      <p data-i18n="heroSub"></p>
+    </div>
+    <div class="actions">
+      <span id="discover-toolbar-ext" style="display:none;"></span>
+      <button type="button" class="btn" id="btn-instant" data-i18n="btnInstant"></button>
+      <button type="button" class="btn btn-primary" id="btn-new-mission" data-i18n="btnNewMission"></button>
+      <button type="button" class="btn" id="btn-refresh" data-i18n="btnRefresh"></button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><span data-i18n="kpiMissions"></span><strong id="k-missions">--</strong></div>
+    <div class="kpi"><span data-i18n="kpiActive"></span><strong id="k-active" style="color:var(--ok);">--</strong></div>
+    <div class="kpi"><span data-i18n="kpiVerified"></span><strong id="k-verified" style="color:var(--accent);">--</strong></div>
+    <div class="kpi"><span data-i18n="kpiIntegrated"></span><strong id="k-integrated">--</strong></div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:12px;">
+    <div class="section-head">
+      <h2 data-i18n="secMissions"></h2>
+      <span id="status-banner" style="font-size:12.5px;color:var(--accent);"></span>
+    </div>
+    <div class="mission-grid" id="mission-grid"></div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:12px;">
+    <div class="section-head">
+      <h2 data-i18n="secCands"></h2>
+      <div class="pills" id="cand-tabs">
+        <button type="button" class="pill active" data-st="verified" data-i18n="tabVerified"></button>
+        <button type="button" class="pill" data-st="integrated" data-i18n="tabIntegrated"></button>
+        <button type="button" class="pill" data-st="rejected" data-i18n="tabRejected"></button>
+        <button type="button" class="pill" data-st="failed_probe" data-i18n="tabFailed"></button>
+      </div>
+    </div>
+    <div class="cand-list" id="cand-list"></div>
+  </section>
+</div>
+
+<div class="modal-mask" id="mission-modal">
+  <div class="modal">
+    <h3 id="modal-title" data-i18n="mModalNew"></h3>
+    <div class="row-2">
+      <label class="field"><span data-i18n="lblMId"></span>
+        <input id="m-id" data-i18n-placeholder="phMId" placeholder="" />
+      </label>
+      <label class="field"><span data-i18n="lblMApp"></span>
+        <input id="m-app" data-i18n-placeholder="phMApp" placeholder="" value="workspace" />
+      </label>
+    </div>
+    <label class="field"><span data-i18n="lblMName"></span>
+      <input id="m-name" data-i18n-placeholder="phMName" placeholder="" />
+    </label>
+    <label class="field"><span data-i18n="lblMObj"></span>
+      <textarea id="m-obj" rows="5" data-i18n-placeholder="phMObj" placeholder=""></textarea>
+    </label>
+    <label class="field"><span data-i18n="lblMSeeds"></span>
+      <textarea id="m-seeds" rows="3" data-i18n-placeholder="phMSeeds" placeholder=""></textarea>
+    </label>
+    <div class="row-2">
+      <label class="field"><span data-i18n="lblMHours"></span>
+        <input id="m-hours" type="number" min="1" max="720" value="24" />
+      </label>
+      <label class="field"><span data-i18n="lblMScore"></span>
+        <input id="m-score" type="number" min="0" max="100" value="75" />
+      </label>
+    </div>
+    <div class="row-2">
+      <label class="field"><span data-i18n="lblMEnabled"></span>
+        <select id="m-enabled"><option value="false" data-i18n="optPaused"></option><option value="true" data-i18n="optEnabled"></option></select>
+      </label>
+      <label class="field"><span data-i18n="lblMAuto"></span>
+        <select id="m-auto"><option value="false" data-i18n="optManualReview"></option><option value="true" data-i18n="optAutoApprove"></option></select>
+      </label>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button type="button" class="btn" id="btn-modal-cancel" data-i18n="cancel"></button>
+      <button type="button" class="btn btn-primary" id="btn-modal-save" data-i18n="saveMission"></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="explore-modal">
+  <div class="modal">
+    <h3 data-i18n="expTitle"></h3>
+    <label class="field"><span data-i18n="lblEObj"></span>
+      <textarea id="e-obj" rows="4" data-i18n-placeholder="phEObj" placeholder=""></textarea>
+    </label>
+    <label class="field"><span data-i18n="lblESeeds"></span>
+      <textarea id="e-seeds" rows="3" data-i18n-placeholder="phESeeds" placeholder=""></textarea>
+    </label>
+    <div class="row-2">
+      <label class="field"><span data-i18n="lblEApp"></span>
+        <input id="e-app" value="workspace" />
+      </label>
+      <label class="field"><span data-i18n="lblEMax"></span>
+        <input id="e-max" type="number" min="1" max="10" value="4" />
+      </label>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button type="button" class="btn" id="btn-exp-cancel" data-i18n="cancel"></button>
+      <button type="button" class="btn btn-primary" id="btn-exp-run" data-i18n="runExplore"></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const i18n = (window.omni && window.omni.i18n) || {
+  locale: 'en',
+  t: (k, p) => {
+    const b = window.__OMNI_APP_LOCALES__ || {};
+    let s = (b.en && b.en[k]) || k;
+    if (p) for (const [pk, pv] of Object.entries(p)) s = s.replaceAll('{' + pk + '}', String(pv ?? ''));
+    return s;
+  },
+  applyDom: () => {},
+  onChange: () => () => {},
+};
+const t = (k, p) => i18n.t(k, p);
+function activeLocale() { return i18n.locale || 'en'; }
+function applyStaticI18n() {
+  document.documentElement.lang = activeLocale();
+  if (typeof i18n.applyDom === 'function') i18n.applyDom(document);
+  document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.getAttribute('data-i18n')); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => { el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder'))); });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.setAttribute('title', t(el.getAttribute('data-i18n-title'))); });
+}
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+let missions = [];
+let candStatus = 'verified';
+
+async function callAct(actionId, input = {}) {
+  const res = await window.omni.action(actionId, input);
+  return res && typeof res === 'object' && 'output' in res ? res.output : res;
+}
+
+async function loadAll() {
+    if (window.omni && typeof window.omni.mountControls === 'function') {
+      void window.omni.mountControls('#discover-toolbar-ext', 'discover.toolbar_controls', {}, { layout: 'inline' });
+    }
+  const [mOut, vOut, iOut, curOut] = await Promise.all([
+    callAct('discover.missions_list', {}),
+    callAct('discover.candidates_list', { status: 'verified', limit: 50 }),
+    callAct('discover.candidates_list', { status: 'integrated', limit: 50 }),
+    candStatus === 'verified'
+      ? Promise.resolve(null)
+      : candStatus === 'integrated'
+        ? Promise.resolve(null)
+        : callAct('discover.candidates_list', { status: candStatus, limit: 50 }),
+  ]);
+
+  missions = mOut?.items || [];
+  const verifiedItems = vOut?.items || [];
+  const integratedItems = iOut?.items || [];
+  const shownCands =
+    candStatus === 'verified'
+      ? verifiedItems
+      : candStatus === 'integrated'
+        ? integratedItems
+        : (curOut?.items || []);
+
+  $('k-missions').textContent = String(missions.length);
+  $('k-active').textContent = String(missions.filter((m) => m.enabled).length);
+  $('k-verified').textContent = String(verifiedItems.length);
+  const totalInt = Math.max(
+    integratedItems.length,
+    missions.reduce((s, m) => s + Number(m.total_integrated || 0), 0),
+  );
+  $('k-integrated').textContent = String(totalInt);
+
+  renderMissions();
+  renderCandidates(shownCands);
+}
+
+function renderMissions() {
+  const grid = $('mission-grid');
+  if (!missions.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">' + esc(t('emptyMissions')) + '</div>';
+    return;
+  }
+  grid.innerHTML = missions.map((m) => {
+    const seeds = Array.isArray(m.seed_queries_json) ? m.seed_queries_json : [];
+    return (
+      '<article class="m-card">' +
+        '<div class="m-top">' +
+          '<div>' +
+            '<h3 class="m-title">' + esc(m.name) + '</h3>' +
+            '<div class="m-id">' + esc(m.mission_id) + '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
+            '<span class="badge badge-app">' + esc(m.app_id || 'workspace') + '</span>' +
+            (m.enabled ? '<span class="badge badge-on">' + esc(t('onBadge')) + '</span>' : '<span class="badge badge-off">' + esc(t('offBadge')) + '</span>') +
+          '</div>' +
+        '</div>' +
+        '<div class="m-obj">' + esc(m.objective) + '</div>' +
+        '<div class="m-meta">' +
+          '<span>' + esc(t('metaCycle', { h: Number(m.interval_hours || 24) })) + '</span>' +
+          '<span>' + esc(t('metaMin', { s: Number(m.min_score || 75) })) + '</span>' +
+          '<span>' + esc(t('metaVer', { n: Number(m.total_verified || 0) })) + '</span>' +
+          '<span>' + esc(t('metaInt', { n: Number(m.total_integrated || 0) })) + '</span>' +
+          (seeds.length ? '<span>' + esc(t('metaSeeds', { n: seeds.length })) + '</span>' : '') +
+        '</div>' +
+        (m.last_summary ? '<div style="font-size:12px;color:var(--muted);">' + esc(t('lastRun', { s: m.last_summary })) + '</div>' : '') +
+        '<div class="m-foot">' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-sm btn-primary" data-run="' + esc(m.mission_id) + '">' + esc(t('btnRunNow')) + '</button>' +
+            '<button type="button" class="btn btn-sm" data-toggle="' + esc(m.mission_id) + '">' + (t(m.enabled ? 'btnPause' : 'btnEnable')) + '</button>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            '<button type="button" class="btn btn-sm" data-edit="' + esc(m.mission_id) + '">' + esc(t('btnEdit')) + '</button>' +
+            '<button type="button" class="btn btn-sm btn-danger" data-del="' + esc(m.mission_id) + '">' + esc(t('btnDel')) + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</article>'
+    );
+  }).join('');
+
+  grid.querySelectorAll('[data-run]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute('data-run');
+      btn.disabled = true;
+      btn.textContent = t('runningBtn');
+      $('status-banner').textContent = t('runningBanner', { id });
+      try {
+        const out = await callAct('discover.run_mission', { missionId: id, maxCandidates: 4 });
+        $('status-banner').textContent = t('doneBanner', { id, n: (out?.candidates || []).length });
+        await loadAll();
+      } catch (e) {
+        $('status-banner').textContent = t('failBanner', { err: e.message || e });
+        btn.disabled = false;
+        btn.textContent = t('btnRunNow');
+      }
+    };
+  });
+
+  grid.querySelectorAll('[data-toggle]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute('data-toggle');
+      const m = missions.find((x) => x.mission_id === id);
+      if (!m) return;
+      await callAct('discover.missions_save', {
+        missionId: m.mission_id,
+        appId: m.app_id,
+        name: m.name,
+        objective: m.objective,
+        seedQueries: Array.isArray(m.seed_queries_json) ? m.seed_queries_json : [],
+        enabled: !m.enabled,
+        intervalHours: Number(m.interval_hours || 24),
+        minScore: Number(m.min_score || 75),
+        autoApprove: Boolean(m.auto_approve),
+      });
+      await loadAll();
+    };
+  });
+
+  grid.querySelectorAll('[data-edit]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.getAttribute('data-edit');
+      const m = missions.find((x) => x.mission_id === id);
+      if (!m) return;
+      openMissionModal(m);
+    };
+  });
+
+  grid.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute('data-del');
+      const delRes = await window.omni.confirmDeleteRecord({
+        recordType: 'mission',
+        recordKey: id,
+      });
+      if (delRes && delRes.deleted) {
+        await loadAll();
+      }
+    };
+  });
+}
+
+function renderCandidates(items) {
+  const list = $('cand-list');
+  if (!items.length) {
+    list.innerHTML = '<div class="empty">' + esc(t('emptyCands')) + '</div>';
+    return;
+  }
+  list.innerHTML = items.map((c) => {
+    const samples = Array.isArray(c.samples_json) ? c.samples_json : [];
+    return (
+      '<article class="c-card">' +
+        '<div class="c-top">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+            '<strong style="font-size:14.5px;">📡 ' + esc(c.name || c.domain) + '</strong>' +
+            '<span class="badge badge-app">' + esc(String(c.recommended_type || 'rss').toUpperCase()) + '</span>' +
+            '<span class="badge badge-on">' + esc(t('scoreBadge', { s: Number(c.score || 0) })) + '</span>' +
+            (c.use_proxy ? '<span class="badge badge-warn">' + esc(t('proxyBadge')) + '</span>' : '') +
+            '<code style="font-size:12px;color:var(--muted);">' + esc(c.target_url) + '</code>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+            (c.status === 'verified'
+              ? '<button type="button" class="btn btn-sm btn-primary" data-accept="' + esc(c.candidate_id) + '">' + esc(t('btnAccept')) + '</button>' +
+                '<button type="button" class="btn btn-sm btn-danger" data-reject="' + esc(c.candidate_id) + '">' + esc(t('btnReject')) + '</button>'
+              : '<span class="badge badge-off">' + esc(c.status) + '</span>') +
+          '</div>' +
+        '</div>' +
+        '<div style="font-size:12.5px;color:var(--text-2);">' + esc(c.reason || '') + '</div>' +
+        (samples.length
+          ? '<div class="samples">' +
+              samples.slice(0, 3).map((s) => (
+                '<div class="sample-box">' +
+                  '<div style="font-weight:600;">' + esc(s.title || t('sampleFallback')) + '</div>' +
+                  '<div style="font-size:11px;color:var(--muted);margin-top:3px;">' + esc([s.author, s.publishedAt].filter(Boolean).join(' · ')) + '</div>' +
+                '</div>'
+              )).join('') +
+            '</div>'
+          : '') +
+      '</article>'
+    );
+  }).join('');
+
+  list.querySelectorAll('[data-accept]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      await callAct('discover.accept_candidate', { candidateId: btn.getAttribute('data-accept'), enabled: true });
+      await loadAll();
+    };
+  });
+  list.querySelectorAll('[data-reject]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      await callAct('discover.reject_candidate', { candidateId: btn.getAttribute('data-reject'), reason: t('rejectReason') });
+      await loadAll();
+    };
+  });
+}
+
+function openMissionModal(m = null) {
+  $('modal-title').textContent = t(m ? 'mModalEdit' : 'mModalNew');
+  $('m-id').value = m ? m.mission_id : '';
+  $('m-id').disabled = Boolean(m);
+  $('m-app').value = m ? (m.app_id || 'workspace') : 'workspace';
+  $('m-name').value = m ? m.name : '';
+  $('m-obj').value = m ? m.objective : '';
+  $('m-seeds').value = m && Array.isArray(m.seed_queries_json) ? m.seed_queries_json.join('\n') : '';
+  $('m-hours').value = m ? Number(m.interval_hours || 24) : 24;
+  $('m-score').value = m ? Number(m.min_score || 75) : 75;
+  $('m-enabled').value = m && m.enabled ? 'true' : 'false';
+  $('m-auto').value = m && m.auto_approve ? 'true' : 'false';
+  $('mission-modal').classList.add('open');
+}
+
+$('btn-new-mission').onclick = () => openMissionModal(null);
+$('btn-modal-cancel').onclick = () => $('mission-modal').classList.remove('open');
+$('btn-modal-save').onclick = async () => {
+  const missionId = $('m-id').value.trim();
+  const name = $('m-name').value.trim();
+  const objective = $('m-obj').value.trim();
+  if (!missionId || !name || !objective) return;
+  const seedQueries = $('m-seeds').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  await callAct('discover.missions_save', {
+    missionId,
+    appId: $('m-app').value.trim() || 'workspace',
+    name,
+    objective,
+    seedQueries,
+    enabled: $('m-enabled').value === 'true',
+    intervalHours: Math.max(1, Number($('m-hours').value || 24)),
+    minScore: Math.max(0, Math.min(100, Number($('m-score').value || 75))),
+    autoApprove: $('m-auto').value === 'true',
+  });
+  $('mission-modal').classList.remove('open');
+  await loadAll();
+};
+
+$('btn-instant').onclick = () => $('explore-modal').classList.add('open');
+$('btn-exp-cancel').onclick = () => $('explore-modal').classList.remove('open');
+$('btn-exp-run').onclick = async () => {
+  const objective = $('e-obj').value.trim();
+  if (!objective) return;
+  const seedQueries = $('e-seeds').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const btn = $('btn-exp-run');
+  btn.disabled = true;
+  btn.textContent = t('expRunning');
+  try {
+    await callAct('discover.explore', {
+      objective,
+      seedQueries,
+      appId: $('e-app').value.trim() || 'workspace',
+      maxCandidates: Math.max(1, Math.min(10, Number($('e-max').value || 4))),
+    });
+    $('explore-modal').classList.remove('open');
+    await loadAll();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('runExplore');
+  }
+};
+
+$('btn-refresh').onclick = () => loadAll();
+document.querySelectorAll('#cand-tabs [data-st]').forEach((b) => {
+  b.onclick = () => {
+    candStatus = b.getAttribute('data-st') || 'verified';
+    document.querySelectorAll('#cand-tabs [data-st]').forEach((x) => x.classList.toggle('active', x === b));
+    loadAll();
+  };
+});
+
+loadAll();
+
+applyStaticI18n();
+i18n.onChange(() => { applyStaticI18n(); void loadAll(); });
+</script>
+</body>
+</html>

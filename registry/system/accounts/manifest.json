@@ -1,0 +1,949 @@
+{
+  "id": "accounts",
+  "name": {
+    "en": "Site Account Framework",
+    "zh-CN": "站点账号框架"
+  },
+  "version": "2.0.0",
+  "description": {
+    "en": "Encrypted site credential vault, verification, silent refresh, and sandboxed driver testing.",
+    "zh-CN": "加密站点凭据保险箱、登录态核验、静默续签与沙箱驱动测试。"
+  },
+  "entry": "index.ts",
+  "library": false,
+  "tables": [
+    {
+      "table": "account_sites",
+      "comment": "站点账号与登录驱动配置表（每站点一条记录：包含声明式登录配置 site_config 与动态校验/续签驱动代码 driver_code）",
+      "primaryKey": [
+        "site_key"
+      ],
+      "columns": [
+        {
+          "name": "site_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "站点唯一标识，如 feishu、weread、github"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "comment": "站点展示名称"
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "站点认证方式说明"
+        },
+        {
+          "name": "login_methods",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'[]'::jsonb",
+          "comment": "支持的登录方式数组，如 [\"qr\",\"cookie\",\"token\"]"
+        },
+        {
+          "name": "site_config",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "站点级非敏感配置（如 useProxy、appId）"
+        },
+        {
+          "name": "driver_code",
+          "type": "text",
+          "nullable": false,
+          "default": "''",
+          "comment": "站点登录驱动 TypeScript 代码（导出 verify、可选 refresh 与自定义 qr_login，保存时经 ctx.runtime.check 静态类型校验）"
+        }
+      ]
+    },
+    {
+      "table": "account_connections",
+      "comment": "用户站点账号连接与凭据引用表，敏感凭据加密存于平台 Vault（accounts_*）",
+      "primaryKey": [
+        "connection_id"
+      ],
+      "columns": [
+        {
+          "name": "connection_id",
+          "type": "text",
+          "nullable": false,
+          "comment": "账号连接唯一标识"
+        },
+        {
+          "name": "site_key",
+          "type": "text",
+          "nullable": false,
+          "comment": "关联的站点标识 account_sites.site_key"
+        },
+        {
+          "name": "remark",
+          "type": "text",
+          "nullable": false,
+          "comment": "用户备注名称"
+        },
+        {
+          "name": "identity_label",
+          "type": "text",
+          "nullable": true,
+          "comment": "校验识别出的账号用户名或昵称"
+        },
+        {
+          "name": "method",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近完成的登录方式：token、cookie、qr、oauth、device"
+        },
+        {
+          "name": "secret_name",
+          "type": "text",
+          "nullable": false,
+          "comment": "对应 Vault 中加密存储凭据 JSON 的密钥名（accounts_*）"
+        },
+        {
+          "name": "config_json",
+          "type": "jsonb",
+          "nullable": false,
+          "default": "'{}'::jsonb",
+          "comment": "账号级非敏感配置"
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "default": "'needs_login'",
+          "comment": "连接状态：valid、expired 或 needs_login"
+        },
+        {
+          "name": "last_verified_at",
+          "type": "timestamptz",
+          "nullable": true,
+          "comment": "最近一次校验通过时间"
+        },
+        {
+          "name": "last_error",
+          "type": "text",
+          "nullable": true,
+          "comment": "最近一次校验或刷新错误摘要"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "site_key",
+            "status"
+          ]
+        }
+      ]
+    }
+  ],
+  "recordTypes": [
+    {
+      "type": "site",
+      "title": {
+        "en": "Site Login Driver",
+        "zh-CN": "站点登录驱动配置"
+      },
+      "table": "account_sites",
+      "keyColumn": "site_key",
+      "titleColumn": "name",
+      "codeColumns": [
+        "driver_code"
+      ],
+      "inspectRoute": {
+        "route": "settings",
+        "params": {
+          "tab": "accounts"
+        },
+        "keyParam": "siteKey"
+      }
+    }
+  ],
+  "contributes": {
+    "settings": [
+      {
+        "id": "accounts",
+        "title": {
+          "zh": "站点账号",
+          "en": "Accounts"
+        },
+        "group": "accounts",
+        "groupTitle": {
+          "zh": "站点账号",
+          "en": "Accounts"
+        },
+        "order": 20,
+        "width": "full",
+        "entry": "ui/settings.html"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "name": "list_sites",
+      "title": "列出已注册站点",
+      "description": "List all registered site drivers, supported login channels, and session lifecycle settings.",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "get_site",
+      "title": "读取单个站点登录配置与驱动代码",
+      "description": "Read one site driver's declarative login configuration (site_config) and TypeScript driver code.",
+      "public": true,
+      "uiHint": "card",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Unique site identifier, e.g. x-web, weread, feishu."
+          }
+        },
+        "required": [
+          "siteKey"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "register_site",
+      "title": "注册或更新站点登录配置与驱动",
+      "description": "Create or update a site driver record with declarative siteConfig and statically validated TypeScript driverCode.",
+      "public": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Unique site identifier (e.g. github, feishu, weread)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable site display name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Brief summary of the site authentication flow."
+          },
+          "loginMethods": {
+            "type": "array",
+            "description": "Supported login methods (e.g. [\"web\",\"cookie\"], [\"qr\",\"web\",\"cookie\"], [\"token\"]).",
+            "items": {
+              "type": "string"
+            }
+          },
+          "siteConfig": {
+            "type": "object",
+            "description": "Declarative session lifecycle config (must include sessionKind and keepaliveIntervalMinutes)."
+          },
+          "driverCode": {
+            "type": "string",
+            "description": "TypeScript driver exporting verify (and refresh/qr_login as needed). Omit when keeping existing code."
+          }
+        },
+        "required": [
+          "siteKey",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "requiresSkills": [
+        "accounts/driver-authoring"
+      ]
+    },
+    {
+      "name": "list_connections",
+      "title": "列出站点账号连接",
+      "description": "List saved site account connections and their verification status (never returns plaintext credentials).",
+      "public": true,
+      "uiHint": "table",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "Optional siteKey filter."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_connection",
+      "title": "保存或导入账号凭据",
+      "description": "创建或更新站点账号连接，并将 Token/Cookie 凭据加密存入平台 Vault（accounts_*）。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "可选，已有连接 ID；为空时自动生成"
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "关联的站点标识"
+          },
+          "remark": {
+            "type": "string",
+            "description": "账号备注名称"
+          },
+          "method": {
+            "type": "string",
+            "description": "登录或导入方式：extension、web、qr、cookie、token、device"
+          },
+          "credentials": {
+            "type": "object",
+            "description": "可选，要加密存储的原生凭据对象（Cookie 会话为 { cookie, browser_cookies? }，令牌/OAuth 会话为 { token } 或 { app_id, app_secret, access_token, refresh_token }）"
+          },
+          "config": {
+            "type": "object",
+            "description": "可选，连接级非敏感配置"
+          },
+          "identityLabel": {
+            "type": "string",
+            "description": "可选，账号身份标识"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "valid",
+              "expired",
+              "needs_login"
+            ],
+            "description": "可选，初始状态"
+          }
+        },
+        "required": [
+          "siteKey",
+          "remark"
+        ]
+      }
+    },
+    {
+      "name": "delete_connection",
+      "title": "删除站点账号连接",
+      "description": "删除指定账号连接并销毁 Vault 中的加密凭据。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "要删除的账号连接 ID"
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "verify",
+      "title": "校验账号登录态",
+      "description": "Run the site driver verify hook against stored encrypted credentials and refresh account identity.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to verify."
+          }
+        },
+        "required": [
+          "connectionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "refresh",
+      "title": "刷新账号凭据",
+      "description": "Run the site driver refresh hook to renew credentials and update the encrypted vault.",
+      "public": true,
+      "uiHint": "status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to refresh."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Optional: bypass the 15s recent-refresh cache and force renewal."
+          }
+        },
+        "required": [
+          "connectionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "start_qr_login",
+      "title": "发起浏览器扫码登录",
+      "description": "调用支持扫码的独立登录驱动 qr_login 方法，实时通过事件总线推送二维码并在扫码成功后加密保存 Cookie。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "要执行扫码登录的账号连接 ID"
+          },
+          "jobId": {
+            "type": "string",
+            "description": "前端订阅 accounts.qr.<jobId> 所用的任务标识"
+          }
+        },
+        "required": [
+          "connectionId",
+          "jobId"
+        ]
+      }
+    },
+    {
+      "name": "get_credentials",
+      "title": "内部读取账号凭据",
+      "description": "仅限平台内部应用（如采集适配器）按 connectionId 获取解密后的凭据对象。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "账号连接 ID"
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "login_interact",
+      "title": "交互式登录指令",
+      "description": "向正在运行中的浏览器交互式登录任务发送用户确认指令（如触发一键快捷登录或切换为扫码登录）。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "description": "登录任务标识（与 start_qr_login 的 jobId 一致）"
+          },
+          "command": {
+            "type": "string",
+            "enum": [
+              "quick_confirm",
+              "switch_qr",
+              "cancel"
+            ],
+            "description": "交互指令：quick_confirm 确认一键登录，switch_qr 切换为扫码登录，cancel 关闭弹窗取消并立即释放浏览器"
+          }
+        },
+        "required": [
+          "jobId",
+          "command"
+        ]
+      }
+    },
+    {
+      "name": "absorb_cookies",
+      "title": "安全吸收响应 Set-Cookie",
+      "description": "在业务请求成功后，将服务端响应下发的有效 Set-Cookie 安全归并至账号 Vault（自动忽略空值与删除指令，实现滑动会话续期）。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "账号连接 ID"
+          },
+          "setCookies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "HTTP 响应头中的 Set-Cookie 字符串数组"
+          }
+        },
+        "required": [
+          "connectionId",
+          "setCookies"
+        ]
+      }
+    },
+    {
+      "name": "run_keepalive",
+      "title": "执行会话主动保活巡检",
+      "description": "按各站点声明的 keepaliveIntervalMinutes 对到期账号执行静默续签保活。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "description": "可选，是否忽略间隔阈值立即巡检全部可续签连接"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "start_web_login",
+      "title": "启动内置可视化远程网页登录",
+      "description": "在后端隔离浏览器中打开站点官方登录页并通过 CDP Screencast 实时投射画面，登录校验通过后自动加密保存完整会话。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "要执行在线网页登录的账号连接 ID"
+          },
+          "jobId": {
+            "type": "string",
+            "description": "前端订阅 accounts.web.<jobId> 所用的会话任务标识"
+          }
+        },
+        "required": [
+          "connectionId",
+          "jobId"
+        ]
+      }
+    },
+    {
+      "name": "web_login_interact",
+      "title": "转发在线网页登录鼠标与键盘交互",
+      "description": "向运行中的在线网页登录会话转发鼠标点击、滚轮、文字粘贴填入、按键、刷新、手动确认完成或取消关闭指令。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "description": "在线网页登录任务标识"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "click",
+              "scroll",
+              "type",
+              "key",
+              "reload",
+              "back",
+              "switch_tab",
+              "close_tab",
+              "check_done",
+              "cancel"
+            ],
+            "description": "交互动作类型"
+          },
+          "x": {
+            "type": "number",
+            "description": "可选，click 点击横坐标（0~1280）"
+          },
+          "y": {
+            "type": "number",
+            "description": "可选，click 点击纵坐标（0~800）"
+          },
+          "deltaX": {
+            "type": "number",
+            "description": "可选，横向滚动偏移"
+          },
+          "deltaY": {
+            "type": "number",
+            "description": "可选，纵向滚动偏移"
+          },
+          "text": {
+            "type": "string",
+            "description": "可选，type 动作要直接填入当前网页焦点输入框的文本"
+          },
+          "submit": {
+            "type": "boolean",
+            "description": "可选，填入文本后是否自动按下回车键"
+          },
+          "key": {
+            "type": "string",
+            "description": "可选，key 动作按键名（如 Enter、Tab、Backspace）"
+          },
+          "tabId": {
+            "type": "string",
+            "description": "可选，switch_tab 或 close_tab 目标标签页 ID"
+          }
+        },
+        "required": [
+          "jobId",
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "sync_browser_cookies",
+      "title": "通过浏览器助手一键同步站点登录态",
+      "description": "接收 OmniWeaver 浏览器一键连接助手读取的当前浏览器登录态，先执行站点驱动在线校验，校验通过后自动加密存入 Vault 并激活关联采集源。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "可选，指定更新的已有账号连接 ID；不传则自动匹配或新建"
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "目标站点标识（如 x-web、xueqiu-user、douyin-web）"
+          },
+          "remark": {
+            "type": "string",
+            "description": "可选，账号备注名"
+          },
+          "cookieHeader": {
+            "type": "string",
+            "description": "合并后的 Cookie 请求头字符串"
+          },
+          "browserCookies": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "包含 HttpOnly/domain/expires 的完整浏览器 Cookie 对象数组"
+          },
+          "browserUserAgent": {
+            "type": "string",
+            "description": "可选，当前用户浏览器的真实 User-Agent，供对 UA 一致性敏感的站点驱动校验使用"
+          }
+        },
+        "required": [
+          "siteKey",
+          "cookieHeader"
+        ]
+      }
+    },
+    {
+      "name": "get_connection_summary",
+      "title": "读取单个账号连接元数据摘要",
+      "description": "按 connectionId 返回不含明文凭据的账号连接状态与站点信息摘要。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "账号连接 ID"
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "get_pool_topology",
+      "title": "读取站点账号池拓扑与单号限流健康快照",
+      "description": "返回已注册站点元数据及所有账号连接的状态与运行期限流冷却指标（不含明文凭据），供上层业务应用感知号池容量与单号健康度。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "siteKey": {
+            "type": "string",
+            "description": "可选，仅查询指定站点的账号池拓扑"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "acquire_session",
+      "title": "从站点账号池或固定连接租借可用会话凭据",
+      "description": "通用平台会话租借接口：支持 anonymous / pool / pinned 三态，自动避开限流冷却中的账号、执行 LRU 均衡分配与过期凭据 Single-Flight 静默续签。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "site": {
+            "type": "object",
+            "description": "可选，通过虚拟 import 获取的站点配置 RecordHandle"
+          },
+          "siteKey": {
+            "type": "string",
+            "description": "可选，目标站点唯一标识"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "anonymous",
+              "pool",
+              "pinned"
+            ],
+            "description": "账号租借模式：anonymous、pool 或 pinned"
+          },
+          "connectionId": {
+            "type": "string",
+            "description": "可选，pinned 模式绑定的账号连接 ID"
+          },
+          "preferredConnectionId": {
+            "type": "string",
+            "description": "可选，优先复用的账号连接 ID"
+          },
+          "excludeConnectionIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选，本次故障转移需排除的账号连接 ID 列表"
+          },
+          "allowAnonymous": {
+            "type": "boolean",
+            "description": "无可用有效账号时是否允许安全降级为匿名执行"
+          },
+          "respectCooldown": {
+            "type": "boolean",
+            "description": "当账号处于限流冷却期时是否返回 cooling 等待信号"
+          },
+          "reserve": {
+            "type": "boolean",
+            "description": "是否记录本次租借并推进单账号最小访问间隔门控"
+          },
+          "spacingFloorMs": {
+            "type": "integer",
+            "description": "可选，调用方期望的单账号最小请求间隔毫秒数"
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "report_session_outcome",
+      "title": "上报会话执行结果以驱动单飞续签与单号限流冷却",
+      "description": "全平台统一的会话结果反馈入口：ok 顺带吸收滑动 Cookie 并衰减限流惩罚；auth_error 自动执行 Single-Flight 静默续签或标记过期触发故障转移；rate_limit / hard_block 对该单账号施加退避冷却保护。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "本次执行的账号连接 ID"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "auth_error",
+              "rate_limit",
+              "hard_block"
+            ],
+            "description": "执行结果分类：ok、auth_error、rate_limit 或 hard_block"
+          },
+          "error": {
+            "type": "string",
+            "description": "可选，失败时的错误摘要"
+          },
+          "retryAfterSeconds": {
+            "type": "number",
+            "description": "可选，上游响应头声明的 Retry-After 秒数"
+          },
+          "baseSpacingMs": {
+            "type": "integer",
+            "description": "可选，当前账号基准间隔毫秒数"
+          },
+          "setCookies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "可选，成功响应携带的 Set-Cookie 头数组"
+          },
+          "isManual": {
+            "type": "boolean",
+            "description": "是否为人工手动触发执行"
+          }
+        },
+        "required": [
+          "connectionId",
+          "outcome"
+        ]
+      }
+    },
+    {
+      "name": "reset_connection_cooldown",
+      "title": "重置单个账号连接的运行期限流冷却状态",
+      "description": "清除指定账号连接在内存号池中的限流冷却计时与退避倍率。",
+      "public": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "要重置冷却状态的账号连接 ID"
+          },
+          "onlyIfKind": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "auth_error",
+              "rate_limit",
+              "hard_block"
+            ],
+            "description": "可选，仅当最近一次结果匹配该类型时才重置"
+          }
+        },
+        "required": [
+          "connectionId"
+        ]
+      }
+    },
+    {
+      "name": "inspect_connection_meta",
+      "title": "检查账号凭据脱敏元信息",
+      "public": true,
+      "uiHint": "card",
+      "description": "Read-only metadata check of session policy, allowed domains, cookie names/domains/httpOnly/expiry/lengths, and long-lived refresh credential presence (zero plaintext secrets).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID to inspect."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "probe_endpoint",
+      "title": "携带账号凭据进行同域只读对照探测",
+      "public": true,
+      "description": "Read-only (GET/HEAD) domain-locked endpoint probe using stored credentials. Optionally chains verifyWithUrl after merging Set-Cookie in memory (redacted, zero DB writes).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId",
+          "url"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID."
+          },
+          "url": {
+            "type": "string",
+            "description": "Same-domain HTTP/HTTPS URL to probe."
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "GET",
+              "HEAD"
+            ],
+            "description": "Read-only HTTP method (default GET)."
+          },
+          "verifyWithUrl": {
+            "type": "string",
+            "description": "Optional second same-domain URL probed after merging Set-Cookie in memory."
+          },
+          "useProxy": {
+            "type": "boolean",
+            "description": "Optional: route through the platform proxy."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "description": "Optional timeout in ms (3000–60000)."
+          },
+          "includeHtml": {
+            "type": "boolean",
+            "description": "Optional: include a redacted HTML snippet."
+          },
+          "htmlQuery": {
+            "type": "string",
+            "description": "Optional keyword to center the HTML snippet around."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_driver",
+      "title": "内存沙箱只读试跑站点登录驱动",
+      "public": true,
+      "description": "Sandbox-test the current or candidate driverCodeOverride verify/refresh function in memory with real credentials (no vault or DB writes; returns redacted outcome).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "connectionId"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": "string",
+            "description": "Account connection ID used for sandbox testing."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "refresh",
+              "verify"
+            ],
+            "description": "Driver function to test (default refresh)."
+          },
+          "driverCodeOverride": {
+            "type": "string",
+            "description": "Optional candidate TypeScript driver code patch (in-memory only)."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "skills": [
+    {
+      "id": "driver-authoring",
+      "title": "Site Login Driver Authoring Guide",
+      "whenToUse": "Read before creating or updating site drivers (site_config / driver_code) via accounts.register_site. Covers allowAnonymous and secret safety.",
+      "file": "skills/driver-authoring.md"
+    }
+  ],
+  "triggers": {
+    "cron": [
+      {
+        "id": "keepalive",
+        "intervalSeconds": 1800,
+        "entry": "keepalive.ts",
+        "input": {
+          "trigger": "cron"
+        }
+      }
+    ],
+    "webhooks": [
+      {
+        "id": "assistant_zip",
+        "entry": "assistant_webhook.ts",
+        "auth": "none"
+      }
+    ]
+  },
+  "defaultLocale": "en",
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  }
+}

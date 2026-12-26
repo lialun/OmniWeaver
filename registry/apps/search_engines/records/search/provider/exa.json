@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:exa",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "exa",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "exa.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "Exa Semantic Search",
+    "priority": 60,
+    "provider_id": "exa",
+    "use_proxy": false
+  }
+}

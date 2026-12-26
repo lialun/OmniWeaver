@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:baidu_qianfan",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "baidu_qianfan",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "baidu_qianfan.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "Baidu Qianfan AI Search",
+    "priority": 70,
+    "provider_id": "baidu_qianfan",
+    "use_proxy": false
+  }
+}

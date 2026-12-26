@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 let lastTimestampMs = 0;
 let monotonicSeq = 0;
@@ -100,58 +100,59 @@ export function isRecordHandle(value: unknown, expected?: { app?: string; type?:
 }
 
 /**
- * Short-lived one-time confirmation token store for two-step destructive operations
- * (Impact Preview -> Confirm with fingerprint check).
+ * Stateless cryptographic state-fingerprint confirmation guard for two-step destructive operations.
+ * Tokens never expire by wall-clock time and survive server restarts, invalidating strictly when
+ * the target resource or its dependency state actually changes after preview.
  */
 export class ConfirmationTokenStore {
-  private readonly tokens = new Map<string, { targetKey: string; fingerprint: string; expiresAt: number }>();
-  private readonly ttlMs: number;
+  private readonly secret: string;
 
-  constructor(ttlMs = 10 * 60 * 1000) {
-    this.ttlMs = ttlMs;
+  constructor(secret = 'omniweaver-stateless-confirm-key') {
+    this.secret = String(secret || 'omniweaver-stateless-confirm-key');
+  }
+
+  private computeTags(targetKey: string, statePayload: unknown): { targetTag: string; stateTag: string } {
+    const targetTag = createHmac('sha256', this.secret)
+      .update(`target:${targetKey}`)
+      .digest('hex')
+      .slice(0, 16);
+    const stateTag = createHmac('sha256', this.secret)
+      .update(`state:${targetKey}\0${JSON.stringify(statePayload)}`)
+      .digest('hex')
+      .slice(0, 32);
+    return { targetTag, stateTag };
+  }
+
+  private safeHexEq(a: string, b: string): boolean {
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
   }
 
   issue(targetKey: string, statePayload: unknown): string {
-    this.prune();
-    const fingerprint = createHash('sha256').update(JSON.stringify(statePayload)).digest('hex');
-    const token = `cfm_${randomBytes(16).toString('hex')}`;
-    this.tokens.set(token, {
-      targetKey,
-      fingerprint,
-      expiresAt: Date.now() + this.ttlMs,
-    });
-    return token;
+    const { targetTag, stateTag } = this.computeTags(targetKey, statePayload);
+    return `cfm_${targetTag}_${stateTag}`;
   }
 
   consume(token: string | undefined, targetKey: string, currentStatePayload: unknown): void {
-    this.prune();
     if (!token || typeof token !== 'string') {
       throw Object.assign(
-        new Error('执行删除/卸载前必须先调用预览接口获取影响清单与一次性确认令牌（confirmToken）。'),
+        new Error('执行删除/卸载前必须先调用预览接口获取影响清单与确认凭证（confirmToken）。'),
         { code: 'CONFIRM_TOKEN_REQUIRED' },
       );
     }
-    const entry = this.tokens.get(token);
-    if (!entry || entry.targetKey !== targetKey) {
+    const match = /^cfm_([0-9a-f]{16})_([0-9a-f]{32})$/.exec(token.trim());
+    const { targetTag, stateTag } = this.computeTags(targetKey, currentStatePayload);
+    if (!match || !this.safeHexEq(match[1]!, targetTag)) {
       throw Object.assign(
-        new Error('确认令牌无效或已过期，请重新执行删除预览并向用户确认。'),
+        new Error('确认凭证无效，请先执行删除预览并向用户确认。'),
         { code: 'CONFIRM_TOKEN_INVALID' },
       );
     }
-    this.tokens.delete(token);
-    const nowFingerprint = createHash('sha256').update(JSON.stringify(currentStatePayload)).digest('hex');
-    if (nowFingerprint !== entry.fingerprint) {
+    if (!this.safeHexEq(match[2]!, stateTag)) {
       throw Object.assign(
-        new Error('预览之后目标资源或依赖状态已发生变化，原确认令牌已自动失效，请重新执行预览。'),
+        new Error('预览之后目标资源或关联引用状态已发生变化，请确认最新状态后再试。'),
         { code: 'CONFIRM_STATE_CHANGED' },
       );
-    }
-  }
-
-  private prune() {
-    const now = Date.now();
-    for (const [k, v] of this.tokens.entries()) {
-      if (v.expiresAt <= now) this.tokens.delete(k);
     }
   }
 }

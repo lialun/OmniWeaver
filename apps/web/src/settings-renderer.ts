@@ -1,4 +1,4 @@
-import type { ApiClient } from './bridge';
+import { openHostModal, type ApiClient, type ModalOpenSpec } from './bridge';
 import { t } from './locale';
 
 export type SettingCondition = {
@@ -51,6 +51,7 @@ export type DeclarativeSettingRow = {
   confirmAction?: string;
   confirmLabel?: string;
   action?: string;
+  modal?: ModalOpenSpec;
   navigate?: { route: string; params?: Record<string, unknown> };
   input?: Record<string, unknown>;
   valueParam?: string;
@@ -514,7 +515,7 @@ export function renderDeclarativeSettingsGroup(
             inp.blur();
           }
         });
-      } else if (row.kind === 'action' && (row.action || row.navigate)) {
+      } else if (row.kind === 'action' && (row.action || row.modal || row.navigate)) {
         const toneCls = row.tone === 'primary' ? 'primary' : row.tone === 'danger' ? 'danger' : '';
         rowEl.innerHTML = `${infoHtml}<div class="oset-ctrl oset-action-ctrl">
           <button type="button" class="oset-btn ${toneCls}" data-act>${esc(row.buttonLabel || row.label)}</button>
@@ -530,6 +531,14 @@ export function renderDeclarativeSettingsGroup(
           rowEls.set(row.id, { el: rowEl, row });
           return rowEl;
         }
+        if (row.modal && !row.action) {
+          btn.onclick = async () => {
+            await openHostModal(row.modal!, options.api, { onNavigate: options.onNavigate });
+            if (row.reloadSection && options.onReloadAll) await options.onReloadAll();
+          };
+          rowEls.set(row.id, { el: rowEl, row });
+          return rowEl;
+        }
         btn.onclick = async () => {
           const orig = btn.textContent || row.buttonLabel || row.label;
           btn.disabled = true;
@@ -538,16 +547,21 @@ export function renderDeclarativeSettingsGroup(
           setStatus(t('common.running'), 'muted');
           try {
             const out = await callAppAction(options.api, row.action!, row.input || {});
+            const nav = out.navigate as { route?: string; params?: Record<string, unknown> } | undefined;
+            if (nav?.route && options.onNavigate) {
+              options.onNavigate(nav.route, nav.params || {});
+              return;
+            }
             const msg = typeof out.message === 'string' && out.message ? out.message : '';
             if (row.confirmAction && typeof out.confirmToken === 'string' && out.confirmToken) {
               const token = out.confirmToken;
               const summary =
                 msg ||
                 (typeof out.summary === 'string' && out.summary) ||
-                `预计处理 ${Number(out.expiredItemsCount ?? 0)} 条超期记录与 ${Number(out.candidateMediaFiles ?? 0)} 个孤儿文件`;
+                t('settings.confirmTitle');
               setStatus(summary, 'muted');
               ctrlWrap.querySelector('[data-confirm-btn]')?.remove();
-              if (Number(out.expiredItemsCount ?? 1) > 0 || out.canConfirm !== false) {
+              if (out.canConfirm !== false) {
                 const cbtn = document.createElement('button');
                 cbtn.type = 'button';
                 cbtn.className = 'oset-btn danger';
@@ -578,7 +592,7 @@ export function renderDeclarativeSettingsGroup(
               delete btn.dataset.busy;
               return;
             }
-            setStatus(msg ? `✓ ${msg}` : '✓ 已完成', 'ok', true);
+            setStatus(msg ? `✓ ${msg}` : `✓ ${t('settings.executed')}`, 'ok', true);
             if (row.reloadSection && options.onReloadAll) {
               await options.onReloadAll();
             } else {

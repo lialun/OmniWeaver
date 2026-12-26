@@ -1,16 +1,21 @@
 services:
-  server:
+  omniweaver:
     environment:
       DATABASE_URL: ${DEV_DATABASE_URL:?Use npm run dev:server}
+      HOST: 0.0.0.0
       PORT: ${PORT:-3000}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:5173}
     ports: !override
-      - '127.0.0.1:${PORT:-3000}:${PORT:-3000}'
+      - '${WEB_HOST:-127.0.0.1}:${PORT:-3000}:${PORT:-3000}'
     extra_hosts:
       - host.docker.internal:host-gateway
     command: ['node', 'apps/server/src/main.ts']
     volumes:
       - ./apps/server/src:/app/apps/server/src:ro
       - ./apps/server/schema.sql:/app/apps/server/schema.sql:ro
+      - ./apps/server/package.json:/app/apps/server/package.json:ro
+      - ./package.json:/app/package.json:ro
+      - ./registry:/app/registry:ro
+      - ./apps/web/dist:/app/apps/web/dist:ro
       - ./docs:/app/docs:ro
       - ./data/files:/app/data/files

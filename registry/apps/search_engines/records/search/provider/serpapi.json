@@ -1,0 +1,23 @@
+{
+  "recordId": "search:provider:serpapi",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "serpapi",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "serpapi.code.ts"
+    },
+    "config_json": {
+      "engine": "google"
+    },
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "SerpApi (Google / Baidu)",
+    "priority": 100,
+    "provider_id": "serpapi",
+    "use_proxy": false
+  }
+}

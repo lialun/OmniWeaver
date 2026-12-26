@@ -1,0 +1,21 @@
+{
+  "recordId": "search:provider:firecrawl",
+  "hostApp": "search",
+  "recordType": "provider",
+  "recordKey": "firecrawl",
+  "row": {
+    "auto_heal": false,
+    "browser_provider": null,
+    "code": {
+      "$file": "firecrawl.code.ts"
+    },
+    "config_json": {},
+    "enabled": false,
+    "has_secret": false,
+    "kind": "api",
+    "name": "Firecrawl Search",
+    "priority": 80,
+    "provider_id": "firecrawl",
+    "use_proxy": false
+  }
+}

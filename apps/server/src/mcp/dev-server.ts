@@ -16,7 +16,8 @@ import {
   appsListInput,
   type AppService,
 } from '../apps/service.ts';
-import { appIdSchema } from '../apps/contracts.ts';
+import { appIdSchema, PLATFORM_VERSION } from '../apps/contracts.ts';
+import type { BundledRecordSpec } from '../apps/package.ts';
 import {
   sqlExplainInput,
   sqlQueryInput,
@@ -105,7 +106,35 @@ export type DevMcpDeps = {
 };
 
 const DEV_MCP_INSTRUCTIONS =
-  'OmniWeaver Microkernel Dev MCP (Single App Layer). Mandatory workflow: (1) Before creating or editing app code, manifests, or skills, call skills_read({ appId: "platform", skillId: "engineering-principles" }). (2) Before defining or changing manifest.tables, call db_guide({}) and verify indexes with db_explain. (3) Before writing MCP schemas, skills, or LLM prompts, call skills_read({ appId: "platform", skillId: "prompt-and-skill-authoring" }) — ALL MCP schemas, skills, and prompts MUST be written in English. (4) Use virtual imports (@omniweaver/apps/*, @omniweaver/records/*) for direct calls and 8-field Pub/Sub events for async flows. (5) Configuration record creation/updates happen through host app actions (app_action_call), not raw record tools. (6) Always call *_preview to obtain a one-time confirmToken and confirm with the user before uninstalling apps or deleting records.';
+  'OmniWeaver Unified Microkernel MCP (/mcp). Mandatory workflow: (1) Before creating or editing app code, manifests, or skills, call skills_read({ appId: "platform", skillId: "engineering-principles" }). (2) Before defining or changing manifest.tables, call db_guide({}) and verify indexes with db_explain. (3) Before writing MCP schemas, skills, or LLM prompts, call skills_read({ appId: "platform", skillId: "prompt-and-skill-authoring" }) — ALL MCP schemas, skills, and prompts MUST be written in English. (4) Use virtual imports (@omniweaver/apps/*, @omniweaver/records/*) for direct calls and 8-field Pub/Sub events for async flows. (5) Discover and invoke application actions via app_actions_list and app_action_call (reading any declared requiresSkills via skills_read first). (6) Always call *_preview to obtain a one-time confirmToken and confirm with the user before uninstalling apps or deleting records. (7) Before exporting packages (app_pack mode:"export" or app_import mode:"commit"), read platform/package-review; before publishing Pull Requests to the GitHub marketplace (app_publish), read both platform/package-review and platform/security-review.';
+
+const MAX_BINARY_STRING_LEN = 12_000;
+
+function sanitizeLargeBlobs(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value === 'string') {
+    if (value.length > MAX_BINARY_STRING_LEN && /^(data:image\/|data:application\/octet-stream|iVBORw0KGgo|\/9j\/)/.test(value)) {
+      return `[omitted binary/base64 payload: ${value.length} chars]`;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeLargeBlobs(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if ((k === 'screenshot' || k === 'screenshotBase64' || k === 'imageBase64' || k === 'dataUrl') && typeof v === 'string' && v.length > MAX_BINARY_STRING_LEN) {
+        out[k] = `[omitted ${k}: ${v.length} chars]`;
+      } else {
+        out[k] = sanitizeLargeBlobs(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
 
 function hasManifestTables(rawManifest: unknown): boolean {
   if (typeof rawManifest !== 'string') return false;
@@ -148,7 +177,7 @@ function formatError(error: unknown) {
 
 export function createDevMcpServer(deps: DevMcpDeps) {
   const server = new McpServer(
-    { name: 'omniweaver-dev', version: '1.0.0' },
+    { name: 'omniweaver', version: PLATFORM_VERSION },
     { instructions: DEV_MCP_INSTRUCTIONS },
   );
   const gate = deps.skillGate ?? new SkillGate();
@@ -180,7 +209,7 @@ export function createDevMcpServer(deps: DevMcpDeps) {
       async (input, ctx) => {
         try {
           const parsed = inputSchema.parse(input);
-          const value = await handler(parsed, ctx.mcpReq.signal);
+          const value = sanitizeLargeBlobs(await handler(parsed, ctx.mcpReq.signal));
           const obj =
             value && typeof value === 'object' && !Array.isArray(value)
               ? (value as Record<string, unknown>)
@@ -313,7 +342,7 @@ export function createDevMcpServer(deps: DevMcpDeps) {
     z
       .object({
         appId: z.string().optional().describe('Optional filter by app ID.'),
-        publicOnly: z.boolean().optional().describe('When true, return only public: true actions exposed on /api/mcp.'),
+        publicOnly: z.boolean().optional().describe('When true, return only semantic domain actions (public: true) and omit internal UI/extension callbacks.'),
         query: z.string().max(120).optional().describe('Optional keyword search.'),
       })
       .strict(),
@@ -393,6 +422,182 @@ export function createDevMcpServer(deps: DevMcpDeps) {
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     ({ appId, confirmToken, deleteRecordIds }) =>
       deps.apps.uninstall(appId, { confirmToken, deleteRecordIds }),
+  );
+
+  // --- 1b. Application Packaging, Marketplace & GitHub PR Publishing MCP Tools ---
+  addTool(
+    'app_pack',
+    'Inspect or package an application into a sanitized offline .zip archive',
+    'Packaging MCP tool. In mode:"inspect" (default), runs dependency closure checks (detecting unattached workspace records), strips local secrets/account bindings/cursors, scans for hardcoded tokens/private LAN URLs/host paths, and returns the sanitized bundle for AI zero-privacy review. In mode:"export", builds an in-memory .zip download token (and optionally writes expanded pure-text files into local registry/); requires reading platform/package-review and providing an English auditSummary.',
+    z
+      .object({
+        mode: z
+          .enum(['inspect', 'export'])
+          .default('inspect')
+          .describe('Run "inspect" first to review dependencies and privacy findings; run "export" after review to generate the .zip package.'),
+        appId: appIdSchema.describe('Application ID to inspect or package (cannot be "workspace").'),
+        version: z
+          .string()
+          .max(48)
+          .optional()
+          .describe('Optional target SemVer string (e.g. "1.1.0") overriding manifest.version in the exported package.'),
+        includeWorkspaceDeps: z
+          .boolean()
+          .optional()
+          .describe('When true, include referenced workspace configuration records inside the self-contained package.'),
+        excludeRecordIds: z
+          .array(z.string().min(3).max(180))
+          .optional()
+          .describe('Optional list of canonical record IDs (app:type:key) to exclude from packaging.'),
+        auditSummary: z
+          .string()
+          .max(4000)
+          .optional()
+          .describe('Required when mode is "export": concise English summary confirming security and zero-privacy verification.'),
+        writeToLocalRegistry: z
+          .boolean()
+          .optional()
+          .describe('Optional maintainer flag: when true in mode:"export", also write expanded pure-text files to local registry/{system,apps}/<appId>/.'),
+        tier: z
+          .enum(['system', 'app'])
+          .optional()
+          .describe('Target local registry tier when writeToLocalRegistry is true (default "app").'),
+      })
+      .strict(),
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    async (input) => {
+      if (input.mode === 'inspect') {
+        return deps.apps.inspectPackage(input);
+      }
+      gate.assertRead(sessionKey(), ['platform/package-review'], 'app_pack', {
+        readSkillToolName: 'skills_read',
+        supportsDbGuide: true,
+      });
+      if (!input.auditSummary?.trim()) {
+        throw Object.assign(
+          new Error('auditSummary is required when calling app_pack with mode:"export" after completing zero-privacy review.'),
+          { code: 'AUDIT_SUMMARY_REQUIRED' },
+        );
+      }
+      return deps.apps.exportPackageZip(input);
+    },
+  );
+  addTool(
+    'app_publish',
+    'Publish a pure-text application package Pull Request to the GitHub marketplace',
+    'Publishing MCP tool. Automatically forks the official OmniWeaver GitHub repository under the publisher GitHub account (using Vault secret "github:publish_token"), creates branch publish/<appId>-v<version> via shallow Git Trees API (no git clone), commits expanded pure-text files strictly under registry/apps/<appId>/ (never .zip), and opens a Pull Request for human review. Requires reading both platform/package-review and platform/security-review.',
+    z
+      .object({
+        appId: appIdSchema.describe('Local application ID to publish to registry/apps/<appId>/.'),
+        version: z
+          .string()
+          .max(48)
+          .optional()
+          .describe('Optional SemVer version to publish (must be strictly greater than any existing version in the marketplace).'),
+        changelog: z
+          .string()
+          .max(8000)
+          .optional()
+          .describe('Optional release notes included in the Pull Request body.'),
+        includeWorkspaceDeps: z
+          .boolean()
+          .optional()
+          .describe('When true, include referenced workspace configuration records inside the published bundle.'),
+        excludeRecordIds: z
+          .array(z.string().min(3).max(180))
+          .optional()
+          .describe('Optional list of canonical record IDs (app:type:key) to exclude.'),
+        auditSummary: z
+          .string()
+          .min(12)
+          .max(4000)
+          .describe('Mandatory English summary of the 6-point security baseline, intent consistency, and zero-privacy audit.'),
+      })
+      .strict(),
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    async (input) => {
+      gate.assertRead(sessionKey(), ['platform/package-review', 'platform/security-review'], 'app_publish', {
+        readSkillToolName: 'skills_read',
+        supportsDbGuide: true,
+      });
+      return deps.apps.publishPackageToGitHub(input);
+    },
+  );
+  addTool(
+    'registry_list',
+    'List packages and available updates from the online application marketplace',
+    'Fetch the online GitHub registry catalog (or configured custom Marketplace Registry URL) and compare each package version against locally installed applications.',
+    z
+      .object({
+        query: z.string().max(120).optional().describe('Optional keyword filter matching app ID, name, description, or maintainer.'),
+      })
+      .strict(),
+    { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    (input) => deps.apps.listRegistry(input),
+  );
+  addTool(
+    'app_import',
+    'Plan or commit an application install or 3-way upgrade from marketplace or .zip',
+    'In mode:"plan" (default), computes a read-only 3-way install/upgrade diff (Base vs Local vs Incoming) from registryAppId, stagedPackageId, or zipBase64, reporting canFastCommit and any overlapping files or records. In mode:"commit", atomically installs or upgrades the app, syncs declarative and dataset tables, saves a pre-upgrade rollback snapshot, and records the new package baseline (requires reading platform/package-review).',
+    z
+      .object({
+        mode: z.enum(['plan', 'commit']).default('plan').describe('Use "plan" to inspect 3-way diff and overlaps; use "commit" to apply.'),
+        registryAppId: appIdSchema.optional().describe('Application ID from the marketplace catalog to install or upgrade.'),
+        stagedPackageId: z.string().max(80).optional().describe('Staged .zip upload ID returned by POST /api/packages/stage-zip.'),
+        zipBase64: z.string().max(48_000_000).optional().describe('Optional base64-encoded offline .zip package archive.'),
+        filename: z.string().max(180).optional().describe('Optional original .zip filename when supplying zipBase64.'),
+        resolvedFiles: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe('Optional AI-merged file map resolving overlappingFiles when committing.'),
+        resolvedRecords: z
+          .array(z.json())
+          .optional()
+          .describe('Optional AI-merged BundledRecordSpec array resolving overlappingRecords when committing.'),
+      })
+      .strict(),
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    async (input) => {
+      let stagedPackageId = input.stagedPackageId;
+      if (!stagedPackageId && input.zipBase64) {
+        const staged = deps.apps.stagePackageZip(
+          Buffer.from(input.zipBase64, 'base64'),
+          input.filename ?? 'import.zip',
+        );
+        stagedPackageId = staged.stagedPackageId;
+      }
+      if (input.mode === 'plan') {
+        const plan = await deps.apps.planPackageInstall({
+          registryAppId: input.registryAppId,
+          stagedPackageId,
+        });
+        return { ...(stagedPackageId ? { stagedPackageId } : {}), ...plan };
+      }
+      gate.assertRead(sessionKey(), ['platform/package-review'], 'app_import', {
+        readSkillToolName: 'skills_read',
+        supportsDbGuide: true,
+      });
+      return deps.apps.commitPackageInstall({
+        registryAppId: input.registryAppId,
+        stagedPackageId,
+        resolvedFiles: input.resolvedFiles,
+        resolvedRecords: input.resolvedRecords as unknown as BundledRecordSpec[] | undefined,
+        actor: 'mcp',
+      });
+    },
+  );
+  addTool(
+    'app_rollback',
+    'Roll back an application to its previous pre-upgrade snapshot',
+    'Atomically restore application code, version, and packaged configuration records to the latest pre_upgrade snapshot (or explicit targetRevision) without dropping tables or deleting stored business data.',
+    z
+      .object({
+        appId: appIdSchema.describe('Application ID to roll back.'),
+        targetRevision: z.number().int().positive().optional().describe('Optional snapshot revision number from platform_app_revisions.'),
+      })
+      .strict(),
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    ({ appId, targetRevision }) => deps.apps.rollbackPackage({ appId, targetRevision, actor: 'mcp' }),
   );
   addTool(
     'skills_list',
@@ -474,23 +679,32 @@ export function createDevMcpServer(deps: DevMcpDeps) {
   addTool(
     'record_delete_preview',
     'Preview configuration record deletion and obtain confirmation token',
-    'Check reverse dependencies in platform_edges and issue a one-time confirmToken if no other record or app depends on this record.',
+    'Inspect human-readable reverse dependencies, topic containment, detachable multi-target subscriptions/references, and exclusive cascade candidates in platform_edges, issuing a one-time confirmToken when no hard code/required-field blocker prevents deletion.',
     z.object({ recordId: z.string().min(3).max(180).describe('Canonical record ID (format app:type:key).') }).strict(),
     { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-    ({ recordId }) => deps.records.previewDelete(recordId),
+    ({ recordId }) => deps.records.previewDelete(recordId, { locale: 'en' }),
   );
   addTool(
     'record_delete',
     'Delete a configuration record with confirmation token',
-    'Permanently delete an unreferenced configuration record using the one-time confirmToken from record_delete_preview.',
+    'Permanently delete a configuration record (optionally detaching multi-target subscriptions/references or cascading exclusive single-target dependents in the same transaction) using the one-time confirmToken from record_delete_preview.',
     z
       .object({
         recordId: z.string().min(3).max(180).describe('Canonical record ID (format app:type:key).'),
         confirmToken: z.string().min(8).max(128).describe('One-time confirmation token returned by record_delete_preview.'),
+        detachRecordIds: z
+          .array(z.string().min(3).max(180))
+          .optional()
+          .describe('Optional list of referencing record IDs (with resolution "detach" or "set_null") to atomically unlink from this record before deletion.'),
+        cascadeDeleteRecordIds: z
+          .array(z.string().min(3).max(180))
+          .optional()
+          .describe('Optional list of exclusive dependent record IDs (with resolution "cascade") to atomically delete alongside this record.'),
       })
       .strict(),
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-    ({ recordId, confirmToken }) => deps.records.delete(recordId, { confirmToken }),
+    ({ recordId, confirmToken, detachRecordIds, cascadeDeleteRecordIds }) =>
+      deps.records.delete(recordId, { confirmToken, detachRecordIds, cascadeDeleteRecordIds }),
   );
   addTool(
     'graph_inspect',

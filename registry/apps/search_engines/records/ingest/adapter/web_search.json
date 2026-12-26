@@ -1,0 +1,14 @@
+{
+  "recordId": "ingest:adapter:web_search",
+  "hostApp": "ingest",
+  "recordType": "adapter",
+  "recordKey": "web_search",
+  "row": {
+    "adapter_id": "web_search",
+    "code": {
+      "$file": "web_search.code.ts"
+    },
+    "description": "将搜索关键词或 site: 表达式作为持续采集信源，依托 search 基建实现顺位自动降级与去重全文提取",
+    "name": "搜索引擎订阅 (Web Search)"
+  }
+}

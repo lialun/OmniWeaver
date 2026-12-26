@@ -1,8 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { extname, join, resolve, sep } from 'node:path';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler } from '@modelcontextprotocol/server';
-import type { JsonValue } from '../apps/contracts.ts';
+import { PLATFORM_VERSION, type JsonValue } from '../apps/contracts.ts';
 import type { AppService } from '../apps/service.ts';
 import type { EventBus } from '../events/bus.ts';
 import type { DbService } from '../db/service.ts';
@@ -15,7 +18,6 @@ import type { ExecutionKind, TelemetryService } from '../kernel/telemetry.ts';
 import type { Vault } from '../persistence/vault.ts';
 import type { SettingsStore } from '../persistence/settings.ts';
 import type { McpStore } from '../persistence/mcp-store.ts';
-import { createAppMcpGateway } from '../mcp/app-gateway.ts';
 import { createDevMcpServer, mcpSessionStore, SkillGate } from '../mcp/dev-server.ts';
 import {
   baseLanguageOf,
@@ -26,7 +28,11 @@ import {
 } from '../apps/i18n.ts';
 
 export type ServerDeps = {
-  apiToken: string;
+  signingSecret: string;
+  apiToken?: string;
+  publicBaseUrl?: string;
+  webAllowedHosts?: string;
+  webDistDir?: string;
   apps: AppService;
   records: RecordService;
   graph: GraphService;
@@ -41,13 +47,86 @@ export type ServerDeps = {
   onError?: (error: unknown) => void;
 };
 
+const WEB_STATIC_MIMES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function normalizeHostEntry(raw: string): string | null {
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (s.includes(':')) {
+    const bare = s.replace(/^\[|\]$/g, '');
+    return /^[0-9a-f:]+$/.test(bare) ? `[${bare}]` : null;
+  }
+  return /^[a-z0-9][a-z0-9.-]*$/.test(s) ? s : null;
+}
+
+export function buildAllowedWorkbenchHosts(options?: {
+  publicBaseUrl?: string;
+  webAllowedHosts?: string;
+}): Set<string> {
+  const hosts = new Set<string>(['localhost', '127.0.0.1', '[::1]']);
+  if (options?.publicBaseUrl?.trim()) {
+    let parsed: URL;
+    try {
+      parsed = new URL(options.publicBaseUrl.trim());
+    } catch {
+      throw new Error('INVALID_WORKBENCH_PUBLIC_HOST');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new Error('INVALID_WORKBENCH_PUBLIC_HOST');
+    }
+    const norm = normalizeHostEntry(parsed.hostname);
+    if (!norm) throw new Error('INVALID_WORKBENCH_PUBLIC_HOST');
+    hosts.add(norm);
+  }
+  if (options?.webAllowedHosts?.trim()) {
+    for (const part of options.webAllowedHosts.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const norm = normalizeHostEntry(trimmed);
+      if (!norm) throw new Error('INVALID_WORKBENCH_ALLOWED_HOST');
+      hosts.add(norm);
+    }
+  }
+  return hosts;
+}
+
+function extractRequestHostname(hostHeader: string | undefined): string | null {
+  if (!hostHeader) return null;
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) return null;
+  if (raw.startsWith('[')) {
+    const m = /^(\[[0-9a-f:]+\])(?::\d+)?$/.exec(raw);
+    return m ? m[1]! : null;
+  }
+  const m = /^([a-z0-9][a-z0-9.-]*)(?::\d+)?$/.exec(raw);
+  return m ? m[1]! : null;
+}
+
 function safeEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a);
   const bb = Buffer.from(b);
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-async function readRawBodyText(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<string> {
+async function readRawBodyBuffer(req: IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -58,7 +137,12 @@ async function readRawBodyText(req: IncomingMessage, maxBytes = 4 * 1024 * 1024)
     }
     chunks.push(buf);
   }
-  return chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+  return chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0);
+}
+
+async function readRawBodyText(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<string> {
+  const buf = await readRawBodyBuffer(req, maxBytes);
+  return buf.length ? buf.toString('utf8') : '';
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<unknown> {
@@ -80,53 +164,110 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 const STANDALONE_PAGE_STYLE = `<style>
 :root {
   color-scheme: light;
+  --omni-brand: #14b8a6;
   --omni-bg: #f8fafc;
   --omni-surface: #ffffff;
+  --omni-surface-subtle: #fafbfc;
   --omni-surface-2: #f1f5f9;
   --omni-surface-3: #e2e8f0;
+  --omni-backdrop: rgba(15, 23, 42, 0.45);
   --omni-text: #0f172a;
   --omni-text-2: #334155;
+  --omni-text-3: #475569;
   --omni-muted: #64748b;
-  --omni-border: #e2e8f0;
+  --omni-muted-weak: #94a3b8;
+  --omni-on-solid: #ffffff;
   --omni-border-soft: #eef2f6;
+  --omni-border: #e2e8f0;
   --omni-border-strong: #cbd5e1;
+  --omni-hover: rgba(15, 23, 42, 0.05);
+  --omni-active: rgba(15, 23, 42, 0.08);
+  --omni-ring: rgba(37, 99, 235, 0.16);
   --omni-accent: #2563eb;
+  --omni-accent-solid: #2563eb;
+  --omni-accent-solid-hover: #1d4ed8;
   --omni-accent-soft: #eff6ff;
-  --omni-ok: #16a34a;
+  --omni-accent-border: #bfdbfe;
+  --omni-ok: #15803d;
+  --omni-ok-solid: #16a34a;
   --omni-ok-soft: #dcfce7;
-  --omni-warn: #d97706;
+  --omni-ok-border: #86efac;
+  --omni-warn: #b45309;
+  --omni-warn-solid: #b45309;
   --omni-warn-soft: #fef3c7;
-  --omni-danger: #dc2626;
+  --omni-warn-border: #fcd34d;
+  --omni-danger: #b91c1c;
+  --omni-danger-solid: #dc2626;
   --omni-danger-soft: #fee2e2;
+  --omni-danger-border: #fecaca;
+  --omni-ai: #6d28d9;
+  --omni-ai-soft: #f5f3ff;
+  --omni-ai-border: #ddd6fe;
+  --omni-chart-1: #2563eb;
+  --omni-chart-2: #0d9488;
+  --omni-chart-3: #7c3aed;
+  --omni-chart-4: #d97706;
+  --omni-chart-5: #059669;
+  --omni-chart-6: #e11d48;
   --omni-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --omni-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --omni-shadow-lg: 0 20px 44px rgba(15, 23, 42, 0.22);
   --omni-radius: 12px;
   --omni-page-max: 1080px;
   --omni-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --omni-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --omni-safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --omni-bg: #0b1120;
-  --omni-surface: #111827;
-  --omni-surface-2: #1a2335;
-  --omni-surface-3: #243044;
+  --omni-brand: #2dd4bf;
+  --omni-bg: #0e131d;
+  --omni-surface: #151c28;
+  --omni-surface-subtle: #121823;
+  --omni-surface-2: #1c2534;
+  --omni-surface-3: #253042;
+  --omni-backdrop: rgba(2, 6, 23, 0.68);
   --omni-text: #f1f5f9;
   --omni-text-2: #cbd5e1;
-  --omni-muted: #94a3b8;
-  --omni-border: rgba(148, 163, 184, 0.2);
-  --omni-border-soft: rgba(148, 163, 184, 0.12);
-  --omni-border-strong: rgba(148, 163, 184, 0.34);
+  --omni-text-3: #a8b6c8;
+  --omni-muted: #8b9bb0;
+  --omni-muted-weak: #64748b;
+  --omni-on-solid: #ffffff;
+  --omni-border-soft: rgba(148, 163, 184, 0.11);
+  --omni-border: rgba(148, 163, 184, 0.18);
+  --omni-border-strong: rgba(148, 163, 184, 0.32);
+  --omni-hover: rgba(148, 163, 184, 0.1);
+  --omni-active: rgba(148, 163, 184, 0.16);
+  --omni-ring: rgba(96, 165, 250, 0.24);
   --omni-accent: #60a5fa;
-  --omni-accent-soft: rgba(59, 130, 246, 0.18);
+  --omni-accent-solid: #2563eb;
+  --omni-accent-solid-hover: #2f6de5;
+  --omni-accent-soft: rgba(59, 130, 246, 0.16);
+  --omni-accent-border: rgba(96, 165, 250, 0.34);
   --omni-ok: #4ade80;
-  --omni-ok-soft: rgba(34, 197, 94, 0.16);
+  --omni-ok-solid: #22c55e;
+  --omni-ok-soft: rgba(34, 197, 94, 0.15);
+  --omni-ok-border: rgba(74, 222, 128, 0.32);
   --omni-warn: #fbbf24;
-  --omni-warn-soft: rgba(245, 158, 11, 0.16);
+  --omni-warn-solid: #d97706;
+  --omni-warn-soft: rgba(245, 158, 11, 0.15);
+  --omni-warn-border: rgba(251, 191, 36, 0.34);
   --omni-danger: #f87171;
-  --omni-danger-soft: rgba(239, 68, 68, 0.18);
-  --omni-shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.4);
-  --omni-shadow-md: 0 10px 28px rgba(2, 6, 23, 0.55);
+  --omni-danger-solid: #dc2626;
+  --omni-danger-soft: rgba(239, 68, 68, 0.16);
+  --omni-danger-border: rgba(248, 113, 113, 0.36);
+  --omni-ai: #c084fc;
+  --omni-ai-soft: rgba(168, 85, 247, 0.16);
+  --omni-ai-border: rgba(192, 132, 252, 0.34);
+  --omni-chart-1: #60a5fa;
+  --omni-chart-2: #2dd4bf;
+  --omni-chart-3: #a78bfa;
+  --omni-chart-4: #fbbf24;
+  --omni-chart-5: #34d399;
+  --omni-chart-6: #fb7185;
+  --omni-shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.42);
+  --omni-shadow-md: 0 10px 28px rgba(2, 6, 23, 0.56);
+  --omni-shadow-lg: 0 22px 52px rgba(2, 6, 23, 0.68);
 }
 </style>`;
 
@@ -227,7 +368,7 @@ function buildStandalonePageBridge(appId: string, pageId: string, pageToken: str
   }
   function interp(tpl, params) {
     if (!params) return tpl;
-    return String(tpl).replace(/\{([a-zA-Z0-9_.-]+)\}/g, function (_, k) {
+    return String(tpl).replace(/\\{([a-zA-Z0-9_.-]+)\\}/g, function (_, k) {
       return params[k] === undefined || params[k] === null ? '' : String(params[k]);
     });
   }
@@ -372,26 +513,144 @@ export function createApiServer(deps: ServerDeps) {
     ),
   );
 
-  const appMcpHandler = toNodeHandler(
-    createMcpHandler(
-      () =>
-        createAppMcpGateway({
-          apps: deps.apps,
-          skillGate,
-        }),
-      {
-        legacy: 'stateless',
-        onerror: deps.onError,
-        responseMode: 'auto',
-        maxRequestBodySize: 4 * 1024 * 1024,
-      },
-    ),
-  );
+  const allowedWorkbenchHosts = buildAllowedWorkbenchHosts({
+    publicBaseUrl: deps.publicBaseUrl,
+    webAllowedHosts: deps.webAllowedHosts,
+  });
+  const resolvedWebDistDir = deps.webDistDir ? resolve(deps.webDistDir) : undefined;
+
+  function isAllowedWorkbenchHost(req: IncomingMessage): boolean {
+    const hostname = extractRequestHostname(req.headers.host);
+    return Boolean(hostname && allowedWorkbenchHosts.has(hostname));
+  }
+
+  function isSameOriginBrowserRequest(req: IncomingMessage, requireUiHeader: boolean): boolean {
+    if (!isAllowedWorkbenchHost(req)) return false;
+    if (req.headers['sec-fetch-site'] === 'cross-site') return false;
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin.length > 0) {
+      const host = (req.headers.host ?? '').trim().toLowerCase();
+      const lowerOrigin = origin.trim().toLowerCase();
+      if (lowerOrigin !== `http://${host}` && lowerOrigin !== `https://${host}`) {
+        return false;
+      }
+    }
+    if (requireUiHeader && req.headers['x-omniweaver-ui'] !== '1') {
+      return false;
+    }
+    return true;
+  }
+
+  async function tryServeWebStatic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    method: string,
+  ): Promise<boolean> {
+    if (!resolvedWebDistDir || (method !== 'GET' && method !== 'HEAD')) {
+      return false;
+    }
+    const indexFile = join(resolvedWebDistDir, 'index.html');
+    const indexStat = await stat(indexFile).catch(() => undefined);
+    if (!indexStat?.isFile()) {
+      return false;
+    }
+    if (!isAllowedWorkbenchHost(req)) {
+      const reqHost = extractRequestHostname(req.headers.host) ?? 'unknown';
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(
+        `403 Forbidden — Host "${reqHost}" is not in OmniWeaver's allowed workbench hosts (DNS-rebinding protection).\n\n` +
+          `To access the Web Workbench via LAN IP, NAS hostname, Tailscale, or a reverse-proxy domain, add "${reqHost}" to WEB_ALLOWED_HOSTS (comma-separated) or set PUBLIC_BASE_URL in your .env / compose.yaml and restart the container.`,
+      );
+      return true;
+    }
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      sendJson(res, 400, { error: 'INVALID_PATH' });
+      return true;
+    }
+    if (decodedPath.includes('\0')) {
+      sendJson(res, 400, { error: 'INVALID_PATH' });
+      return true;
+    }
+
+    const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+    const candidate = resolve(resolvedWebDistDir, rel);
+    const withinDist =
+      candidate === indexFile || candidate.startsWith(`${resolvedWebDistDir}${sep}`);
+
+    let targetPath = indexFile;
+    let targetStat = indexStat;
+    let immutableAsset = false;
+
+    if (withinDist && candidate !== indexFile) {
+      const st = await stat(candidate).catch(() => undefined);
+      if (st?.isFile()) {
+        targetPath = candidate;
+        targetStat = st;
+        immutableAsset = decodedPath.startsWith('/assets/');
+      } else if (decodedPath.startsWith('/assets/')) {
+        return false;
+      }
+    } else if (!withinDist) {
+      sendJson(res, 403, { error: 'FORBIDDEN' });
+      return true;
+    }
+
+    const ext = extname(targetPath).toLowerCase();
+    const contentType =
+      targetPath.endsWith(`${sep}LICENSE`)
+        ? 'text/plain; charset=utf-8'
+        : WEB_STATIC_MIMES[ext] ?? 'application/octet-stream';
+    const etag = `W/"${targetStat.size.toString(16)}-${Math.trunc(targetStat.mtimeMs).toString(16)}"`;
+    const cacheControl = immutableAsset
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
+
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { etag, 'cache-control': cacheControl });
+      res.end();
+      return true;
+    }
+
+    res.writeHead(200, {
+      'content-type': contentType,
+      'content-length': targetStat.size,
+      etag,
+      'cache-control': cacheControl,
+    });
+    if (method === 'HEAD') {
+      res.end();
+      return true;
+    }
+    await new Promise<void>((resolveStream, rejectStream) => {
+      const stream = createReadStream(targetPath);
+      stream.on('error', rejectStream);
+      res.on('close', resolveStream);
+      stream.on('end', resolveStream);
+      stream.pipe(res);
+    });
+    return true;
+  }
 
   function signPageToken(appId: string, pageRecordId: string): string {
     const payload = Buffer.from(JSON.stringify({ appId, pageRecordId })).toString('base64url');
-    const sig = createHmac('sha256', deps.apiToken).update(payload).digest('base64url');
+    const sig = createHmac('sha256', deps.signingSecret).update(payload).digest('base64url');
     return `${payload}.${sig}`;
+  }
+
+  const workbenchFileToken = (() => {
+    const payload = Buffer.from(JSON.stringify({ scope: 'workbench_files' })).toString('base64url');
+    const sig = createHmac('sha256', deps.signingSecret).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  })();
+
+  function verifyWorkbenchFileToken(token: string | undefined | null): boolean {
+    if (!token || typeof token !== 'string') return false;
+    return safeEqual(token, workbenchFileToken);
   }
 
   function verifyPageToken(token: string | undefined | null): { appId: string; pageRecordId: string } | null {
@@ -400,7 +659,7 @@ export function createApiServer(deps: ServerDeps) {
     if (dot <= 0) return null;
     const payload = token.slice(0, dot);
     const sig = token.slice(dot + 1);
-    const expected = createHmac('sha256', deps.apiToken).update(payload).digest('base64url');
+    const expected = createHmac('sha256', deps.signingSecret).update(payload).digest('base64url');
     if (!safeEqual(expected, sig)) return null;
     try {
       const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
@@ -429,14 +688,14 @@ export function createApiServer(deps: ServerDeps) {
     };
   }
 
-  async function isAuthorized(req: IncomingMessage, url?: URL): Promise<boolean> {
+  async function authenticateBearer(req: IncomingMessage, url?: URL): Promise<boolean> {
     const auth = req.headers.authorization;
     const token =
       auth?.startsWith('Bearer ')
         ? auth.slice(7).trim()
         : url?.searchParams.get('token')?.trim() ?? '';
     if (!token) return false;
-    if (safeEqual(token, deps.apiToken)) return true;
+    if (deps.apiToken && safeEqual(token, deps.apiToken)) return true;
     const client = await deps.mcpStore.authenticate(token).catch(() => undefined);
     return Boolean(client);
   }
@@ -454,7 +713,7 @@ export function createApiServer(deps: ServerDeps) {
       const method = req.method ?? 'GET';
 
       if (path === '/api/health' && method === 'GET') {
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true, version: PLATFORM_VERSION });
         return;
       }
 
@@ -542,8 +801,11 @@ export function createApiServer(deps: ServerDeps) {
       if (filesMatch && (method === 'GET' || method === 'HEAD')) {
         const [, appId, encodedRel] = filesMatch;
         const relPath = encodedRel.split('/').map(decodeURIComponent).join('/');
-        const authed = await isAuthorized(req, url);
-        if (!authed) {
+        const authedByBearer = await authenticateBearer(req, url);
+        const authedByWorkbench =
+          isSameOriginBrowserRequest(req, false) ||
+          (isAllowedWorkbenchHost(req) && verifyWorkbenchFileToken(url.searchParams.get('wt')));
+        if (!authedByBearer && !authedByWorkbench) {
           const rawCookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
           const cookiePt = rawCookie
             .split(';')
@@ -575,7 +837,7 @@ export function createApiServer(deps: ServerDeps) {
           sendJson(res, 404, { error: 'WEBHOOK_NOT_FOUND' });
           return;
         }
-        if (hook.auth !== 'none' && !(await isAuthorized(req, url))) {
+        if (hook.auth !== 'none' && !(await authenticateBearer(req, url))) {
           sendJson(res, 401, { error: 'UNAUTHORIZED' });
           return;
         }
@@ -648,21 +910,80 @@ export function createApiServer(deps: ServerDeps) {
         return;
       }
 
-      // All `/mcp`, `/api/mcp`, and `/api/*` routes require authentication
-      if (!(await isAuthorized(req, url))) {
-        sendJson(res, 401, { error: 'UNAUTHORIZED' });
-        return;
-      }
-
+      // --- 5. Unified External MCP Gateway (`/mcp`) — strictly Bearer token authenticated ---
       if (path === '/mcp') {
+        if (!(await authenticateBearer(req))) {
+          sendJson(res, 401, {
+            error: 'UNAUTHORIZED',
+            message: 'Missing or invalid MCP Bearer token. Generate one in Settings -> MCP Access.',
+          });
+          return;
+        }
         const sid = extractMcpSessionId(req);
         await mcpSessionStore.run(sid, () => devMcpHandler(req, res));
         return;
       }
 
-      if (path === '/api/mcp') {
-        const sid = extractMcpSessionId(req);
-        await mcpSessionStore.run(sid, () => appMcpHandler(req, res));
+      // --- 6. Static Web Workbench Shell (`/` & SPA History Routes) ---
+      if (!path.startsWith('/api/')) {
+        if (await tryServeWebStatic(req, res, path, method)) {
+          return;
+        }
+        sendJson(res, 404, { error: 'NOT_FOUND' });
+        return;
+      }
+
+      // --- 6b. Exported Package `.zip` Download Stream (`/api/packages/download/:token`) ---
+      const pkgDownloadMatch = /^\/api\/packages\/download\/([a-zA-Z0-9_-]{8,96})$/.exec(path);
+      if (pkgDownloadMatch && method === 'GET') {
+        if (!isSameOriginBrowserRequest(req, false) && !(await authenticateBearer(req, url))) {
+          sendJson(res, 401, { error: 'UNAUTHORIZED' });
+          return;
+        }
+        const exported = deps.apps.consumeExportedZip(pkgDownloadMatch[1]!);
+        if (!exported) {
+          sendJson(res, 404, { error: 'PACKAGE_DOWNLOAD_EXPIRED', message: 'Download token expired or not found.' });
+          return;
+        }
+        const safeName = exported.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-length': exported.zip.byteLength,
+          'content-disposition': `attachment; filename="${safeName}"`,
+          'cache-control': 'no-store',
+        });
+        res.end(exported.zip);
+        return;
+      }
+
+      // All `/api/*` Workbench routes require either a same-origin Workbench UI request or a valid MCP Bearer token
+      if (!isSameOriginBrowserRequest(req, true) && !(await authenticateBearer(req, url))) {
+        sendJson(res, 401, { error: 'UNAUTHORIZED' });
+        return;
+      }
+      res.setHeader('x-omni-file-token', workbenchFileToken);
+
+      // --- MCP Access Tokens API (`public.mcp_clients`) ---
+      if (path === '/api/mcp-clients' && method === 'GET') {
+        sendJson(res, 200, { items: await deps.mcpStore.list() });
+        return;
+      }
+      if (path === '/api/mcp-clients' && method === 'POST') {
+        const body = (await readJsonBody(req)) as { name?: string };
+        const created = await deps.mcpStore.create({
+          name: typeof body?.name === 'string' ? body.name : '',
+        });
+        sendJson(res, 201, created);
+        return;
+      }
+      if (path.startsWith('/api/mcp-clients/') && method === 'DELETE') {
+        const id = decodeURIComponent(path.slice('/api/mcp-clients/'.length)).trim();
+        const revoked = await deps.mcpStore.revoke(id);
+        if (!revoked) {
+          sendJson(res, 404, { error: 'MCP_CLIENT_NOT_FOUND' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -703,6 +1024,45 @@ export function createApiServer(deps: ServerDeps) {
         }
       }
 
+      // --- Application Marketplace, `.zip` Staging & AI Package Copilot API ---
+      if (path === '/api/registry' && method === 'GET') {
+        const query = url.searchParams.get('query') ?? undefined;
+        sendJson(res, 200, await deps.apps.listRegistry({ query }));
+        return;
+      }
+      if (path === '/api/packages/stage-zip' && method === 'POST') {
+        const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+        let zipBytes: Uint8Array;
+        let filename =
+          url.searchParams.get('filename')?.trim() ||
+          (typeof req.headers['x-file-name'] === 'string' ? decodeURIComponent(req.headers['x-file-name']) : '') ||
+          'package.zip';
+        if (ct.includes('application/json')) {
+          const body = (await readJsonBody(req, 48 * 1024 * 1024)) as { zipBase64?: string; filename?: string };
+          if (!body?.zipBase64 || typeof body.zipBase64 !== 'string') {
+            sendJson(res, 400, { error: 'ZIP_PAYLOAD_REQUIRED', message: 'zipBase64 is required.' });
+            return;
+          }
+          zipBytes = Buffer.from(body.zipBase64, 'base64');
+          if (typeof body.filename === 'string' && body.filename.trim()) filename = body.filename.trim();
+        } else {
+          zipBytes = await readRawBodyBuffer(req, 32 * 1024 * 1024);
+        }
+        sendJson(res, 200, deps.apps.stagePackageZip(zipBytes, filename));
+        return;
+      }
+      if (path === '/api/packages/assistant-task' && method === 'POST') {
+        const body = (await readJsonBody(req)) as {
+          task: 'install' | 'upgrade' | 'import' | 'pack' | 'publish';
+          appId?: string;
+          stagedPackageId?: string;
+          version?: string;
+          changelog?: string;
+        };
+        sendJson(res, 200, await deps.apps.startPackageAssistantTask(body));
+        return;
+      }
+
       // --- Unified Applications API ---
       if (path === '/api/apps' && method === 'GET') {
         const query = url.searchParams.get('query') ?? undefined;
@@ -740,6 +1100,43 @@ export function createApiServer(deps: ServerDeps) {
         }
         if (rest === 'detail' && method === 'GET') {
           sendJson(res, 200, await deps.apps.getDetail(appId));
+          return;
+        }
+        if (rest === 'revisions' && method === 'GET') {
+          sendJson(res, 200, { items: await deps.apps.listAppRevisions(appId) });
+          return;
+        }
+        if (rest === 'rollback' && method === 'POST') {
+          const body = (await readJsonBody(req)) as { targetRevision?: number };
+          sendJson(
+            res,
+            200,
+            await deps.apps.rollbackPackage({
+              appId,
+              targetRevision: typeof body?.targetRevision === 'number' ? body.targetRevision : undefined,
+              actor: 'ui',
+            }),
+          );
+          return;
+        }
+        if (rest === 'pack' && method === 'POST') {
+          const body = (await readJsonBody(req)) as {
+            version?: string;
+            includeWorkspaceDeps?: boolean;
+            excludeRecordIds?: string[];
+            auditSummary?: string;
+          };
+          sendJson(
+            res,
+            200,
+            await deps.apps.exportPackageZip({
+              appId,
+              version: body?.version,
+              includeWorkspaceDeps: body?.includeWorkspaceDeps,
+              excludeRecordIds: body?.excludeRecordIds,
+              auditSummary: body?.auditSummary,
+            }),
+          );
           return;
         }
         if (rest === 'check' && method === 'POST') {
@@ -828,13 +1225,29 @@ export function createApiServer(deps: ServerDeps) {
         return;
       }
       if (path === '/api/records/delete-preview' && method === 'POST') {
-        const body = (await readJsonBody(req)) as { recordId: string };
-        sendJson(res, 200, await deps.records.previewDelete(body.recordId));
+        const body = (await readJsonBody(req)) as { recordId: string; locale?: string };
+        const savedLocale = (await deps.settings.get('language')) ?? 'zh-CN';
+        const locale = typeof body?.locale === 'string' && body.locale.trim() ? body.locale : savedLocale;
+        sendJson(res, 200, await deps.records.previewDelete(body.recordId, { locale }));
         return;
       }
       if (path === '/api/records/delete' && method === 'POST') {
-        const body = (await readJsonBody(req)) as { recordId: string; confirmToken: string };
-        sendJson(res, 200, await deps.records.delete(body.recordId, { confirmToken: body.confirmToken, actor: 'ui' }));
+        const body = (await readJsonBody(req)) as {
+          recordId: string;
+          confirmToken: string;
+          detachRecordIds?: string[];
+          cascadeDeleteRecordIds?: string[];
+        };
+        sendJson(
+          res,
+          200,
+          await deps.records.delete(body.recordId, {
+            confirmToken: body.confirmToken,
+            detachRecordIds: body.detachRecordIds,
+            cascadeDeleteRecordIds: body.cascadeDeleteRecordIds,
+            actor: 'ui',
+          }),
+        );
         return;
       }
       if (path === '/api/graph/inspect' && method === 'GET') {
@@ -906,14 +1319,6 @@ export function createApiServer(deps: ServerDeps) {
         sendJson(res, 200, {
           items: await deps.apps.listActions({ appId, publicOnly, query }),
         });
-        return;
-      }
-      const actionVisMatch = /^\/api\/actions\/([a-z][a-z0-9_-]{0,63})\/([a-z][a-z0-9_-]{0,63})\/visibility$/.exec(path);
-      if (actionVisMatch && method === 'PUT') {
-        const [, appId, actionName] = actionVisMatch;
-        const body = (await readJsonBody(req)) as { public?: boolean | null };
-        const value = body.public === null ? null : Boolean(body.public);
-        sendJson(res, 200, await deps.apps.setActionVisibility(`${appId}.${actionName}`, value));
         return;
       }
       const actionCallMatch = /^\/api\/actions\/([a-z][a-z0-9_-]{0,63})\/([a-z][a-z0-9_-]{0,63})$/.exec(path);
@@ -1015,7 +1420,15 @@ export function createApiServer(deps: ServerDeps) {
         const rawLang = (await deps.settings.get('platform_language')) ?? 'zh-CN';
         const language = normalizeLocaleTag(rawLang, 'zh-CN');
         const proxy = (await deps.settings.get('proxy_url')) ?? '';
-        sendJson(res, 200, { language, locale: language, proxy });
+        const registryBaseUrl = (await deps.settings.get('registry_base_url')) ?? '';
+        sendJson(res, 200, { version: PLATFORM_VERSION, language, locale: language, proxy, registryBaseUrl });
+        return;
+      }
+      if (path === '/api/settings/registry' && method === 'PUT') {
+        const body = (await readJsonBody(req)) as { registryBaseUrl?: string };
+        const clean = String(body.registryBaseUrl ?? '').trim().replace(/\/+$/, '');
+        await deps.settings.set('registry_base_url', clean);
+        sendJson(res, 200, { registryBaseUrl: clean });
         return;
       }
       if (path === '/api/settings/language' && method === 'PUT') {
@@ -1066,7 +1479,6 @@ export function createApiServer(deps: ServerDeps) {
 
       sendJson(res, 404, { error: 'NOT_FOUND' });
     } catch (error) {
-      deps.onError?.(error);
       const code =
         error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
           ? error.code
@@ -1074,13 +1486,16 @@ export function createApiServer(deps: ServerDeps) {
       const status =
         error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
           ? error.status
-          : code.includes('NOT_FOUND')
+          : code.includes('NOT_FOUND') || code === 'REGISTRY_NOT_PUBLISHED'
             ? 404
             : code.includes('DENIED') || code.includes('FORBIDDEN') || code.includes('NOT_OWNED') || code.includes('NOT_DECLARED')
               ? 403
               : code.includes('CONFLICT') || code.includes('EXISTS') || code.includes('IN_USE') || code.includes('PROTECTED')
                 ? 409
                 : 400;
+      if (code === 'INTERNAL_ERROR' || status >= 500) {
+        deps.onError?.(error);
+      }
       const message = error instanceof Error ? error.message : String(error);
       const details =
         error && typeof error === 'object' && 'details' in error

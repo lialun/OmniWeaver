@@ -13,6 +13,27 @@ export type ModalOpenSpec = {
   params?: Record<string, unknown>;
 };
 
+export type ConfirmDeleteRecordSpec = {
+  recordId?: string;
+  recordType?: string;
+  recordKey?: string;
+  subtitle?: string;
+  metrics?: Array<{ value: string; label: string }>;
+  notes?: string[];
+  impactAction?: {
+    action: string;
+    input?: Record<string, unknown>;
+  };
+};
+
+export type ConfirmDeleteRecordResult = {
+  deleted: boolean;
+  navigated?: boolean;
+  recordId?: string;
+  detachedRecordIds?: string[];
+  cascadedRecordIds?: string[];
+};
+
 export type ShellRouteSnapshot = {
   route: string;
   params: Record<string, unknown>;
@@ -36,53 +57,110 @@ export type ExtensionSectionContribution = {
 const THEME_VARS_STYLE = `<style>
 :root {
   color-scheme: light;
+  --omni-brand: #14b8a6;
   --omni-bg: #f8fafc;
   --omni-surface: #ffffff;
+  --omni-surface-subtle: #fafbfc;
   --omni-surface-2: #f1f5f9;
   --omni-surface-3: #e2e8f0;
+  --omni-backdrop: rgba(15, 23, 42, 0.45);
   --omni-text: #0f172a;
   --omni-text-2: #334155;
+  --omni-text-3: #475569;
   --omni-muted: #64748b;
-  --omni-border: #e2e8f0;
+  --omni-muted-weak: #94a3b8;
+  --omni-on-solid: #ffffff;
   --omni-border-soft: #eef2f6;
+  --omni-border: #e2e8f0;
   --omni-border-strong: #cbd5e1;
+  --omni-hover: rgba(15, 23, 42, 0.05);
+  --omni-active: rgba(15, 23, 42, 0.08);
+  --omni-ring: rgba(37, 99, 235, 0.16);
   --omni-accent: #2563eb;
+  --omni-accent-solid: #2563eb;
+  --omni-accent-solid-hover: #1d4ed8;
   --omni-accent-soft: #eff6ff;
-  --omni-ok: #16a34a;
+  --omni-accent-border: #bfdbfe;
+  --omni-ok: #15803d;
+  --omni-ok-solid: #16a34a;
   --omni-ok-soft: #dcfce7;
-  --omni-warn: #d97706;
+  --omni-ok-border: #86efac;
+  --omni-warn: #b45309;
+  --omni-warn-solid: #b45309;
   --omni-warn-soft: #fef3c7;
-  --omni-danger: #dc2626;
+  --omni-warn-border: #fcd34d;
+  --omni-danger: #b91c1c;
+  --omni-danger-solid: #dc2626;
   --omni-danger-soft: #fee2e2;
+  --omni-danger-border: #fecaca;
+  --omni-ai: #6d28d9;
+  --omni-ai-soft: #f5f3ff;
+  --omni-ai-border: #ddd6fe;
+  --omni-chart-1: #2563eb;
+  --omni-chart-2: #0d9488;
+  --omni-chart-3: #7c3aed;
+  --omni-chart-4: #d97706;
+  --omni-chart-5: #059669;
+  --omni-chart-6: #e11d48;
   --omni-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
   --omni-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --omni-shadow-lg: 0 20px 44px rgba(15, 23, 42, 0.22);
   --omni-radius: 12px;
   --omni-page-max: 1080px;
   --omni-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --omni-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --omni-safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --omni-bg: #0b1120;
-  --omni-surface: #111827;
-  --omni-surface-2: #1a2335;
-  --omni-surface-3: #243044;
+  --omni-brand: #2dd4bf;
+  --omni-bg: #0e131d;
+  --omni-surface: #151c28;
+  --omni-surface-subtle: #121823;
+  --omni-surface-2: #1c2534;
+  --omni-surface-3: #253042;
+  --omni-backdrop: rgba(2, 6, 23, 0.68);
   --omni-text: #f1f5f9;
   --omni-text-2: #cbd5e1;
-  --omni-muted: #94a3b8;
-  --omni-border: rgba(148, 163, 184, 0.2);
-  --omni-border-soft: rgba(148, 163, 184, 0.12);
-  --omni-border-strong: rgba(148, 163, 184, 0.34);
+  --omni-text-3: #a8b6c8;
+  --omni-muted: #8b9bb0;
+  --omni-muted-weak: #64748b;
+  --omni-on-solid: #ffffff;
+  --omni-border-soft: rgba(148, 163, 184, 0.11);
+  --omni-border: rgba(148, 163, 184, 0.18);
+  --omni-border-strong: rgba(148, 163, 184, 0.32);
+  --omni-hover: rgba(148, 163, 184, 0.1);
+  --omni-active: rgba(148, 163, 184, 0.16);
+  --omni-ring: rgba(96, 165, 250, 0.24);
   --omni-accent: #60a5fa;
-  --omni-accent-soft: rgba(59, 130, 246, 0.18);
+  --omni-accent-solid: #2563eb;
+  --omni-accent-solid-hover: #2f6de5;
+  --omni-accent-soft: rgba(59, 130, 246, 0.16);
+  --omni-accent-border: rgba(96, 165, 250, 0.34);
   --omni-ok: #4ade80;
-  --omni-ok-soft: rgba(34, 197, 94, 0.16);
+  --omni-ok-solid: #22c55e;
+  --omni-ok-soft: rgba(34, 197, 94, 0.15);
+  --omni-ok-border: rgba(74, 222, 128, 0.32);
   --omni-warn: #fbbf24;
-  --omni-warn-soft: rgba(245, 158, 11, 0.16);
+  --omni-warn-solid: #d97706;
+  --omni-warn-soft: rgba(245, 158, 11, 0.15);
+  --omni-warn-border: rgba(251, 191, 36, 0.34);
   --omni-danger: #f87171;
-  --omni-danger-soft: rgba(239, 68, 68, 0.18);
-  --omni-shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.4);
-  --omni-shadow-md: 0 10px 28px rgba(2, 6, 23, 0.55);
+  --omni-danger-solid: #dc2626;
+  --omni-danger-soft: rgba(239, 68, 68, 0.16);
+  --omni-danger-border: rgba(248, 113, 113, 0.36);
+  --omni-ai: #c084fc;
+  --omni-ai-soft: rgba(168, 85, 247, 0.16);
+  --omni-ai-border: rgba(192, 132, 252, 0.34);
+  --omni-chart-1: #60a5fa;
+  --omni-chart-2: #2dd4bf;
+  --omni-chart-3: #a78bfa;
+  --omni-chart-4: #fbbf24;
+  --omni-chart-5: #34d399;
+  --omni-chart-6: #fb7185;
+  --omni-shadow-sm: 0 1px 2px rgba(2, 6, 23, 0.42);
+  --omni-shadow-md: 0 10px 28px rgba(2, 6, 23, 0.56);
+  --omni-shadow-lg: 0 22px 52px rgba(2, 6, 23, 0.68);
 }
 </style>`;
 
@@ -149,7 +227,7 @@ const BRIDGE_SCRIPT = `<script>
   }
   function locInterp(tpl, params) {
     if (!params) return tpl;
-    return String(tpl).replace(/\{([a-zA-Z0-9_.-]+)\}/g, function (_, k) {
+    return String(tpl).replace(/\\{([a-zA-Z0-9_.-]+)\\}/g, function (_, k) {
       return params[k] === undefined || params[k] === null ? '' : String(params[k]);
     });
   }
@@ -391,6 +469,50 @@ const BRIDGE_SCRIPT = `<script>
     extensionBlocks: function (pointId, payload) {
       return rpc('extensions.blocks', { point: pointId, payload: payload === undefined ? {} : payload });
     },
+    runAction: async function (spec, options) {
+      if (!spec || typeof spec !== 'object') return null;
+      var opts = options && typeof options === 'object' ? options : {};
+      var btn = opts.button || null;
+      if (spec.download && spec.download.url) {
+        window.omni.download(String(spec.download.url), spec.download.filename ? String(spec.download.filename) : '');
+        return { downloaded: true };
+      }
+      if (spec.externalUrl) {
+        window.open(String(spec.externalUrl), '_blank', 'noopener,noreferrer');
+        return { opened: true };
+      }
+      if (spec.navigate && spec.navigate.route) {
+        window.omni.navigate(String(spec.navigate.route), spec.navigate.params || {});
+        return { navigated: true };
+      }
+      if (spec.modal && spec.modal.appId && spec.modal.entry) {
+        var modalRes = await window.omni.openModal({
+          appId: String(spec.modal.appId),
+          entry: String(spec.modal.entry),
+          params: spec.modal.params || {},
+        });
+        return { modalResult: modalRes };
+      }
+      if (!spec.action) return null;
+      var origLabel = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        if (spec.pendingLabel) btn.textContent = i18nLocalize(spec.pendingLabel, origLabel);
+      }
+      try {
+        var res = await window.omni.action(String(spec.action), spec.input || {});
+        var nav = res && res.output && res.output.navigate;
+        if (nav && nav.route && opts.followNavigate !== false) {
+          window.omni.navigate(String(nav.route), nav.params || {});
+        }
+        return res;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
+      }
+    },
     mountControls: async function (containerOrSelector, pointId, payload, options) {
       var hostEl = typeof containerOrSelector === 'string'
         ? document.querySelector(containerOrSelector)
@@ -398,6 +520,7 @@ const BRIDGE_SCRIPT = `<script>
       if (!hostEl) return { count: 0 };
       var opts = options && typeof options === 'object' ? options : {};
       var layout = opts.layout === 'inline' ? 'inline' : 'stack';
+      var isSm = opts.size === 'sm';
       var res = await rpc('extensions.blocks', { point: pointId, payload: payload === undefined ? {} : payload });
       var list = Array.isArray(res && res.items) ? res.items : (Array.isArray(res) ? res : []);
       var controls = [];
@@ -427,7 +550,7 @@ const BRIDGE_SCRIPT = `<script>
       hostEl.style.display = layout === 'inline' ? 'inline-flex' : 'flex';
       if (layout === 'inline') {
         hostEl.style.alignItems = 'center';
-        hostEl.style.gap = '8px';
+        hostEl.style.gap = isSm ? '6px' : '8px';
         hostEl.style.flexWrap = 'wrap';
       } else {
         hostEl.style.flexDirection = 'column';
@@ -435,12 +558,13 @@ const BRIDGE_SCRIPT = `<script>
       }
 
       function applyBadgeTone(el, tone) {
-        el.style.cssText = 'display:inline-flex;align-items:center;padding:1.5px 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;';
-        if (tone === 'ok') { el.style.background = 'var(--omni-ok-soft)'; el.style.color = 'var(--omni-ok)'; }
-        else if (tone === 'warn') { el.style.background = 'var(--omni-warn-soft)'; el.style.color = 'var(--omni-warn)'; }
-        else if (tone === 'danger') { el.style.background = 'var(--omni-danger-soft)'; el.style.color = 'var(--omni-danger)'; }
-        else if (tone === 'accent') { el.style.background = 'var(--omni-accent-soft)'; el.style.color = 'var(--omni-accent)'; }
-        else { el.style.background = 'var(--omni-surface-3, var(--omni-surface-2))'; el.style.color = 'var(--omni-muted)'; }
+        el.style.cssText = 'display:inline-flex;align-items:center;padding:1.5px 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;border:1px solid transparent;';
+        if (tone === 'ok' || tone === 'positive') { el.style.background = 'var(--omni-ok-soft)'; el.style.color = 'var(--omni-ok)'; el.style.borderColor = 'var(--omni-ok-border)'; }
+        else if (tone === 'warn') { el.style.background = 'var(--omni-warn-soft)'; el.style.color = 'var(--omni-warn)'; el.style.borderColor = 'var(--omni-warn-border)'; }
+        else if (tone === 'danger') { el.style.background = 'var(--omni-danger-soft)'; el.style.color = 'var(--omni-danger)'; el.style.borderColor = 'var(--omni-danger-border)'; }
+        else if (tone === 'accent') { el.style.background = 'var(--omni-accent-soft)'; el.style.color = 'var(--omni-accent)'; el.style.borderColor = 'var(--omni-accent-border)'; }
+        else if (tone === 'purple' || tone === 'ai') { el.style.background = 'var(--omni-ai-soft)'; el.style.color = 'var(--omni-ai)'; el.style.borderColor = 'var(--omni-ai-border)'; }
+        else { el.style.background = 'var(--omni-surface-2)'; el.style.color = 'var(--omni-text-3)'; el.style.borderColor = 'var(--omni-border)'; }
       }
 
       controls.forEach(function (ctrl) {
@@ -450,22 +574,24 @@ const BRIDGE_SCRIPT = `<script>
           sel.style.cssText = layout === 'inline'
             ? 'padding:7px 10px;border-radius:8px;border:1px solid var(--omni-border);background:var(--omni-surface);color:var(--omni-text);font-size:12.5px;max-width:300px;outline:none;font-family:inherit;'
             : 'width:100%;padding:6px 8px;border-radius:7px;border:1px solid var(--omni-border);background:var(--omni-surface);color:var(--omni-text);font-size:12px;outline:none;font-family:inherit;';
-          if (ctrl.title || ctrl.description) sel.title = String(ctrl.title || ctrl.description);
+          if (ctrl.title || ctrl.description) sel.title = i18nLocalize(ctrl.title || ctrl.description);
           (Array.isArray(ctrl.options) ? ctrl.options : []).forEach(function (o) {
             var opt = document.createElement('option');
             opt.value = String(o.value);
-            opt.textContent = String(o.label);
+            opt.textContent = i18nLocalize(o.label, String(o.value));
             if (String(o.value) === String(ctrl.value ?? '')) opt.selected = true;
             sel.appendChild(opt);
           });
           var subEl = null;
           sel.onchange = async function () {
-            if (!ctrl.saveAction) return;
+            if (!ctrl.action) return;
             sel.disabled = true;
             try {
-              var extra = ctrl.savePayload && typeof ctrl.savePayload === 'object' ? ctrl.savePayload : {};
-              var saveBody = Object.assign({}, extra, { value: sel.value });
-              var saved = await window.omni.action(String(ctrl.saveAction), saveBody);
+              var extra = ctrl.input && typeof ctrl.input === 'object' ? ctrl.input : {};
+              var paramKey = String(ctrl.valueParam || 'value');
+              var saveBody = Object.assign({}, extra);
+              saveBody[paramKey] = sel.value;
+              var saved = await window.omni.action(String(ctrl.action), saveBody);
               var nextRoute = saved && saved.output && saved.output.route;
               if (nextRoute && subEl && nextRoute.effectiveLabel) {
                 subEl.textContent = (bridgeStrings.activePrefix || 'Active: ') + String(nextRoute.effectiveLabel);
@@ -490,19 +616,19 @@ const BRIDGE_SCRIPT = `<script>
           var hd = document.createElement('div');
           hd.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;font-weight:600;color:var(--omni-text);';
           var lbl = document.createElement('span');
-          lbl.textContent = String(ctrl.label || bridgeStrings.configItem || 'Setting');
+          lbl.textContent = i18nLocalize(ctrl.label, bridgeStrings.configItem || 'Setting');
           hd.appendChild(lbl);
           if (ctrl.badge) {
             var bdg = document.createElement('span');
             applyBadgeTone(bdg, ctrl.badgeTone || 'accent');
-            bdg.textContent = String(ctrl.badge);
+            bdg.textContent = i18nLocalize(ctrl.badge);
             hd.appendChild(bdg);
           }
           card.appendChild(hd);
           if (ctrl.description) {
             subEl = document.createElement('div');
             subEl.style.cssText = 'font-size:11.5px;color:var(--omni-muted);line-height:1.45;';
-            subEl.textContent = String(ctrl.description);
+            subEl.textContent = i18nLocalize(ctrl.description);
             card.appendChild(subEl);
           }
           card.appendChild(sel);
@@ -512,44 +638,43 @@ const BRIDGE_SCRIPT = `<script>
         if (kind === 'badge') {
           var pill = document.createElement('span');
           applyBadgeTone(pill, ctrl.tone || 'neutral');
-          pill.textContent = (ctrl.label ? String(ctrl.label) + '：' : '') + String(ctrl.value ?? '');
+          var badgeLabel = i18nLocalize(ctrl.label);
+          pill.textContent = (badgeLabel ? badgeLabel + '：' : '') + i18nLocalize(ctrl.value);
           hostEl.appendChild(pill);
           return;
         }
         if (kind === 'action') {
           var btn = document.createElement('button');
           btn.type = 'button';
-          btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 12px;border-radius:8px;font-size:12.5px;font-weight:550;cursor:pointer;font-family:inherit;border:1px solid var(--omni-border);background:var(--omni-surface);color:var(--omni-text);';
+          btn.style.cssText = isSm
+            ? 'display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:4px 10px;border-radius:7px;font-size:12px;font-weight:550;cursor:pointer;font-family:inherit;border:1px solid var(--omni-border);background:var(--omni-surface);color:var(--omni-text);'
+            : 'display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 12px;border-radius:8px;font-size:12.5px;font-weight:550;cursor:pointer;font-family:inherit;border:1px solid var(--omni-border);background:var(--omni-surface);color:var(--omni-text);';
           if (ctrl.fullWidth && layout !== 'inline') btn.style.width = '100%';
-          if (ctrl.tone === 'purple') {
-            btn.style.background = 'rgba(139, 92, 246, 0.14)';
-            btn.style.color = '#8b5cf6';
-            btn.style.borderColor = 'rgba(139, 92, 246, 0.35)';
+          if (ctrl.tone === 'purple' || ctrl.tone === 'ai') {
+            btn.style.background = 'var(--omni-ai-soft)';
+            btn.style.color = 'var(--omni-ai)';
+            btn.style.borderColor = 'var(--omni-ai-border)';
           } else if (ctrl.tone === 'primary') {
-            btn.style.background = 'var(--omni-accent)';
-            btn.style.color = '#fff';
-            btn.style.borderColor = 'var(--omni-accent)';
+            btn.style.background = 'var(--omni-accent-solid)';
+            btn.style.color = 'var(--omni-on-solid)';
+            btn.style.borderColor = 'var(--omni-accent-solid)';
+          } else if (ctrl.tone === 'warn') {
+            btn.style.background = 'var(--omni-warn-soft)';
+            btn.style.color = 'var(--omni-warn)';
+            btn.style.borderColor = 'var(--omni-warn-border)';
           } else if (ctrl.tone === 'danger') {
+            btn.style.background = 'var(--omni-surface)';
             btn.style.color = 'var(--omni-danger)';
-            btn.style.borderColor = 'var(--omni-danger)';
+            btn.style.borderColor = 'var(--omni-danger-border)';
           }
-          btn.textContent = String(ctrl.label || bridgeStrings.action || 'Action');
+          btn.textContent = i18nLocalize(ctrl.label, bridgeStrings.action || 'Action');
           btn.onclick = async function () {
-            if (ctrl.navigate && ctrl.navigate.route) {
-              window.omni.navigate(ctrl.navigate.route, ctrl.navigate.params || {});
-              return;
-            }
-            if (ctrl.actionId) {
-              btn.disabled = true;
-              try {
-                var r = await window.omni.action(String(ctrl.actionId), ctrl.payload || {});
-                if (typeof opts.onSaved === 'function') opts.onSaved(ctrl, r);
-              } catch (err) {
-                if (typeof opts.onError === 'function') opts.onError(ctrl, err);
-                else alert((bridgeStrings.actionFailed || 'Action failed: ') + (err && err.message ? err.message : String(err)));
-              } finally {
-                btn.disabled = false;
-              }
+            try {
+              var r = await window.omni.runAction(ctrl, { button: btn });
+              if (typeof opts.onSaved === 'function') opts.onSaved(ctrl, r);
+            } catch (err) {
+              if (typeof opts.onError === 'function') opts.onError(ctrl, err);
+              else alert((bridgeStrings.actionFailed || 'Action failed: ') + (err && err.message ? err.message : String(err)));
             }
           };
           hostEl.appendChild(btn);
@@ -603,6 +728,9 @@ const BRIDGE_SCRIPT = `<script>
     openModal: function (spec) {
       return rpc('modal.open', spec || {});
     },
+    confirmDeleteRecord: function (spec) {
+      return rpc('record.confirmDelete', spec || {});
+    },
     closeModal: function (result) {
       window.parent.postMessage({ type: 'omni:modal-close', result: result === undefined ? null : result }, '*');
     },
@@ -642,7 +770,68 @@ const BRIDGE_SCRIPT = `<script>
         };
       },
     },
+    fileUrl: function (relPath, targetAppId) {
+      var raw = String(relPath || '').trim();
+      var wt = String(window.__OMNI_FILE_TOKEN__ || '');
+      if (raw.indexOf('/files/apps/') === 0) {
+        if (!wt || /[?&](?:wt|pt|token)=/.test(raw)) return raw;
+        return raw + (raw.indexOf('?') >= 0 ? '&' : '?') + 'wt=' + encodeURIComponent(wt);
+      }
+      var clean = raw.replace(/^\\/+/, '');
+      var ownerApp = String(targetAppId || window.__OMNI_APP_ID__ || '').trim();
+      var base = '/files/apps/' + encodeURIComponent(ownerApp) + '/' + clean;
+      return wt ? (base + '?wt=' + encodeURIComponent(wt)) : base;
+    },
   };
+
+  (function installFileTokenDomDecorator() {
+    var wt = String(window.__OMNI_FILE_TOKEN__ || '');
+    if (!wt || typeof MutationObserver !== 'function') return;
+    function upgradeAttr(el, attr) {
+      if (!el || !el.getAttribute) return;
+      var val = el.getAttribute(attr);
+      if (!val || val.indexOf('/files/apps/') !== 0 || /[?&](?:wt|pt|token)=/.test(val)) return;
+      var hashIdx = val.indexOf('#');
+      var base = hashIdx >= 0 ? val.slice(0, hashIdx) : val;
+      var hash = hashIdx >= 0 ? val.slice(hashIdx) : '';
+      el.setAttribute(attr, base + (base.indexOf('?') >= 0 ? '&' : '?') + 'wt=' + encodeURIComponent(wt) + hash);
+    }
+    function scanNode(node) {
+      if (!node || node.nodeType !== 1) return;
+      upgradeAttr(node, 'src');
+      upgradeAttr(node, 'href');
+      upgradeAttr(node, 'poster');
+      if (node.querySelectorAll) {
+        node.querySelectorAll('[src^="/files/apps/"],[href^="/files/apps/"],[poster^="/files/apps/"]').forEach(function (child) {
+          upgradeAttr(child, 'src');
+          upgradeAttr(child, 'href');
+          upgradeAttr(child, 'poster');
+        });
+      }
+    }
+    var mo = new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var rec = records[i];
+        if (rec.type === 'attributes' && rec.attributeName) {
+          upgradeAttr(rec.target, rec.attributeName);
+        } else if (rec.addedNodes) {
+          for (var j = 0; j < rec.addedNodes.length; j++) scanNode(rec.addedNodes[j]);
+        }
+      }
+    });
+    var startObserve = function () {
+      if (!document.documentElement) return;
+      scanNode(document.documentElement);
+      mo.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['src', 'href', 'poster'],
+      });
+    };
+    if (document.documentElement) startObserve();
+    else window.addEventListener('DOMContentLoaded', startObserve, { once: true });
+  })();
 
   if (IS_AUTO_HEIGHT) {
     var reportHeight = function () {
@@ -676,9 +865,78 @@ const BRIDGE_SCRIPT = `<script>
 })();
 </script>`;
 
+let workbenchFileToken = '';
+
+export function appendWorkbenchFileToken(rawUrl: string, token = workbenchFileToken): string {
+  if (!token || !rawUrl.startsWith('/files/apps/')) return rawUrl;
+  const hashIdx = rawUrl.indexOf('#');
+  const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : '';
+  if (/[?&](?:wt|pt|token)=/.test(base)) return rawUrl;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}wt=${encodeURIComponent(token)}${hash}`;
+}
+
+export function decorateFileUrlsInString(input: string, token = workbenchFileToken): string {
+  if (!token || !input.includes('/files/apps/')) return input;
+  if (/^\/files\/apps\/[a-zA-Z0-9_-]{1,64}\/\S+$/.test(input)) {
+    return appendWorkbenchFileToken(input, token);
+  }
+  let out = input.replace(
+    /\b(src|href|poster)=(["'])(\/files\/apps\/[a-zA-Z0-9_-]{1,64}\/[^"'<>\\\s]+)\2/gi,
+    (_m, attr: string, quote: string, url: string) =>
+      `${attr}=${quote}${appendWorkbenchFileToken(url, token)}${quote}`,
+  );
+  if (out.includes('](/files/apps/')) {
+    out = out.replace(
+      /(\]\()(\/files\/apps\/[a-zA-Z0-9_-]{1,64}\/[^)\s]+)(\))/g,
+      (_m, open: string, url: string, close: string) =>
+        `${open}${appendWorkbenchFileToken(url, token)}${close}`,
+    );
+  }
+  if (out.includes('/files/apps/') && /\burl\(/i.test(out)) {
+    out = out.replace(
+      /(\burl\(\s*["']?)(\/files\/apps\/[a-zA-Z0-9_-]{1,64}\/[^"')\s]+)(["']?\s*\))/gi,
+      (_m, open: string, url: string, close: string) =>
+        `${open}${appendWorkbenchFileToken(url, token)}${close}`,
+    );
+  }
+  return out;
+}
+
+export function decorateFileUrlsInValue<T>(value: T, token = workbenchFileToken): T {
+  if (!token || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return decorateFileUrlsInString(value, token) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const decorated = decorateFileUrlsInValue(item, token);
+      if (decorated !== item) changed = true;
+      return decorated;
+    });
+    return (changed ? next : value) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      const decorated = decorateFileUrlsInValue(v, token);
+      if (decorated !== v) changed = true;
+      next[k] = decorated;
+    }
+    return (changed ? next : value) as unknown as T;
+  }
+  return value;
+}
+
 export function injectBridge(
   html: string,
   options?: {
+    appId?: string;
+    fileToken?: string;
     navParams?: Record<string, unknown>;
     isModal?: boolean;
     slot?: 'sidebar' | 'settings' | 'modal' | 'section';
@@ -691,6 +949,9 @@ export function injectBridge(
   const isModal = Boolean(options?.isModal);
   const slot = isModal ? 'modal' : (options?.slot ?? 'sidebar');
   const storageScope = options?.storageScope ?? 'default';
+  const appOwnerId =
+    options?.appId ?? (storageScope.startsWith('app:') ? storageScope.slice(4) : '');
+  const fileToken = options?.fileToken ?? workbenchFileToken;
   const autoHeight = Boolean(options?.autoHeight);
   const navParams = options?.navParams;
   const themeState = getThemeState();
@@ -698,22 +959,23 @@ export function injectBridge(
   const themeMode = options?.themeMode ?? themeState.mode;
   const locState = getLocaleState();
   const bridgeStringsJson = JSON.stringify(getBridgeStrings()).replace(/</g, '\\u003c');
+  const decoratedHtml = decorateFileUrlsInString(html, fileToken);
 
-  const hasViewport = /<meta[^>]+name=["']viewport["']/i.test(html);
+  const hasViewport = /<meta[^>]+name=["']viewport["']/i.test(decoratedHtml);
   const viewportTag = hasViewport ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">';
   const baseTag = `<base href="${window.location.origin}/">`;
-  const bootFlagsScript = `<script>window.__OMNI_IS_MODAL__=${isModal ? 'true' : 'false'};window.__OMNI_SLOT__=${JSON.stringify(slot)};window.__OMNI_STORAGE_SCOPE__=${JSON.stringify(storageScope)};window.__OMNI_AUTO_HEIGHT__=${autoHeight ? 'true' : 'false'};window.__OMNI_THEME__=${JSON.stringify(theme)};window.__OMNI_THEME_MODE__=${JSON.stringify(themeMode)};window.__OMNI_LOCALE__=${JSON.stringify(locState.locale)};window.__OMNI_LOCALE_DIR__=${JSON.stringify(locState.dir)};window.__OMNI_BRIDGE_STRINGS__=${bridgeStringsJson};document.documentElement.setAttribute('data-omni-slot',${JSON.stringify(slot)});document.documentElement.setAttribute('data-theme',${JSON.stringify(theme)});document.documentElement.setAttribute('data-theme-mode',${JSON.stringify(themeMode)});document.documentElement.style.colorScheme=${JSON.stringify(theme)};document.documentElement.lang=${JSON.stringify(locState.locale)};document.documentElement.dir=${JSON.stringify(locState.dir)};</script>`;
+  const bootFlagsScript = `<script>window.__OMNI_IS_MODAL__=${isModal ? 'true' : 'false'};window.__OMNI_SLOT__=${JSON.stringify(slot)};window.__OMNI_STORAGE_SCOPE__=${JSON.stringify(storageScope)};window.__OMNI_APP_ID__=${JSON.stringify(appOwnerId)};window.__OMNI_FILE_TOKEN__=${JSON.stringify(fileToken)};window.__OMNI_AUTO_HEIGHT__=${autoHeight ? 'true' : 'false'};window.__OMNI_THEME__=${JSON.stringify(theme)};window.__OMNI_THEME_MODE__=${JSON.stringify(themeMode)};window.__OMNI_LOCALE__=${JSON.stringify(locState.locale)};window.__OMNI_LOCALE_DIR__=${JSON.stringify(locState.dir)};window.__OMNI_BRIDGE_STRINGS__=${bridgeStringsJson};document.documentElement.setAttribute('data-omni-slot',${JSON.stringify(slot)});document.documentElement.setAttribute('data-theme',${JSON.stringify(theme)});document.documentElement.setAttribute('data-theme-mode',${JSON.stringify(themeMode)});document.documentElement.style.colorScheme=${JSON.stringify(theme)};document.documentElement.lang=${JSON.stringify(locState.locale)};document.documentElement.dir=${JSON.stringify(locState.dir)};</script>`;
   const paramsScript = navParams && Object.keys(navParams).length
     ? `<script>window.__OMNI_NAV_PARAMS__=${JSON.stringify(navParams).replace(/</g, '\\u003c')};</script>`
     : `<script>window.__OMNI_NAV_PARAMS__={};</script>`;
   const headPayload = viewportTag + baseTag + THEME_VARS_STYLE + bootFlagsScript + paramsScript + BRIDGE_SCRIPT;
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (m) => m + '\n' + headPayload);
+  if (/<head[^>]*>/i.test(decoratedHtml)) {
+    return decoratedHtml.replace(/<head[^>]*>/i, (m) => m + '\n' + headPayload);
   }
-  if (/<html[^>]*>/i.test(html)) {
-    return html.replace(/<html[^>]*>/i, (m) => m + '\n<head>' + headPayload + '</head>');
+  if (/<html[^>]*>/i.test(decoratedHtml)) {
+    return decoratedHtml.replace(/<html[^>]*>/i, (m) => m + '\n<head>' + headPayload + '</head>');
   }
-  return `<!doctype html><html><head><meta charset="utf-8">${headPayload}</head><body>${html}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${headPayload}</head><body>${decoratedHtml}</body></html>`;
 }
 
 type SharedSubscriber = {
@@ -840,6 +1102,422 @@ export async function openHostModal(
   });
 }
 
+type RecordPreviewRefItem = {
+  fromKind: 'app' | 'record';
+  fromId: string;
+  appId: string;
+  appTitle: string;
+  recordType?: string;
+  recordTypeTitle?: string;
+  recordKey?: string;
+  title: string;
+  via: string;
+  reasonKind:
+    | 'subscription_multi'
+    | 'subscription_exclusive'
+    | 'ref_multi'
+    | 'ref_nullable'
+    | 'ref_cascade'
+    | 'ref_required'
+    | 'code_import'
+    | 'app_trigger';
+  resolution: 'detach' | 'set_null' | 'cascade' | 'restrict';
+  defaultChecked: boolean;
+  totalTargetsCount?: number;
+  field?: string;
+  lockedDownstreamCount?: number;
+  inspectNavigate: { route: string; params: Record<string, unknown> } | null;
+};
+
+type RecordDeletePreviewPayload = {
+  canDelete: boolean;
+  record: {
+    id: string;
+    hostApp: string;
+    hostAppTitle?: string;
+    recordType: string;
+    recordTypeTitle?: string;
+    recordKey: string;
+    title: string;
+  };
+  containedInApps?: Array<{ appId: string; title: string }>;
+  references?: RecordPreviewRefItem[];
+  blockers?: Array<{ fromKind: string; fromId: string; via: string }>;
+  warningMessage?: string;
+  confirmToken: string | null;
+};
+
+function escHtml(v: unknown): string {
+  return String(v ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
+  );
+}
+
+function describeRefReason(ref: RecordPreviewRefItem): string {
+  const total = Number(ref.totalTargetsCount ?? 0);
+  const rest = Math.max(0, total - 1);
+  const field = ref.field || ref.via;
+  switch (ref.reasonKind) {
+    case 'subscription_multi':
+      return t('rdel.reason.subscription_multi', { total, rest });
+    case 'subscription_exclusive':
+      return ref.resolution === 'cascade'
+        ? t('rdel.reason.subscription_exclusive_cascade')
+        : t('rdel.reason.subscription_exclusive_locked', {
+            downstream: Number(ref.lockedDownstreamCount ?? 1),
+          });
+    case 'ref_multi':
+      return t('rdel.reason.ref_multi', { field, total, rest });
+    case 'ref_nullable':
+      return t('rdel.reason.ref_nullable', { field });
+    case 'ref_cascade':
+      return t('rdel.reason.ref_cascade', { field });
+    case 'ref_required':
+      return t('rdel.reason.ref_required', { field });
+    case 'app_trigger':
+      return t('rdel.reason.app_trigger', { field });
+    case 'code_import':
+    default:
+      return t('rdel.reason.code_import', { field });
+  }
+}
+
+function describeRefActionTag(ref: RecordPreviewRefItem): { text: string; cls: string } {
+  if (ref.resolution === 'restrict') {
+    return { text: t('rdel.tag.restrict'), cls: 'rdel-act-tag danger' };
+  }
+  if (ref.resolution === 'cascade') {
+    return { text: t('rdel.tag.cascade'), cls: 'rdel-act-tag warn' };
+  }
+  if (ref.resolution === 'set_null') {
+    return { text: t('rdel.tag.setNull'), cls: 'rdel-act-tag' };
+  }
+  return {
+    text: ref.reasonKind === 'subscription_multi' ? t('rdel.tag.detachSub') : t('rdel.tag.detachRef'),
+    cls: 'rdel-act-tag',
+  };
+}
+
+export async function openRecordDeleteModal(
+  recordId: string,
+  api: ApiClient,
+  options?: {
+    subtitle?: string;
+    metrics?: Array<{ value: string; label: string }>;
+    notes?: string[];
+    impactPromise?: Promise<{
+      subtitle?: string;
+      metrics?: Array<{ value: string; label: string }>;
+      notes?: string[];
+    } | null>;
+    onNavigate?: (route: string, params: Record<string, unknown>) => void;
+  },
+): Promise<ConfirmDeleteRecordResult> {
+  return new Promise<ConfirmDeleteRecordResult>((resolve) => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'rdel-backdrop';
+    const card = document.createElement('div');
+    card.className = 'rdel-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    backdrop.appendChild(card);
+
+    let busy = false;
+    let finished = false;
+    const finish = (result: ConfirmDeleteRecordResult) => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener('keydown', onKeyDown);
+      backdrop.remove();
+      resolve(result);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) finish({ deleted: false });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop && !busy) finish({ deleted: false });
+    };
+
+    card.innerHTML = `
+      <div class="rdel-head">
+        <div class="rdel-head-main"><div class="rdel-title">${escHtml(t('rdel.titleFallback'))}</div></div>
+        <button type="button" class="icon-close-btn" data-rdel-close="1">✕</button>
+      </div>
+      <div class="rdel-body"><div style="color:var(--muted);">${escHtml(t('rdel.loading'))}</div></div>
+    `;
+    card.querySelector<HTMLButtonElement>('[data-rdel-close]')!.onclick = () => {
+      if (!busy) finish({ deleted: false });
+    };
+    document.body.appendChild(backdrop);
+
+    const loadAndRender = async (noticeMessage?: string) => {
+      try {
+        const locale = getLocaleState().locale;
+        const [preview, extraImpact] = await Promise.all([
+          api<RecordDeletePreviewPayload>('/records/delete-preview', 'POST', { recordId, locale }),
+          options?.impactPromise ? options.impactPromise.catch(() => null) : Promise.resolve(null),
+        ]);
+        if (finished) return;
+
+        const refs = Array.isArray(preview.references) ? preview.references : [];
+        const contained = Array.isArray(preview.containedInApps) ? preview.containedInApps : [];
+        const checkedMap = new Map<string, boolean>();
+        for (const r of refs) {
+          if (r.resolution !== 'restrict') {
+            checkedMap.set(r.fromId, Boolean(r.defaultChecked));
+          }
+        }
+
+        const subtitle = extraImpact?.subtitle ?? options?.subtitle ?? '';
+        const metrics = extraImpact?.metrics ?? options?.metrics ?? [];
+        const notes = extraImpact?.notes ?? options?.notes ?? [];
+        const typeLabel = preview.record.recordTypeTitle || preview.record.recordType;
+        const recTitle = preview.record.title || preview.record.recordKey;
+
+        card.innerHTML = `
+          <div class="rdel-head">
+            <div class="rdel-head-main">
+              <div class="rdel-title">${escHtml(t('rdel.title', { type: typeLabel, name: recTitle }))}</div>
+              ${
+                contained.length > 0
+                  ? `<div class="rdel-contain-pill">${escHtml(
+                      t('rdel.containedIn', { apps: contained.map((a) => a.title).join('、') }),
+                    )}</div>`
+                  : ''
+              }
+            </div>
+            <button type="button" class="icon-close-btn" id="rdel-close-x">✕</button>
+          </div>
+          <div class="rdel-body">
+            <div class="rdel-target">
+              <div class="rdel-target-top">
+                <span class="rdel-target-name">${escHtml(recTitle)}</span>
+                <span class="rdel-target-key">${escHtml(preview.record.recordKey)}</span>
+              </div>
+              ${subtitle ? `<div class="rdel-target-sub">${escHtml(subtitle)}</div>` : ''}
+            </div>
+            ${
+              metrics.length > 0
+                ? `<div class="rdel-metrics">${metrics
+                    .map(
+                      (m) =>
+                        `<div class="rdel-metric-cell"><b>${escHtml(m.value)}</b><span>${escHtml(m.label)}</span></div>`,
+                    )
+                    .join('')}</div>`
+                : ''
+            }
+            ${
+              notes.length > 0
+                ? `<ul class="rdel-notes">${notes.map((n) => `<li>${escHtml(n)}</li>`).join('')}</ul>`
+                : ''
+            }
+            ${
+              refs.length > 0
+                ? `<div class="rdel-sec-title">${escHtml(t('rdel.refsTitle', { n: refs.length }))}</div>
+                   <div class="rdel-ref-list" id="rdel-ref-list"></div>`
+                : `<div style="font-size:12.5px;color:var(--muted);">${escHtml(t('rdel.noRefsNotice'))}</div>`
+            }
+            <div class="rdel-err" id="rdel-err" ${noticeMessage ? '' : 'hidden'}>${
+              noticeMessage ? escHtml(noticeMessage) : ''
+            }</div>
+          </div>
+          <div class="rdel-foot">
+            <div class="rdel-status" id="rdel-status"></div>
+            <div class="rdel-foot-btns">
+              <button type="button" class="btn" id="rdel-cancel">${escHtml(t('common.cancel'))}</button>
+              <button type="button" class="btn danger" id="rdel-confirm"></button>
+            </div>
+          </div>
+        `;
+
+        const closeX = card.querySelector<HTMLButtonElement>('#rdel-close-x')!;
+        const cancelBtn = card.querySelector<HTMLButtonElement>('#rdel-cancel')!;
+        const confirmBtn = card.querySelector<HTMLButtonElement>('#rdel-confirm')!;
+        const statusEl = card.querySelector<HTMLElement>('#rdel-status')!;
+        const errEl = card.querySelector<HTMLElement>('#rdel-err')!;
+        const listEl = card.querySelector<HTMLElement>('#rdel-ref-list');
+
+        closeX.onclick = () => {
+          if (!busy) finish({ deleted: false });
+        };
+        cancelBtn.onclick = () => {
+          if (!busy) finish({ deleted: false });
+        };
+
+        const renderRefsAndFooter = () => {
+          if (listEl) {
+            listEl.innerHTML = refs
+              .map((r, idx) => {
+                const isRestrict = r.resolution === 'restrict';
+                const isCascade = r.resolution === 'cascade';
+                const isChecked = !isRestrict && Boolean(checkedMap.get(r.fromId));
+                const badgeText = r.recordTypeTitle || r.appTitle || r.appId;
+                const techKey = r.recordKey || r.fromId;
+                const tag = describeRefActionTag(r);
+                const navLabel = isRestrict ? t('rdel.goEdit') : t('rdel.inspect');
+                return `
+                  <div class="rdel-ref-item ${isCascade ? 'is-cascade' : ''} ${isRestrict ? 'is-restrict' : ''}">
+                    <label class="rdel-ref-label">
+                      ${
+                        isRestrict
+                          ? `<span class="rdel-ref-lock" aria-hidden="true">🔒</span>`
+                          : `<input type="checkbox" class="rdel-ref-check" data-ref-id="${escHtml(r.fromId)}" ${
+                              isChecked ? 'checked' : ''
+                            } ${busy ? 'disabled' : ''} />`
+                      }
+                      <span class="rdel-ref-info">
+                        <span class="rdel-ref-head">
+                          <span class="rdel-type-badge">${escHtml(badgeText)}</span>
+                          <span class="rdel-ref-title">${escHtml(r.title)}</span>
+                          <span class="rdel-ref-id">${escHtml(techKey)}</span>
+                        </span>
+                        <span class="rdel-ref-reason">${escHtml(describeRefReason(r))}</span>
+                      </span>
+                    </label>
+                    <div class="rdel-ref-actions">
+                      <span class="${tag.cls}">${escHtml(tag.text)}</span>
+                      ${
+                        r.inspectNavigate && options?.onNavigate
+                          ? `<button type="button" class="rdel-link-btn" data-ref-nav="${idx}">${escHtml(navLabel)}</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+
+            listEl.querySelectorAll<HTMLInputElement>('[data-ref-id]').forEach((cb) => {
+              cb.onchange = () => {
+                checkedMap.set(cb.dataset.refId!, cb.checked);
+                renderRefsAndFooter();
+              };
+            });
+            listEl.querySelectorAll<HTMLButtonElement>('[data-ref-nav]').forEach((btn) => {
+              btn.onclick = (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (busy) return;
+                const ref = refs[Number(btn.dataset.refNav)];
+                if (ref?.inspectNavigate && options?.onNavigate) {
+                  const nav = ref.inspectNavigate;
+                  finish({ deleted: false, navigated: true });
+                  options.onNavigate(nav.route, nav.params || {});
+                }
+              };
+            });
+          }
+
+          const hardCount = refs.filter((r) => r.resolution === 'restrict').length;
+          const uncheckedCount = refs.filter(
+            (r) => r.resolution !== 'restrict' && !checkedMap.get(r.fromId),
+          ).length;
+          const detachCount = refs.filter(
+            (r) => (r.resolution === 'detach' || r.resolution === 'set_null') && checkedMap.get(r.fromId),
+          ).length;
+          const cascadeCount = refs.filter(
+            (r) => r.resolution === 'cascade' && checkedMap.get(r.fromId),
+          ).length;
+
+          if (hardCount > 0 || !preview.canDelete || !preview.confirmToken) {
+            statusEl.textContent = t('rdel.status.hardBlocked', { n: Math.max(1, hardCount) });
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = t('rdel.btn.hardBlocked');
+            return;
+          }
+          if (uncheckedCount > 0) {
+            statusEl.textContent = t('rdel.status.unchecked', { n: uncheckedCount });
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = t('rdel.btn.unchecked');
+            return;
+          }
+
+          confirmBtn.disabled = busy;
+          if (detachCount > 0 && cascadeCount > 0) {
+            statusEl.textContent = t('rdel.status.readyDetachAndCascade', {
+              detach: detachCount,
+              cascade: cascadeCount,
+            });
+            confirmBtn.textContent = t('rdel.btn.confirmBoth');
+          } else if (cascadeCount > 0) {
+            statusEl.textContent = t('rdel.status.readyCascade', { cascade: cascadeCount });
+            confirmBtn.textContent = t('rdel.btn.confirmCascade');
+          } else if (detachCount > 0) {
+            statusEl.textContent = t('rdel.status.readyDetach', { detach: detachCount });
+            confirmBtn.textContent = t('rdel.btn.confirmDetach');
+          } else {
+            statusEl.textContent = '';
+            confirmBtn.textContent = t('rdel.btn.confirmClean');
+          }
+        };
+
+        renderRefsAndFooter();
+
+        confirmBtn.onclick = async () => {
+          if (busy || confirmBtn.disabled || !preview.confirmToken) return;
+          busy = true;
+          confirmBtn.disabled = true;
+          cancelBtn.disabled = true;
+          closeX.disabled = true;
+          confirmBtn.textContent = t('rdel.btn.deleting');
+          errEl.hidden = true;
+          errEl.textContent = '';
+
+          const detachRecordIds = refs
+            .filter((r) => (r.resolution === 'detach' || r.resolution === 'set_null') && checkedMap.get(r.fromId))
+            .map((r) => r.fromId);
+          const cascadeDeleteRecordIds = refs
+            .filter((r) => r.resolution === 'cascade' && checkedMap.get(r.fromId))
+            .map((r) => r.fromId);
+
+          try {
+            const delOut = await api<{
+              deleted: boolean;
+              recordId: string;
+              detachedRecordIds: string[];
+              cascadedRecordIds: string[];
+            }>('/records/delete', 'POST', {
+              recordId,
+              confirmToken: preview.confirmToken,
+              detachRecordIds,
+              cascadeDeleteRecordIds,
+            });
+            busy = false;
+            finish({
+              deleted: true,
+              recordId: delOut.recordId,
+              detachedRecordIds: delOut.detachedRecordIds,
+              cascadedRecordIds: delOut.cascadedRecordIds,
+            });
+          } catch (err) {
+            busy = false;
+            const msg = err instanceof Error ? err.message : String(err);
+            await loadAndRender(msg);
+          }
+        };
+      } catch (err) {
+        if (finished) return;
+        card.innerHTML = `
+          <div class="rdel-head">
+            <div class="rdel-head-main"><div class="rdel-title">${escHtml(t('rdel.titleFallback'))}</div></div>
+            <button type="button" class="icon-close-btn" id="rdel-err-close">✕</button>
+          </div>
+          <div class="rdel-body"><div class="rdel-err">${escHtml(err instanceof Error ? err.message : String(err))}</div></div>
+          <div class="rdel-foot">
+            <div class="rdel-foot-btns"><button type="button" class="btn" id="rdel-err-ok">${escHtml(t('common.ok'))}</button></div>
+          </div>
+        `;
+        card.querySelector<HTMLButtonElement>('#rdel-err-close')!.onclick = () => finish({ deleted: false });
+        card.querySelector<HTMLButtonElement>('#rdel-err-ok')!.onclick = () => finish({ deleted: false });
+      }
+    };
+
+    void loadAndRender();
+  });
+}
+
 function matchesEventTypePrefix(rawPrefix: string, eventType: string): boolean {
   if (!rawPrefix || rawPrefix === '*') return true;
   const clean = rawPrefix.endsWith('*') ? rawPrefix.slice(0, -1) : rawPrefix;
@@ -925,6 +1603,10 @@ async function fetchAppEntryHtml(appId: string, entry: string): Promise<string> 
   const htmlRes = await fetch(`/api/apps/${encodeURIComponent(appId)}/${entryPath}`, {
     headers: { 'X-OmniWeaver-UI': '1' },
   });
+  const fileTokenHeader = htmlRes.headers.get('x-omni-file-token');
+  if (fileTokenHeader) {
+    workbenchFileToken = fileTokenHeader;
+  }
   if (!htmlRes.ok) {
     throw new Error(t('bridge.loadViewFailed', { msg: String(htmlRes.status) }));
   }
@@ -1139,7 +1821,10 @@ export async function mountAppCanvas(
       addSharedSubscriber(key, {
         prefix: String(msg.prefix ?? '*'),
         deliver: (event) => {
-          iframe.contentWindow?.postMessage({ type: 'omni:event', subId, event }, '*');
+          iframe.contentWindow?.postMessage(
+            { type: 'omni:event', subId, event: decorateFileUrlsInValue(event) },
+            '*',
+          );
         },
       });
       return;
@@ -1155,8 +1840,12 @@ export async function mountAppCanvas(
     if (msg.type !== 'omni:request' || typeof msg.id !== 'number') return;
 
     const reply = (payload: { result?: unknown; error?: string }) => {
+      const decorated =
+        payload.result !== undefined
+          ? { ...payload, result: decorateFileUrlsInValue(payload.result) }
+          : payload;
       iframe.contentWindow?.postMessage(
-        { type: 'omni:response', id: msg.id, ...payload },
+        { type: 'omni:response', id: msg.id, ...decorated },
         '*',
       );
     };
@@ -1181,6 +1870,62 @@ export async function mountAppCanvas(
             },
           );
           reply({ result: modalRes });
+          break;
+        }
+        case 'record.confirmDelete': {
+          const recType = typeof p.recordType === 'string' ? p.recordType.trim() : '';
+          const recKey = typeof p.recordKey === 'string' ? p.recordKey.trim() : '';
+          const rawRecId = typeof p.recordId === 'string' ? p.recordId.trim() : '';
+          const targetRecId = recType && recKey ? `${appId}:${recType}:${recKey}` : rawRecId;
+          if (!targetRecId || !targetRecId.startsWith(`${appId}:`)) {
+            throw new Error(`RECORD_DELETE_HOST_MISMATCH: app "${appId}" can only delete its own hosted records.`);
+          }
+          let impactPromise:
+            | Promise<{
+                subtitle?: string;
+                metrics?: Array<{ value: string; label: string }>;
+                notes?: string[];
+              } | null>
+            | undefined;
+          if (p.impactAction && typeof p.impactAction === 'object' && !Array.isArray(p.impactAction)) {
+            const ia = p.impactAction as { action?: unknown; input?: unknown };
+            const actStr = typeof ia.action === 'string' ? ia.action.trim() : '';
+            if (actStr) {
+              if (!actStr.startsWith(`${appId}.`)) {
+                throw new Error(`CROSS_APP_IMPACT_ACTION_DENIED: "${actStr}" does not belong to "${appId}".`);
+              }
+              const actName = actStr.slice(appId.length + 1);
+              impactPromise = api<{ output?: Record<string, unknown> }>(
+                `/actions/${encodeURIComponent(appId)}/${encodeURIComponent(actName)}`,
+                'POST',
+                { input: ia.input ?? {} },
+              ).then((r) => {
+                const o = r?.output ?? {};
+                return {
+                  subtitle: typeof o.subtitle === 'string' ? o.subtitle : undefined,
+                  metrics: Array.isArray(o.metrics)
+                    ? (o.metrics as Array<{ value: string; label: string }>)
+                    : undefined,
+                  notes: Array.isArray(o.notes) ? (o.notes as string[]) : undefined,
+                };
+              });
+            }
+          }
+          const delRes = await openRecordDeleteModal(targetRecId, api, {
+            subtitle: typeof p.subtitle === 'string' ? p.subtitle : undefined,
+            metrics: Array.isArray(p.metrics)
+              ? (p.metrics as Array<{ value: string; label: string }>)
+              : undefined,
+            notes: Array.isArray(p.notes) ? (p.notes as string[]) : undefined,
+            impactPromise,
+            onNavigate: (route, navParams) => {
+              if (options?.isModal) {
+                closeActiveHostModal({ navigated: true, route });
+              }
+              options?.onNavigate?.(route, navParams);
+            },
+          });
+          reply({ result: delRes });
           break;
         }
         case 'action.call': {

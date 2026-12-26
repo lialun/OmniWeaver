@@ -45,6 +45,7 @@ export default defineConfig({
           { text: '系统应用目录与工程规范', link: '/apps/' },
           { text: 'AI 智能体（agent）', link: '/apps/agent' },
           { text: '浏览器引擎（browser）', link: '/apps/browser' },
+          { text: '搜索引擎基建（search）', link: '/apps/search' },
           { text: '站点账号框架（accounts）', link: '/apps/accounts' },
           { text: '数据采集（ingest + ingest_sdk）', link: '/apps/ingest' },
           { text: '自动自愈与信源发现（repair + discover）', link: '/apps/repair-and-discover' },

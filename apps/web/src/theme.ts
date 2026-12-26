@@ -9,7 +9,7 @@ export type ThemeState = {
 export const THEME_STORAGE_KEY = 'omniweaver.theme';
 
 const LIGHT_THEME_COLOR = '#f8fafc';
-const DARK_THEME_COLOR = '#0b1120';
+const DARK_THEME_COLOR = '#0e131d';
 
 type ThemeListener = (state: ThemeState) => void;
 

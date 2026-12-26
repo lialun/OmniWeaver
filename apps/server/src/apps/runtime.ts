@@ -422,12 +422,17 @@ export function createAppRuntime(deps: AppRuntimeDeps) {
           if (principal.kind !== 'app' || principal.library) {
             throw new CapabilityError('RECORD_WRITE_DENIED', '仅宿主功能应用可调用 ctx.records.previewDelete。');
           }
-          return deps.records.previewDelete(`${app.id}:${type}:${key}`);
+          return deps.records.previewDelete(`${app.id}:${type}:${key}`, { locale });
         },
         async delete(
           type: string,
           key: string,
-          delOpts?: { confirmToken?: string; forceInternal?: boolean },
+          delOpts?: {
+            confirmToken?: string;
+            detachRecordIds?: string[];
+            cascadeDeleteRecordIds?: string[];
+            forceInternal?: boolean;
+          },
         ) {
           if (principal.kind !== 'app' || principal.library) {
             throw new CapabilityError('RECORD_WRITE_DENIED', '仅宿主功能应用可调用 ctx.records.delete。');
